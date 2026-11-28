@@ -153,13 +153,13 @@ export const create_manifold = (
 };
 
 // Re-lays an operand's property lanes onto the boolean's union layout (see `lane_map` in Rust).
-const widenProps = (m: Manifold, laneMap: Int32Array, numProp: number): Manifold => {
+const widenProps = (m: Manifold, laneMap: Int32Array, fill: Float32Array, numProp: number): Manifold => {
   const lanes = numProp - 3;
   const identity = m.numProp() === lanes && laneMap.every((src, k) => src === k);
   if (identity) return m;
   const widened = m.setProperties(lanes, (newProp, _pos, oldProp) => {
     for (let k = 0; k < lanes; k += 1) {
-      newProp[k] = laneMap[k] < 0 ? 0 : oldProp[laneMap[k]];
+      newProp[k] = laneMap[k] < 0 ? fill[k] : oldProp[laneMap[k]];
     }
   });
   m.delete();
@@ -170,9 +170,11 @@ export const apply_boolean = (
   aHandle: number,
   aTransform: Float32Array,
   aLaneMap: Int32Array,
+  aFill: Float32Array,
   bHandle: number,
   bTransform: Float32Array,
   bLaneMap: Int32Array,
+  bFill: Float32Array,
   numProp: number,
   op: BooleanOperation,
   handleOnly: boolean
@@ -191,8 +193,8 @@ export const apply_boolean = (
   if (!b0) {
     throw new Error(`No mesh found for handle ${bHandle}`);
   }
-  const a = widenProps(a0, aLaneMap, numProp);
-  const b = widenProps(b0, bLaneMap, numProp);
+  const a = widenProps(a0, aLaneMap, aFill, numProp);
+  const b = widenProps(b0, bLaneMap, bFill, numProp);
 
   const outManifold = (() => {
     switch (op) {
@@ -207,12 +209,6 @@ export const apply_boolean = (
         throw new Error(`Unknown boolean operation: ${op}`);
     }
   })();
-
-  // can make use of information about src mesh for different triangles within the output in the
-  // future if we want to
-  //
-  // based on:
-  // https://github.com/elalish/manifold/blob/d013ddec3284ff706772953f46354e7a1b9f2f46/bindings/wasm/examples/three.ts#L123
 
   const encoded = encodeManifoldMesh(outManifold, handleOnly);
 

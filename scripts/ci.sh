@@ -36,12 +36,12 @@ case $1 in
     node_modules/.bin/vite dev --port 4810 --strictPort >"$tmp/vite.log" 2>&1 &
     for url in http://localhost:5810/ http://localhost:4810/; do
       if ! timeout 120 bash -c "until curl -so /dev/null $url; do sleep 0.5; done"; then
-        tail -50 "$tmp"/*.log
+        tail -n 50 "$tmp"/*.log
         exit 1
       fi
     done
     E2E_BASE=http://localhost:4810 yarn -s test:e2e || {
-      tail -50 "$tmp"/*.log
+      tail -n 50 "$tmp"/*.log
       exit 1
     }
     ;;

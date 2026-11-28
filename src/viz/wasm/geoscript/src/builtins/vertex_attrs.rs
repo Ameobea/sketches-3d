@@ -39,6 +39,15 @@ pub(crate) fn attr_name(name: &str) -> Result<&str, ErrorStack> {
   Ok(name)
 }
 
+pub(crate) fn custom_attr_name(name: &str) -> Result<&str, ErrorStack> {
+  if RESERVED.contains(&name) || attrs::known(name).is_some() {
+    return Err(ErrorStack::new(format!(
+      "`{name}` is a built-in attribute name and can't be used here"
+    )));
+  }
+  attr_name(name)
+}
+
 pub(crate) fn available(mesh: &LinkedMesh<()>) -> String {
   let mut names: Vec<&str> = mesh.vertex_channels.keys().map(String::as_str).collect();
   names.sort_unstable();

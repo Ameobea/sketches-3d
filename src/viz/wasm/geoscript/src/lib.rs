@@ -3654,6 +3654,7 @@ impl EvalCtx {
           self,
           MeshBooleanOp::from_str(builtin_name),
           false,
+          None,
         )
         .map_err(|err| err.wrap("Error invoking mesh boolean op in `fold`"));
       }
@@ -3697,6 +3698,7 @@ impl EvalCtx {
           self,
           MeshBooleanOp::from_str(builtin_name),
           false,
+          None,
         )
         .map_err(|err| err.wrap("Error invoking mesh boolean op in `reduce`"));
       }
@@ -9230,26 +9232,35 @@ fn test_reads_ctx_settings_covers_accessor_callers() {
 
 #[test]
 fn test_call_depth_guard() {
-  for src in [
-    "f = |x| f(x + 1)\n\nf(0)",
-    "f = |x| [x] | map(|y| f(y + 1)) | collect\n\nf(0)",
-  ] {
-    let err = format!("{}", parse_and_eval_program(src).err().unwrap());
-    assert!(
-      err.starts_with("at line 3") && err.contains("Maximum call depth"),
-      "{err}"
+  // unoptimized frames at MAX_CALL_DEPTH outgrow the default 2MB test-thread stack
+  let run = || {
+    for src in [
+      "f = |x| f(x + 1)\n\nf(0)",
+      "f = |x| [x] | map(|y| f(y + 1)) | collect\n\nf(0)",
+    ] {
+      let err = format!("{}", parse_and_eval_program(src).err().unwrap());
+      assert!(
+        err.starts_with("at line 3") && err.contains("Maximum call depth"),
+        "{err}"
+      );
+      assert!(err.lines().count() <= 2, "{err}");
+    }
+    let src = format!(
+      "g = |x| if x > 0 {{ g(x - 1) + 1 }} else {{ 0 }}\nx = g({})",
+      MAX_CALL_DEPTH - 10
     );
-    assert!(err.lines().count() <= 2, "{err}");
-  }
-  let src = format!(
-    "g = |x| if x > 0 {{ g(x - 1) + 1 }} else {{ 0 }}\nx = g({})",
-    MAX_CALL_DEPTH - 10
-  );
-  let ctx = parse_and_eval_program(src).unwrap();
-  assert_eq!(
-    ctx.get_global("x").unwrap().as_int(),
-    Some(MAX_CALL_DEPTH as i64 - 10)
-  );
+    let ctx = parse_and_eval_program(src).unwrap();
+    assert_eq!(
+      ctx.get_global("x").unwrap().as_int(),
+      Some(MAX_CALL_DEPTH as i64 - 10)
+    );
+  };
+  std::thread::Builder::new()
+    .stack_size(64 << 20)
+    .spawn(run)
+    .unwrap()
+    .join()
+    .unwrap();
 }
 
 #[test]

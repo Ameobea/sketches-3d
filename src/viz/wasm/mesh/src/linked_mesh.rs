@@ -484,6 +484,14 @@ pub enum Interp {
   LerpNormalize,
 }
 
+/// How a passive channel's values combine where a boolean welds its cut curve into one vertex.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Weld {
+  Blend,
+  Min,
+  Max,
+}
+
 /// How a passive channel transforms when the surface is flipped/inverted (winding reversed).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FlipXform {
@@ -670,6 +678,7 @@ pub struct Channel<K: Key> {
   pub interp: Interp,
   pub flip: FlipXform,
   pub spatial: SpatialXform,
+  pub weld: Weld,
   pub store: ChannelStore<K>,
 }
 
@@ -679,6 +688,7 @@ impl<K: Key> Channel<K> {
       interp,
       flip,
       spatial,
+      weld: Weld::Blend,
       store: ChannelStore::new(arity),
     }
   }
@@ -739,6 +749,7 @@ impl<K: Key> Channel<K> {
       interp: self.interp,
       flip: self.flip,
       spatial: self.spatial,
+      weld: self.weld,
       store,
     }
   }

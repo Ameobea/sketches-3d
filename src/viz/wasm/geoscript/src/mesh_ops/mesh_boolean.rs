@@ -4,6 +4,7 @@ use fxhash::FxHashMap;
 use mesh::{
   linked_mesh::{
     mesh_flags, Arity, Channel, EdgeKey, FaceKey, FlipXform, Interp, SpatialXform, Vec3, VertexKey,
+    Weld,
   },
   slotmap_utils::{fkey_ix, vkey},
   LinkedMesh, OwnedIndexedMesh,
@@ -22,14 +23,17 @@ use crate::{ArgRef, EvalCtx, Value};
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen(module = "src/geoscript/manifold")]
 extern "C" {
-  /// Lane maps per `lane_map`; `num_prop` counts xyz plus the union lanes.
+  /// Lane maps per `lane_map`, with a fill value per union lane for the lanes an operand lacks;
+  /// `num_prop` counts xyz plus the union lanes.
   pub fn apply_boolean(
     a_handle: usize,
     a_transform: &[f32],
     a_lane_map: &[i32],
+    a_fill: &[f32],
     b_handle: usize,
     b_transform: &[f32],
     b_lane_map: &[i32],
+    b_fill: &[f32],
     num_prop: u32,
     op: u8,
     handle_only: bool,
@@ -102,6 +106,7 @@ pub struct LaneSpec {
   pub interp: Interp,
   pub flip: FlipXform,
   pub spatial: SpatialXform,
+  pub weld: Weld,
 }
 
 impl LaneSpec {
@@ -112,6 +117,7 @@ impl LaneSpec {
       interp: ch.interp,
       flip: ch.flip,
       spatial: ch.spatial,
+      weld: ch.weld,
     }
   }
 
@@ -122,7 +128,9 @@ impl LaneSpec {
       3 => Arity::Vec3,
       _ => Arity::Vec4,
     };
-    Channel::new(arity, self.interp, self.flip, self.spatial)
+    let mut ch = Channel::new(arity, self.interp, self.flip, self.spatial);
+    ch.weld = self.weld;
+    ch
   }
 }
 
@@ -285,11 +293,70 @@ pub fn lane_map(layout: &[LaneSpec], union: &[LaneSpec]) -> Vec<i32> {
   map
 }
 
+/// Scalar attribute recording which operand each part of a boolean's output came from. `a: None`
+/// keeps the values `a` already carries (the accumulator of a fold).
+pub(crate) struct OperandTag<'a> {
+  pub name: &'a str,
+  pub weld: Weld,
+  pub a: Option<f32>,
+  pub b: f32,
+}
+
+fn untagged(layout: &[LaneSpec], tag: Option<(&str, f32)>) -> Vec<LaneSpec> {
+  layout
+    .iter()
+    .filter(|s| tag.map_or(true, |(name, _)| name != s.name))
+    .cloned()
+    .collect()
+}
+
+/// An operand's lane map and fills; a tag lane is constant-filled over whatever it held.
+fn operand_lanes(
+  layout: &[LaneSpec],
+  union: &[LaneSpec],
+  tag: Option<(&str, f32)>,
+) -> (Vec<i32>, Vec<f32>) {
+  let mut map = lane_map(layout, union);
+  let mut fill = vec![0.; map.len()];
+  if let Some((name, value)) = tag {
+    let at: usize = union
+      .iter()
+      .take_while(|s| s.name != name)
+      .map(|s| s.lanes)
+      .sum();
+    map[at] = -1;
+    fill[at] = value;
+  }
+  (map, fill)
+}
+
+/// Union layout plus each operand's `(lane map, fills)`.
+pub(crate) fn boolean_lanes(
+  a: &[LaneSpec],
+  b: &[LaneSpec],
+  tag: Option<&OperandTag>,
+) -> Result<(Vec<LaneSpec>, [(Vec<i32>, Vec<f32>); 2]), ErrorStack> {
+  let a_tag = tag.and_then(|t| t.a.map(|v| (t.name, v)));
+  let b_tag = tag.map(|t| (t.name, t.b));
+  let mut union = union_layout(&untagged(a, a_tag), &untagged(b, b_tag))?;
+  if let Some(t) = tag {
+    let mut ch = Channel::for_attr(t.name, Arity::Scalar);
+    ch.weld = t.weld;
+    union = union_layout(&union, &[LaneSpec::for_channel(t.name, 1, &ch)])?;
+  }
+  let lanes = [
+    operand_lanes(a, &union, a_tag),
+    operand_lanes(b, &union, b_tag),
+  ];
+  Ok((union, lanes))
+}
+
 /// Rebuilds a `LinkedMesh` from a Manifold output: xyz + one channel per layout entry, per-run
 /// fixups (direction channels rotate by the run's transform, backside and mirrored runs flip),
-/// then seam handling. Duplicates that Manifold's merge vectors pair across *different* originals
+/// then seam handling. Runs stand for operands: instances of one mesh share an original id but
+/// never a run. Duplicates that Manifold's merge vectors pair across *different* runs
 /// are the cut curve: they weld back to one vertex with their values blended per channel rule so
-/// the result stays 2-manifold, unless `split_seams`. Pairs within one original are authored seams
+/// the result stays 2-manifold, unless `split_seams`. Pairs within one run are authored seams
 /// and always survive; any surviving pair marks the mesh `NO_WELD`.
 pub fn manifold_output_to_mesh(
   out: &ManifoldOutput,
@@ -318,7 +385,7 @@ pub fn manifold_output_to_mesh(
     .any(|ch| ch.spatial == SpatialXform::Direction || ch.flip == FlipXform::Negate);
   let mut orig_of = vec![u32::MAX; n];
   let mut seen = vec![false; n];
-  for run in &out.runs {
+  for (r, run) in out.runs.iter().enumerate() {
     let linear = Matrix3::from_column_slice(&run.transform[..9]);
     let rotates = linear != Matrix3::identity();
     // Manifold reverses a mirrored operand's winding without marking its runs backside, so it
@@ -327,7 +394,7 @@ pub fn manifold_output_to_mesh(
     for &ix in &out.indices[run.start..run.end] {
       let i = ix as usize;
       if orig_of[i] == u32::MAX {
-        orig_of[i] = run.original_id;
+        orig_of[i] = r as u32;
       }
       if !needs_fixup || (!rotates && !flips) || std::mem::replace(&mut seen[i], true) {
         continue;
@@ -392,7 +459,22 @@ pub fn manifold_output_to_mesh(
       let w = 1. / group.len() as f32;
       let srcs: SmallVec<[(VertexKey, f32); 4]> =
         group.iter().map(|&i| (pkey(i as usize), w)).collect();
-      if let Some(v) = src.blend(&srcs) {
+      let v = if spec.weld == Weld::Blend || group.len() == 1 {
+        src.blend(&srcs)
+      } else {
+        let pick = |a: f32, b: f32| {
+          if spec.weld == Weld::Min {
+            a.min(b)
+          } else {
+            a.max(b)
+          }
+        };
+        srcs
+          .iter()
+          .filter_map(|&(k, _)| src.get(k))
+          .reduce(|a, b| std::array::from_fn(|l| pick(a[l], b[l])))
+      };
+      if let Some(v) = v {
         ch.set(pkey(j), v);
       }
     }
@@ -403,8 +485,8 @@ pub fn manifold_output_to_mesh(
   // of such a curve blend, and the borrowed normals smear along whatever long faces touch it.
   const MIN_CUT_CREASE: f32 = 0.05;
   let mut orig_of_face = vec![u32::MAX; indices.len() / 3];
-  for run in &out.runs {
-    orig_of_face[run.start / 3..run.end / 3].fill(run.original_id);
+  for (r, run) in out.runs.iter().enumerate() {
+    orig_of_face[run.start / 3..run.end / 3].fill(r as u32);
   }
   let face_orig = |f: FaceKey| orig_of_face[fkey_ix(&f) as usize - 1];
   let cuts: Vec<EdgeKey> = mesh
@@ -439,6 +521,7 @@ pub(crate) fn apply_mesh_boolean_op(
   op: MeshBooleanOp,
   handle_only: bool,
   split_seams: bool,
+  tag: Option<&OperandTag>,
 ) -> Result<MeshHandle, ErrorStack> {
   use std::cell::RefCell;
 
@@ -453,16 +536,18 @@ pub(crate) fn apply_mesh_boolean_op(
     .get_or_create_handle()
     .map_err(|err| err.wrap("Error applying mesh boolean op"))?;
   let (a_layout, b_layout) = (a.manifold_handle.layout(), b.manifold_handle.layout());
-  let union = union_layout(&a_layout, &b_layout)?;
+  let (union, [(a_map, a_fill), (b_map, b_fill)]) = boolean_lanes(&a_layout, &b_layout, tag)?;
   let num_prop = 3 + union.iter().map(|s| s.lanes).sum::<usize>();
 
   let encoded_output = apply_boolean(
     a_handle,
     a.transform.as_slice(),
-    &lane_map(&a_layout, &union),
+    &a_map,
+    &a_fill,
     b_handle,
     b.transform.as_slice(),
-    &lane_map(&b_layout, &union),
+    &b_map,
+    &b_fill,
     num_prop as u32,
     op as u8,
     handle_only,
@@ -493,6 +578,7 @@ pub(crate) fn eval_mesh_boolean(
   ctx: &EvalCtx,
   op: MeshBooleanOp,
   split_seams: bool,
+  tag: Option<(&str, Weld)>,
 ) -> Result<Value, ErrorStack> {
   use std::rc::Rc;
 
@@ -501,7 +587,13 @@ pub(crate) fn eval_mesh_boolean(
       let a = arg_refs[0].resolve(&args, &kwargs).as_mesh().unwrap();
       let b = arg_refs[1].resolve(&args, &kwargs).as_mesh().unwrap();
 
-      let out_mesh = apply_mesh_boolean_op(&*a, &*b, op, false, split_seams)?;
+      let tag = tag.map(|(name, weld)| OperandTag {
+        name,
+        weld,
+        a: Some(0.),
+        b: 1.,
+      });
+      let out_mesh = apply_mesh_boolean_op(&*a, &*b, op, false, split_seams, tag.as_ref())?;
       return Ok(Value::Mesh(Rc::new(out_mesh)));
     }
     1 => {
@@ -528,13 +620,19 @@ pub(crate) fn eval_mesh_boolean(
     })?
     .clone(true, true, true);
 
-  let mut meshes_iter = meshes_iter.peekable();
-  while let Some(res) = meshes_iter.next() {
+  let mut meshes_iter = meshes_iter.enumerate().peekable();
+  while let Some((i, res)) = meshes_iter.next() {
     let mesh = res
       .map_err(|err| err.wrap("Error produced from iterator passed to mesh boolean function"))?;
     if let Value::Mesh(mesh) = mesh {
       let handle_only = meshes_iter.peek().is_some();
-      acc = apply_mesh_boolean_op(&acc, &mesh, op, handle_only, split_seams)?;
+      let tag = tag.map(|(name, weld)| OperandTag {
+        name,
+        weld,
+        a: (i == 0).then_some(0.),
+        b: (i + 1) as f32,
+      });
+      acc = apply_mesh_boolean_op(&acc, &mesh, op, handle_only, split_seams, tag.as_ref())?;
     } else {
       return Err(ErrorStack::new(
         "Non-mesh value produced in sequence passed to boolean op",
@@ -554,6 +652,7 @@ pub(crate) fn eval_mesh_boolean(
   _ctx: &EvalCtx,
   _op: MeshBooleanOp,
   _split_seams: bool,
+  _tag: Option<(&str, Weld)>,
 ) -> Result<Value, ErrorStack> {
   // Err("mesh boolean ops are only supported in wasm".to_owned())
   Ok(Value::Mesh(Rc::new(crate::MeshHandle::new(Rc::new(
@@ -624,7 +723,7 @@ mod tests {
     let spec =
       |name: &str, lanes| LaneSpec::for_channel(name, lanes, &Channel::for_attr(name, Arity::Vec4));
     let layout = vec![spec("color", 3), spec("tangent", 4)];
-    // the (2 → 1) pair is within one original: an authored seam, kept
+    // the (2 → 1) pair is within one run: an authored seam, kept
     let mesh = manifold_output_to_mesh(&out, &layout, false);
     assert!(mesh.has_flag(mesh_flags::NO_WELD));
     assert_eq!(mesh.vertices.len(), 3);
@@ -710,6 +809,15 @@ mod tests {
       Some([1., 0., 0., 0.])
     );
 
+    let mut min_layout = layout.clone();
+    min_layout[0].weld = Weld::Min;
+    let min = manifold_output_to_mesh(&decode_manifold_output(&encoded), &min_layout, false);
+    assert_eq!(
+      min.vertex_channels["w"].get(vkey(2, 1)),
+      Some([0., 0., 0., 0.])
+    );
+    assert_eq!(min.vertex_channels["w"].weld, Weld::Min);
+
     let split = manifold_output_to_mesh(&decode_manifold_output(&encoded), &layout, true);
     assert_eq!(split.vertices.len(), 6);
     assert!(split.has_flag(mesh_flags::NO_WELD));
@@ -726,6 +834,30 @@ mod tests {
     assert_eq!(lane_map(&a, &union), vec![-1, -1, -1, 0, 1]);
     assert_eq!(lane_map(&b, &union), vec![0, 1, 2, 3, 4]);
     assert!(union_layout(&a, &[spec("uv", 3)]).is_err());
+  }
+
+  #[test]
+  fn operand_tag_fills_its_lane_over_existing_values() {
+    let spec =
+      |name: &str, lanes| LaneSpec::for_channel(name, lanes, &Channel::for_attr(name, Arity::Vec4));
+    let a = vec![spec("src", 3), spec("uv", 2)];
+    let b = vec![spec("uv", 2)];
+    let tag = |a| OperandTag {
+      name: "src",
+      weld: Weld::Blend,
+      a,
+      b: 2.,
+    };
+    let (union, [a_lanes, b_lanes]) = boolean_lanes(&a, &b, Some(&tag(Some(0.)))).unwrap();
+    assert_eq!(union, vec![spec("src", 1), spec("uv", 2)]);
+    assert_eq!(a_lanes, (vec![-1, 3, 4], vec![0.; 3]));
+    assert_eq!(b_lanes, (vec![-1, 0, 1], vec![2., 0., 0.]));
+
+    // a fold's accumulator keeps the indices it already carries
+    let acc = vec![spec("src", 1), spec("uv", 2)];
+    let (_, [acc_lanes, _]) = boolean_lanes(&acc, &b, Some(&tag(None))).unwrap();
+    assert_eq!(acc_lanes.0, vec![0, 1, 2]);
+    assert!(boolean_lanes(&a, &b, Some(&tag(None))).is_err());
   }
 
   #[test]

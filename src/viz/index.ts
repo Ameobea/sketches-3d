@@ -1230,9 +1230,6 @@ export const initViz = (
   setTimeout(() => viz.startAnimationLoop(), 0);
 
   const gltfLoadedCB = async (gltf: { scenes: THREE.Group[] }) => {
-    if (viz.destroyed) {
-      return;
-    }
     providedSceneName = providedSceneName.toLowerCase();
 
     const scene = sceneName
@@ -1240,6 +1237,9 @@ export const initViz = (
       : new THREE.Group();
 
     const vizConfig = await vizConfP;
+    if (viz.destroyed) {
+      return;
+    }
     viz.vizConfig = vizConfig;
     applyGraphicsSettings(viz, vizConfig.current.graphics);
 
@@ -1264,6 +1264,9 @@ export const initViz = (
       ...buildDefaultSceneConfig(),
       ...((await sceneLoader(viz, scene, vizConfig.current, userData)) ?? {}),
     };
+    if (viz.destroyed) {
+      return;
+    }
     viz.sceneConf = sceneConf;
     viz.scene.traverse(o => {
       const s = (o as THREE.Light & { shadow?: THREE.LightShadow }).shadow;
@@ -1347,6 +1350,9 @@ export const initViz = (
       }
 
       const Ammo = await getAmmoJS();
+      if (viz.destroyed) {
+        return;
+      }
       viz.fpCtx = new BulletPhysics({ viz, Ammo, initialSpawnPos });
     } else if (sceneConf.viewMode.type === 'orbit') {
       setupOrbitControls(

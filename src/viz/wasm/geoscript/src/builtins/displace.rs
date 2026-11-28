@@ -1252,6 +1252,7 @@ fn emboss_solid(
     Intersection,
     false,
     true,
+    None,
   )?;
   let keep = |m: &mut LinkedMesh<()>, keep: &dyn Fn(&LinkedMesh<()>, [VertexKey; 3]) -> bool| {
     let drop: Vec<_> = m
@@ -1338,6 +1339,7 @@ fn emboss_solid(
       op,
       false,
       false,
+      None,
     )?;
   }
   if !transformed {

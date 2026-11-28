@@ -2812,6 +2812,20 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
             default_value: DefaultValue::Optional(|| Value::Bool(false)),
             description: "When the operands carry per-vertex attributes, the cut curve is an attribute seam.  By default its vertices are welded, blending both sides' values, so the output stays 2-manifold.  `true` keeps each side's values on duplicate vertices instead (like `rail_sweep`'s `split_seams`), leaving the mesh open along the cut.  Authored seams such as UV cuts survive either way."
           },
+          ArgDef {
+            name: "tag",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::String, ArgType::Nil),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Name of a scalar vertex attribute to write, recording which operand each part of the result came from: 0 for `a`, 1 for `b`.  An existing attribute of that name is overwritten; for nested booleans use a different name per level, or assign your own ids with `set_attr` beforehand and leave this off.  Vertices welded on the cut curve hold one value for every operand meeting there (see `tag_cut`), and the faces touching the cut ramp towards it; pass `split_seams=true` for exact per-side values.  Read it with `split_by_field(|p, n, {src}| 0.5 - src)`, or as a texture stack's `stackIndexAttr` (which wants [0, 1]: remap with `set_attr` when there are more than two operands)."
+          },
+          ArgDef {
+            name: "tag_cut",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::String),
+            default_value: DefaultValue::Optional(|| Value::String("blend".to_owned())),
+            description: "What `tag` holds on the welded cut curve.\n\n- `\"blend\"` (default): the average of the operands meeting there, so the cut between operands `i` and `j` sits at exactly `(i + j) / 2`: `split_by_field` at that value cuts exactly along it.  Both sides ramp.\n- `\"min\"`: the lowest index wins.  The earlier operand's faces stay exactly at its index right up to the cut and only the later operand's faces ramp, e.g. a wall that stays clean while the tag fades in over the first ring of triangles inside a carved pit.\n- `\"max\"`: the highest index wins; the reverse.\n\nThe choice stays with the attribute, so later booleans on the result weld it the same way."
+          },
         ],
         description: "Returns the boolean union of two meshes (`a | b`)",
         return_type: &[ArgType::Mesh],
@@ -2831,6 +2845,20 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
             valid_types: argtype_flags!(ArgType::Bool),
             default_value: DefaultValue::Optional(|| Value::Bool(false)),
             description: "When the operands carry per-vertex attributes, the cut curve is an attribute seam.  By default its vertices are welded, blending both sides' values, so the output stays 2-manifold.  `true` keeps each side's values on duplicate vertices instead (like `rail_sweep`'s `split_seams`), leaving the mesh open along the cut.  Authored seams such as UV cuts survive either way."
+          },
+          ArgDef {
+            name: "tag",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::String, ArgType::Nil),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Name of a scalar vertex attribute to write, recording which operand each part of the result came from: its position in `meshes`.  An existing attribute of that name is overwritten; for nested booleans use a different name per level, or assign your own ids with `set_attr` beforehand and leave this off.  Vertices welded on the cut curve hold one value for every operand meeting there (see `tag_cut`), and the faces touching the cut ramp towards it; pass `split_seams=true` for exact per-side values.  Read it with `split_by_field(|p, n, {src}| 0.5 - src)`, or as a texture stack's `stackIndexAttr` (which wants [0, 1]: remap with `set_attr` when there are more than two operands)."
+          },
+          ArgDef {
+            name: "tag_cut",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::String),
+            default_value: DefaultValue::Optional(|| Value::String("blend".to_owned())),
+            description: "What `tag` holds on the welded cut curve.\n\n- `\"blend\"` (default): the average of the operands meeting there, so the cut between operands `i` and `j` sits at exactly `(i + j) / 2`: `split_by_field` at that value cuts exactly along it.  Both sides ramp.\n- `\"min\"`: the lowest index wins.  The earlier operand's faces stay exactly at its index right up to the cut and only the later operand's faces ramp, e.g. a wall that stays clean while the tag fades in over the first ring of triangles inside a carved pit.\n- `\"max\"`: the highest index wins; the reverse.\n\nThe choice stays with the attribute, so later booleans on the result weld it the same way."
           },
         ],
         description: "Returns the boolean union of a sequence of meshes (`meshes[0] | meshes[1] | ...`)",
@@ -2865,6 +2893,20 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
             default_value: DefaultValue::Optional(|| Value::Bool(false)),
             description: "When the operands carry per-vertex attributes, the cut curve is an attribute seam.  By default its vertices are welded, blending both sides' values, so the output stays 2-manifold.  `true` keeps each side's values on duplicate vertices instead (like `rail_sweep`'s `split_seams`), leaving the mesh open along the cut.  Authored seams such as UV cuts survive either way."
           },
+          ArgDef {
+            name: "tag",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::String, ArgType::Nil),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Name of a scalar vertex attribute to write, recording which operand each part of the result came from: 0 for `a`, 1 for `b`.  An existing attribute of that name is overwritten; for nested booleans use a different name per level, or assign your own ids with `set_attr` beforehand and leave this off.  Vertices welded on the cut curve hold one value for every operand meeting there (see `tag_cut`), and the faces touching the cut ramp towards it; pass `split_seams=true` for exact per-side values.  Read it with `split_by_field(|p, n, {src}| 0.5 - src)`, or as a texture stack's `stackIndexAttr` (which wants [0, 1]: remap with `set_attr` when there are more than two operands)."
+          },
+          ArgDef {
+            name: "tag_cut",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::String),
+            default_value: DefaultValue::Optional(|| Value::String("blend".to_owned())),
+            description: "What `tag` holds on the welded cut curve.\n\n- `\"blend\"` (default): the average of the operands meeting there, so the cut between operands `i` and `j` sits at exactly `(i + j) / 2`: `split_by_field` at that value cuts exactly along it.  Both sides ramp.\n- `\"min\"`: the lowest index wins.  The earlier operand's faces stay exactly at its index right up to the cut and only the later operand's faces ramp, e.g. a wall that stays clean while the tag fades in over the first ring of triangles inside a carved pit.\n- `\"max\"`: the highest index wins; the reverse.\n\nThe choice stays with the attribute, so later booleans on the result weld it the same way."
+          },
         ],
         description: "Returns the boolean difference of two meshes (`a - b`)",
         return_type: &[ArgType::Mesh],
@@ -2884,6 +2926,20 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
             valid_types: argtype_flags!(ArgType::Bool),
             default_value: DefaultValue::Optional(|| Value::Bool(false)),
             description: "When the operands carry per-vertex attributes, the cut curve is an attribute seam.  By default its vertices are welded, blending both sides' values, so the output stays 2-manifold.  `true` keeps each side's values on duplicate vertices instead (like `rail_sweep`'s `split_seams`), leaving the mesh open along the cut.  Authored seams such as UV cuts survive either way."
+          },
+          ArgDef {
+            name: "tag",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::String, ArgType::Nil),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Name of a scalar vertex attribute to write, recording which operand each part of the result came from: its position in `meshes`.  An existing attribute of that name is overwritten; for nested booleans use a different name per level, or assign your own ids with `set_attr` beforehand and leave this off.  Vertices welded on the cut curve hold one value for every operand meeting there (see `tag_cut`), and the faces touching the cut ramp towards it; pass `split_seams=true` for exact per-side values.  Read it with `split_by_field(|p, n, {src}| 0.5 - src)`, or as a texture stack's `stackIndexAttr` (which wants [0, 1]: remap with `set_attr` when there are more than two operands)."
+          },
+          ArgDef {
+            name: "tag_cut",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::String),
+            default_value: DefaultValue::Optional(|| Value::String("blend".to_owned())),
+            description: "What `tag` holds on the welded cut curve.\n\n- `\"blend\"` (default): the average of the operands meeting there, so the cut between operands `i` and `j` sits at exactly `(i + j) / 2`: `split_by_field` at that value cuts exactly along it.  Both sides ramp.\n- `\"min\"`: the lowest index wins.  The earlier operand's faces stay exactly at its index right up to the cut and only the later operand's faces ramp, e.g. a wall that stays clean while the tag fades in over the first ring of triangles inside a carved pit.\n- `\"max\"`: the highest index wins; the reverse.\n\nThe choice stays with the attribute, so later booleans on the result weld it the same way."
           },
         ],
         description: "Returns the boolean difference of a sequence of meshes (`meshes[0] - meshes[1] - ...`)",
@@ -2918,6 +2974,20 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
             default_value: DefaultValue::Optional(|| Value::Bool(false)),
             description: "When the operands carry per-vertex attributes, the cut curve is an attribute seam.  By default its vertices are welded, blending both sides' values, so the output stays 2-manifold.  `true` keeps each side's values on duplicate vertices instead (like `rail_sweep`'s `split_seams`), leaving the mesh open along the cut.  Authored seams such as UV cuts survive either way."
           },
+          ArgDef {
+            name: "tag",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::String, ArgType::Nil),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Name of a scalar vertex attribute to write, recording which operand each part of the result came from: 0 for `a`, 1 for `b`.  An existing attribute of that name is overwritten; for nested booleans use a different name per level, or assign your own ids with `set_attr` beforehand and leave this off.  Vertices welded on the cut curve hold one value for every operand meeting there (see `tag_cut`), and the faces touching the cut ramp towards it; pass `split_seams=true` for exact per-side values.  Read it with `split_by_field(|p, n, {src}| 0.5 - src)`, or as a texture stack's `stackIndexAttr` (which wants [0, 1]: remap with `set_attr` when there are more than two operands)."
+          },
+          ArgDef {
+            name: "tag_cut",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::String),
+            default_value: DefaultValue::Optional(|| Value::String("blend".to_owned())),
+            description: "What `tag` holds on the welded cut curve.\n\n- `\"blend\"` (default): the average of the operands meeting there, so the cut between operands `i` and `j` sits at exactly `(i + j) / 2`: `split_by_field` at that value cuts exactly along it.  Both sides ramp.\n- `\"min\"`: the lowest index wins.  The earlier operand's faces stay exactly at its index right up to the cut and only the later operand's faces ramp, e.g. a wall that stays clean while the tag fades in over the first ring of triangles inside a carved pit.\n- `\"max\"`: the highest index wins; the reverse.\n\nThe choice stays with the attribute, so later booleans on the result weld it the same way."
+          },
         ],
         description: "Returns the boolean intersection of two meshes (`a & b`)",
         return_type: &[ArgType::Mesh],
@@ -2937,6 +3007,20 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
             valid_types: argtype_flags!(ArgType::Bool),
             default_value: DefaultValue::Optional(|| Value::Bool(false)),
             description: "When the operands carry per-vertex attributes, the cut curve is an attribute seam.  By default its vertices are welded, blending both sides' values, so the output stays 2-manifold.  `true` keeps each side's values on duplicate vertices instead (like `rail_sweep`'s `split_seams`), leaving the mesh open along the cut.  Authored seams such as UV cuts survive either way."
+          },
+          ArgDef {
+            name: "tag",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::String, ArgType::Nil),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Name of a scalar vertex attribute to write, recording which operand each part of the result came from: its position in `meshes`.  An existing attribute of that name is overwritten; for nested booleans use a different name per level, or assign your own ids with `set_attr` beforehand and leave this off.  Vertices welded on the cut curve hold one value for every operand meeting there (see `tag_cut`), and the faces touching the cut ramp towards it; pass `split_seams=true` for exact per-side values.  Read it with `split_by_field(|p, n, {src}| 0.5 - src)`, or as a texture stack's `stackIndexAttr` (which wants [0, 1]: remap with `set_attr` when there are more than two operands)."
+          },
+          ArgDef {
+            name: "tag_cut",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::String),
+            default_value: DefaultValue::Optional(|| Value::String("blend".to_owned())),
+            description: "What `tag` holds on the welded cut curve.\n\n- `\"blend\"` (default): the average of the operands meeting there, so the cut between operands `i` and `j` sits at exactly `(i + j) / 2`: `split_by_field` at that value cuts exactly along it.  Both sides ramp.\n- `\"min\"`: the lowest index wins.  The earlier operand's faces stay exactly at its index right up to the cut and only the later operand's faces ramp, e.g. a wall that stays clean while the tag fades in over the first ring of triangles inside a carved pit.\n- `\"max\"`: the highest index wins; the reverse.\n\nThe choice stays with the attribute, so later booleans on the result weld it the same way."
           },
         ],
         description: "Returns the boolean intersection of a sequence of meshes (`meshes[0] & meshes[1] & ...`)",

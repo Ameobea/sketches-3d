@@ -136,17 +136,14 @@ test('leaving the editor tears it down; shadow-light reruns keep GPU textures fl
   await p.goto(BASE + `/geotoy/user/${me.id}`, { waitUntil: 'networkidle' });
   const keydown = () => p.evaluate(() => (window as any).__keydown as number);
   const workers = () => p.workers().filter(w => w.url().includes('geoscriptWorker')).length;
-  const baseKeydown = await keydown();
-  const live: number[] = [];
+  const base = [await keydown(), workers()];
   for (let i = 0; i < 3; i++) {
     await p.locator(`a[href$="/geotoy/edit/${compId}"]`).first().click();
     await p.waitForSelector('button.run:not([disabled])');
+    // goBack resolves before the client-side navigation unmounts the editor
     await p.goBack({ waitUntil: 'networkidle' });
-    await p.waitForTimeout(500);
-    expect(await keydown()).toBe(baseKeydown);
-    live.push(workers());
+    await expect.poll(async () => [await keydown(), workers()], { timeout: 30_000 }).toEqual(base);
   }
-  expect(live[2]).toBe(live[0]);
 
   await p.locator(`a[href$="/geotoy/edit/${compId}"]`).first().click();
   await p.waitForSelector('button.run:not([disabled])');

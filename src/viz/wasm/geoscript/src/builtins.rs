@@ -13,7 +13,7 @@ use std::{cell::RefCell, fmt::Display};
 use fxhash::{FxHashMap, FxHashSet};
 use mesh::{
   attrs::{self, tangent_channel, uv_channel},
-  linked_mesh::{mesh_flags, DisplacementNormalMethod, FaceKey, Plane, Vec3, VertexKey},
+  linked_mesh::{mesh_flags, DisplacementNormalMethod, FaceKey, Plane, Vec3, VertexKey, Weld},
   slotmap_utils::{vkey, vkey_ix},
   LinkedMesh, OwnedIndexedMesh,
 };
@@ -416,6 +416,7 @@ pub(crate) fn sub_impl(
         ctx,
         MeshBooleanOp::Difference,
         false,
+        None,
       )
     }
     5 => translate_impl(
@@ -841,21 +842,49 @@ pub(crate) fn bit_and_impl(
       ctx,
       MeshBooleanOp::Intersection,
       false,
+      None,
     ),
     _ => unimplemented!(),
   }
 }
 
-/// `split_seams` sits after the operands in both boolean signatures: `(a, b, split_seams)` and
-/// `(meshes, split_seams)`.
-fn split_seams_kwarg(
+/// The kwargs sit after the operands in both boolean signatures: `(a, b, split_seams, tag,
+/// tag_cut)` and `(meshes, split_seams, tag, tag_cut)`.
+fn mesh_boolean_builtin(
   def_ix: usize,
   arg_refs: &[ArgRef],
   args: &[Value],
   kwargs: &FxHashMap<Sym, Value>,
-) -> bool {
+  ctx: &EvalCtx,
+  op: MeshBooleanOp,
+) -> Result<Value, ErrorStack> {
   let ix = if def_ix == 0 { 2 } else { 1 };
-  matches!(arg_refs[ix].resolve(args, kwargs), Value::Bool(true))
+  let split = matches!(arg_refs[ix].resolve(args, kwargs), Value::Bool(true));
+  let tag = arg_refs[ix + 1]
+    .resolve(args, kwargs)
+    .as_str()
+    .map(vertex_attrs::custom_attr_name)
+    .transpose()?;
+  let weld = match arg_refs[ix + 2].resolve(args, kwargs).as_str().unwrap() {
+    "blend" => Weld::Blend,
+    "min" => Weld::Min,
+    "max" => Weld::Max,
+    other => {
+      return Err(ErrorStack::new(format!(
+        "Invalid `tag_cut`: `{other}`; expected \"blend\", \"min\", or \"max\""
+      )))
+    }
+  };
+  eval_mesh_boolean(
+    def_ix,
+    arg_refs,
+    args,
+    kwargs,
+    ctx,
+    op,
+    split,
+    tag.map(|t| (t, weld)),
+  )
 }
 
 pub(crate) fn bit_or_impl(
@@ -878,6 +907,7 @@ pub(crate) fn bit_or_impl(
       ctx,
       MeshBooleanOp::Union,
       false,
+      None,
     ),
     _ => unimplemented!(),
   }
@@ -10371,32 +10401,13 @@ pub(crate) static BUILTIN_FN_IMPLS: phf::Map<
     join_impl(ctx, def_ix, arg_refs, args, kwargs)
   }),
   "union" => builtin_fn!(union, |def_ix, arg_refs, args, kwargs, ctx| {
-    let split = split_seams_kwarg(def_ix, arg_refs, args, kwargs);
-    eval_mesh_boolean(def_ix, arg_refs, args, kwargs, ctx, MeshBooleanOp::Union, split)
+    mesh_boolean_builtin(def_ix, arg_refs, args, kwargs, ctx, MeshBooleanOp::Union)
   }),
   "difference" => builtin_fn!(difference, |def_ix, arg_refs, args, kwargs, ctx| {
-    let split = split_seams_kwarg(def_ix, arg_refs, args, kwargs);
-    eval_mesh_boolean(
-      def_ix,
-      arg_refs,
-      args,
-      kwargs,
-      ctx,
-      MeshBooleanOp::Difference,
-      split,
-    )
+    mesh_boolean_builtin(def_ix, arg_refs, args, kwargs, ctx, MeshBooleanOp::Difference)
   }),
   "intersect" => builtin_fn!(intersect, |def_ix, arg_refs, args, kwargs, ctx| {
-    let split = split_seams_kwarg(def_ix, arg_refs, args, kwargs);
-    eval_mesh_boolean(
-      def_ix,
-      arg_refs,
-      args,
-      kwargs,
-      ctx,
-      MeshBooleanOp::Intersection,
-      split,
-    )
+    mesh_boolean_builtin(def_ix, arg_refs, args, kwargs, ctx, MeshBooleanOp::Intersection)
   }),
   "keys" => builtin_fn!(keys, |_def_ix, arg_refs, args, kwargs, _ctx| {
     map_ops::map_iter_impl::<{ MapIterMode::Keys }>(arg_refs, args, kwargs)
