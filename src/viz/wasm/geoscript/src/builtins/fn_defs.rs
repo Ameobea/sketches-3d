@@ -6283,7 +6283,7 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
             interned_name: Sym(0),
             valid_types: argtype_flags!(ArgType::Callable),
             default_value: DefaultValue::Required,
-            description: "Callable with signature `|vtx: Vec3, normal: Vec3|: Vec3` that will be invoked for each vertex in the new mesh, returning a new position for that vertex  An optional trailing parameter must be a destructured attribute bag naming the per-vertex data to read, e.g. `|pos, normal, {uv, color, ix}|`: any attribute on the mesh (see `set_attr`), plus `ix` (vertex index in `verts` order), `pos`, and `normal`.  Only the named keys are read, so omitting the bag costs nothing."
+            description: "Callable with signature `|vtx: Vec3, normal: Vec3|: Vec3` that will be invoked for each vertex in the new mesh, returning a new position for that vertex  An optional trailing parameter must be a destructured attribute bag naming the per-vertex data to read, e.g. `|pos, normal, {uv, color, ix}|`: any attribute on the mesh (see `set_attr`), plus `ix` (vertex index in `verts` order), `pos`, and `normal`.  Only the named keys are read, so omitting the bag costs nothing; likewise normals are only computed when the body references `normal`.  Without `refine`, the body is auto-vectorized under the same rules as `set_attr`."
           },
           ArgDef {
             name: "mesh",
@@ -9484,7 +9484,7 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
             interned_name: Sym(0),
             valid_types: argtype_flags!(ArgType::Callable),
             default_value: DefaultValue::Required,
-            description: "Callable with signature `|pos: vec3, normal: vec3|: vec3`.  Given the position and normal of each vertex in the mesh, returns a new position for that vertex in the output mesh.  An optional trailing parameter must be a destructured attribute bag naming the per-vertex data to read, e.g. `|pos, normal, {uv, color, ix}|`: any attribute on the mesh (see `set_attr`), plus `ix` (vertex index in `verts` order), `pos`, and `normal`.  Only the named keys are read, so omitting the bag costs nothing."
+            description: "Callable with signature `|pos: vec3, normal: vec3|: vec3`.  Given the position and normal of each vertex in the mesh, returns a new position for that vertex in the output mesh.  An optional trailing parameter must be a destructured attribute bag naming the per-vertex data to read, e.g. `|pos, normal, {uv, color, ix}|`: any attribute on the mesh (see `set_attr`), plus `ix` (vertex index in `verts` order), `pos`, and `normal`.  Only the named keys are read, so omitting the bag costs nothing; likewise normals are only computed when the body references `normal`.  Without `refine`, the body is auto-vectorized under the same rules as `set_attr`."
           },
           ArgDef {
             name: "mesh",
@@ -13457,7 +13457,7 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
             interned_name: Sym(0),
             valid_types: argtype_flags!(ArgType::Callable, ArgType::Sequence),
             default_value: DefaultValue::Required,
-            description: "Either a callable `|pos: vec3, normal: vec3, {...attrs}|: num | vec2 | vec3 | vec4` invoked once per vertex (see `warp` for the attribute bag), or a sequence with one value per vertex in `verts` order.  The value type sets the attribute's arity and must be the same for every vertex."
+            description: "Either a callable `|pos: vec3, normal: vec3, {...attrs}|: num | vec2 | vec3 | vec4` invoked once per vertex (see `warp` for the attribute bag), or a sequence with one value per vertex in `verts` order.  The value type sets the attribute's arity and must be the same for every vertex.  Without `refine`, a callable body is auto-vectorized like a `texture_zip` body whenever it stays inside the supported set; reading `ix` or calling mesh queries such as `sdf` falls back to the per-vertex interpreter."
           },
           ArgDef {
             name: "mesh",

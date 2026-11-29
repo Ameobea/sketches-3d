@@ -15,7 +15,10 @@ use mesh::{
 use nalgebra::{Vector2, Vector4};
 use smallvec::SmallVec;
 
-use crate::{ast::DestructurePattern, Callable, ErrorStack, EvalCtx, Value, EMPTY_KWARGS};
+use crate::{
+  ast::DestructurePattern, tex_vectorize::param_slot_referenced, Callable, ErrorStack, EvalCtx,
+  Plane, Value, EMPTY_KWARGS,
+};
 
 pub(crate) const IX_KEY: &str = "ix";
 
@@ -35,6 +38,7 @@ pub(crate) struct VertexCb<'a> {
   callable: &'a Rc<Callable>,
   /// `None` for non-closure callables, which get the plain positional invoke and no bag.
   plan: Option<Plan>,
+  n_fixed: usize,
 }
 
 impl<'a> VertexCb<'a> {
@@ -50,6 +54,7 @@ impl<'a> VertexCb<'a> {
       return Ok(Self {
         callable,
         plan: None,
+        n_fixed: fixed.len(),
       });
     };
     let params = &closure.params;
@@ -115,6 +120,7 @@ impl<'a> VertexCb<'a> {
     Ok(Self {
       callable,
       plan: Some(plan),
+      n_fixed: fixed.len(),
     })
   }
 
@@ -123,7 +129,13 @@ impl<'a> VertexCb<'a> {
     match &self.plan {
       None => true,
       Some(p) => {
-        p.n_fixed > i
+        let Callable::Closure(c) = &**self.callable else {
+          unreachable!()
+        };
+        let by_param = p.n_fixed > i
+          && (!matches!(c.params[i].ident, DestructurePattern::Ident(..))
+            || param_slot_referenced(c, c.resolved.param_slots[i] as usize));
+        by_param
           || p
             .bag
             .iter()
@@ -184,6 +196,124 @@ impl<'a> VertexCb<'a> {
       prefilled.push((*slot, v));
     }
     ctx.invoke_closure_prefilled(self.callable, closure, &fixed[..plan.n_fixed], prefilled)
+  }
+
+  /// The callback's value at every vertex in `keys`, each passed through `lanes`; `fixed(i, k)`
+  /// is fixed param `i` at `k`. With `vectorize`, bodies the vectorizer supports run as
+  /// whole-mesh kernel passes and `lanes` only sees the first vertex's value.
+  pub fn eval_all(
+    &self,
+    ctx: &EvalCtx,
+    attrs_from: &LinkedMesh<()>,
+    keys: &[VertexKey],
+    vectorize: bool,
+    fixed: impl Fn(usize, VertexKey) -> Vec3,
+    mut lanes: impl FnMut(Value) -> Result<[f32; 4], ErrorStack>,
+    wrap_err: impl Fn(ErrorStack) -> ErrorStack,
+  ) -> Result<Vec<[f32; 4]>, ErrorStack> {
+    let fast = match vectorize {
+      true => self
+        .try_vectorized(ctx, attrs_from, keys, &fixed)
+        .transpose()?,
+      false => None,
+    };
+    let mut vals = Vec::new();
+    if fast.is_none() || ctx.tex_vectorize.verify.get() {
+      vals.reserve(keys.len());
+      for &k in keys {
+        let args: SmallVec<[Value; 3]> = (0..self.n_fixed)
+          .map(|i| Value::Vec3(fixed(i, k)))
+          .collect();
+        let v = self.invoke(ctx, &args, attrs_from, k).map_err(&wrap_err)?;
+        vals.push(lanes(v)?);
+      }
+    }
+    let Some(planes) = fast else {
+      return Ok(vals);
+    };
+    let fast_vals: Vec<[f32; 4]> = (0..keys.len())
+      .map(|i| std::array::from_fn(|c| planes.get(c).map_or(0., |p| p[i])))
+      .collect();
+    let [x, y, z, w] = fast_vals[0];
+    lanes(match planes.len() {
+      1 => Value::Float(x),
+      2 => Value::Vec2(Vector2::new(x, y)),
+      3 => Value::Vec3(Vec3::new(x, y, z)),
+      _ => Value::Vec4(Rc::new(Vector4::new(x, y, z, w))),
+    })?;
+    let same = |(a, b): (&f32, &f32)| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan();
+    if !vals.is_empty()
+      && !vals
+        .iter()
+        .flatten()
+        .zip(fast_vals.iter().flatten())
+        .all(same)
+    {
+      return Err(ErrorStack::new(
+        "VECTORIZE_VERIFY: vectorized per-vertex callback differs from the scalar result",
+      ));
+    }
+    Ok(fast_vals)
+  }
+
+  fn try_vectorized(
+    &self,
+    ctx: &EvalCtx,
+    attrs_from: &LinkedMesh<()>,
+    keys: &[VertexKey],
+    fixed: impl Fn(usize, VertexKey) -> Vec3,
+  ) -> Option<Result<Vec<Rc<Plane>>, ErrorStack>> {
+    let plan = self.plan.as_ref()?;
+    // A bag only follows a full set of fixed params, so `Source::Fixed` never indexes past these.
+    let mut arities = vec![3u8; plan.n_fixed];
+    let mut chans = Vec::new();
+    let mut bag = Vec::with_capacity(plan.bag.len());
+    for (slot, src) in &plan.bag {
+      let input = match src {
+        Source::Fixed(i) => *i,
+        Source::Ix => return None,
+        Source::Attr(name) => {
+          let ch = &attrs_from.vertex_channels[name];
+          arities.push(ch.store.arity() as u8);
+          chans.push(ch);
+          arities.len() - 1
+        }
+      };
+      bag.push((*slot as u16, input as u8));
+    }
+    let pack = || {
+      let mut planes = Vec::new();
+      let mut push = |arity: usize, at: &dyn Fn(VertexKey) -> Option<[f32; 4]>| {
+        let mut chs = vec![Vec::with_capacity(keys.len()); arity];
+        for &k in keys {
+          let v = at(k)?;
+          for (c, ch) in chs.iter_mut().enumerate() {
+            ch.push(v[c]);
+          }
+        }
+        planes.extend(chs.into_iter().map(|ch| Rc::new(Plane::adopt(ch))));
+        Some(())
+      };
+      for i in 0..plan.n_fixed {
+        push(3, &|k| {
+          let v = fixed(i, k);
+          Some([v.x, v.y, v.z, 0.])
+        })?;
+      }
+      for ch in &chans {
+        push(ch.store.arity(), &|k| ch.get(k))?;
+      }
+      Some(planes)
+    };
+    crate::tex_vectorize::try_vectorized_vertex(
+      ctx,
+      self.callable,
+      &arities,
+      plan.n_fixed,
+      &bag,
+      keys.len(),
+      pack,
+    )
   }
 }
 

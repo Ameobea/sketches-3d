@@ -995,3 +995,33 @@ plate = grid(4, 4) | surface_chart(v3(0), up=v3(0, 0, -1))
   });
   assert!(on_ridge.count() >= 3);
 }
+
+#[test]
+fn set_attr_vectorizes_bit_identical() {
+  let ctx = crate::EvalCtx::default();
+  ctx.tex_vectorize.no_vectorize.set(false);
+  ctx.tex_vectorize.verify.set(true);
+  let src = r#"
+s = 2
+m = icosphere(radius=1, resolution=3)
+  | set_attr("h", |p| p.y * s)
+  | set_attr("nc", |p: vec3, n: vec3|: vec3 n * 0.5 + 0.5)
+  | set_attr("bag_n", |_p, _n, {normal, h}| normal.x + h)
+  | set_attr("color", |p, n, {h, nc}| {
+    c = if h > 0.5 { v3(0.5, 0.5, 1) } else { v3(1) }
+    c * nc.y * (1 - smoothstep(0, 2, abs(p.x)))
+  })
+  | set_attr("slow", |p, n, {ix, h}| ix + h)
+  | warp(|p, n, {h}| p + n * sin(p.x * 4) * 0.1 * h)
+w = m -> |p| p * v3(1, 2, 1)
+"#;
+  crate::parse_and_eval_program_with_ctx(src.to_string(), &ctx, false).unwrap();
+  let reports = ctx.tex_vectorize.reports.borrow();
+  assert_eq!(reports.len(), 6, "{reports:?}");
+  assert!(reports.values().all(|r| r.vectorized), "{reports:?}");
+  let m = ctx.get_global("m").unwrap();
+  let m = &m.as_mesh().unwrap().mesh;
+  for name in ["h", "nc", "bag_n", "color", "slow"] {
+    assert!(all_have(m, name), "{name}");
+  }
+}

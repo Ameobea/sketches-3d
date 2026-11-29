@@ -1098,36 +1098,41 @@ pub(crate) fn warp_impl(
   };
   let wrap_err = |err: ErrorStack| err.wrap("error calling warp cb");
 
-  let mut vals: FxHashMap<VertexKey, Lanes> = FxHashMap::default();
-  for (k, v) in out.vertices.iter() {
-    let normal = out.displacement_normal(k).unwrap_or_default();
-    let warped = cb
-      .invoke(
-        ctx,
-        &[Value::Vec3(v.position), Value::Vec3(normal)],
-        &out,
-        k,
-      )
-      .map_err(wrap_err)?;
-    vals.insert(k, pos(warped)?);
-  }
+  let keys: Vec<VertexKey> = out.vertices.keys().collect();
+  let warped = cb.eval_all(
+    ctx,
+    &out,
+    &keys,
+    refine.is_none(),
+    |i, k| match i {
+      0 => out.vertices[k].position,
+      _ => out.displacement_normal(k).unwrap_or_default(),
+    },
+    pos,
+    wrap_err,
+  )?;
   // Positions are linear across a face, so a warped probe off the corners' lerp is exactly the
   // warp's deviation from the flat triangle.
-  if let Some(r) = &refine {
-    refine_field(
-      &mut out,
-      &mesh.transform,
-      &mut vals,
-      r,
-      None,
-      |m, p, site| {
-        pos(
-          cb.invoke_fixed(ctx, &[Value::Vec3(p), Value::Vec3(site.normal(m))])
-            .map_err(wrap_err)?,
-        )
-      },
-    )?;
-  }
+  let Some(r) = &refine else {
+    for (k, [x, y, z, _]) in keys.into_iter().zip(warped) {
+      out.vertices[k].position = Vec3::new(x, y, z);
+    }
+    return Ok(wrap(ctx, mesh, out));
+  };
+  let mut vals: FxHashMap<VertexKey, Lanes> = keys.into_iter().zip(warped).collect();
+  refine_field(
+    &mut out,
+    &mesh.transform,
+    &mut vals,
+    r,
+    None,
+    |m, p, site| {
+      pos(
+        cb.invoke_fixed(ctx, &[Value::Vec3(p), Value::Vec3(site.normal(m))])
+          .map_err(wrap_err)?,
+      )
+    },
+  )?;
   for (k, v) in out.vertices.iter_mut() {
     let [x, y, z, _] = vals[&k];
     v.position = Vec3::new(x, y, z);

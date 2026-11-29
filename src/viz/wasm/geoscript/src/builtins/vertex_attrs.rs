@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 use fxhash::FxHashMap;
 use mesh::{
@@ -184,14 +184,14 @@ pub(crate) fn set_attr_impl(
   let mut out = (*mesh.mesh).clone();
   let mut keys: Vec<VertexKey> = out.vertices.keys().collect();
   let mut vals: Vec<[f32; 4]> = Vec::with_capacity(keys.len());
-  let mut arity: Option<Arity> = None;
-  let mut check = |v: Value| -> Result<[f32; 4], ErrorStack> {
+  let arity: Cell<Option<Arity>> = Cell::new(None);
+  let check = |v: Value| -> Result<[f32; 4], ErrorStack> {
     let a = arity_of(&v).ok_or_else(|| {
       ErrorStack::new(format!(
         "`set_attr` values must be numbers or vectors; got {v:?}"
       ))
     })?;
-    match arity {
+    match arity.get() {
       Some(prev) if prev != a => {
         return Err(ErrorStack::new(format!(
           "`set_attr` values must all have the same type; got both {} and {}",
@@ -199,7 +199,7 @@ pub(crate) fn set_attr_impl(
           arity_name(a)
         )))
       }
-      _ => arity = Some(a),
+      _ => arity.set(Some(a)),
     }
     Ok(lanes(&v))
   };
@@ -220,14 +220,18 @@ pub(crate) fn set_attr_impl(
       {
         out.compute_vertex_displacement_normals();
       }
-      for &k in &keys {
-        let pos = out.vertices[k].position;
-        let normal = out.displacement_normal(k).unwrap_or_default();
-        let v = cb
-          .invoke(ctx, &[Value::Vec3(pos), Value::Vec3(normal)], &out, k)
-          .map_err(|err| err.wrap("error calling `set_attr` callback"))?;
-        vals.push(check(v)?);
-      }
+      vals = cb.eval_all(
+        ctx,
+        &out,
+        &keys,
+        refine.is_none(),
+        |i, k| match i {
+          0 => out.vertices[k].position,
+          _ => out.displacement_normal(k).unwrap_or_default(),
+        },
+        &check,
+        |err| err.wrap("error calling `set_attr` callback"),
+      )?;
       if let Some(r) = &refine {
         let mut by_key: FxHashMap<VertexKey, [f32; 4]> =
           keys.iter().copied().zip(vals.iter().copied()).collect();
@@ -269,7 +273,7 @@ pub(crate) fn set_attr_impl(
     _ => unreachable!(),
   }
 
-  let arity = arity.unwrap_or(Arity::Scalar);
+  let arity = arity.get().unwrap_or(Arity::Scalar);
   if let Some(spec) = attrs::known(name) {
     if !spec.arities.contains(&arity) {
       let allowed: Vec<_> = spec.arities.iter().map(|&a| arity_name(a)).collect();

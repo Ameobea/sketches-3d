@@ -4576,7 +4576,7 @@ mod sk {
   }
 }
 
-fn param_slot_referenced(closure: &Closure, slot: usize) -> bool {
+pub(crate) fn param_slot_referenced(closure: &Closure, slot: usize) -> bool {
   let mut referenced = false;
   for stmt in &closure.body.0 {
     walk_stmt_shallow(stmt, &mut |e: &Expr| match e {
@@ -4618,13 +4618,20 @@ enum CompileKind<'a> {
   Zip { arities: &'a [u8] },
   /// `texture(w, h, |uv, x_ix, y_ix| …)`
   Generator,
+  /// Per-vertex callback `|fixed…, {bag}|`: the first `n_fixed` params bind to the leading
+  /// inputs, then each bag entry binds its frame slot to an input index.
+  Vertex {
+    arities: &'a [u8],
+    n_fixed: usize,
+    bag: &'a [(u16, u8)],
+  },
 }
 
-impl CompileKind<'_> {
-  fn n_inputs(self) -> usize {
+impl<'a> CompileKind<'a> {
+  fn arities(self) -> &'a [u8] {
     match self {
-      CompileKind::Zip { arities } => arities.len(),
-      CompileKind::Generator => 0,
+      CompileKind::Zip { arities } | CompileKind::Vertex { arities, .. } => arities,
+      CompileKind::Generator => &[],
     }
   }
 
@@ -4634,6 +4641,11 @@ impl CompileKind<'_> {
     match self {
       CompileKind::Zip { arities } => (1u8, arities).hash(&mut h),
       CompileKind::Generator => 0u8.hash(&mut h),
+      CompileKind::Vertex {
+        arities,
+        n_fixed,
+        bag,
+      } => (2u8, arities, n_fixed, bag).hash(&mut h),
     }
     h.finish()
   }
@@ -4645,10 +4657,15 @@ fn compile(
   closure: &Closure,
   kind: CompileKind,
 ) -> Result<(Plan, Vec<Value>), CErr> {
-  let (xy_from, max_params) = (kind.n_inputs() + 1, kind.n_inputs() + 3);
-  prefilter(closure, Some(xy_from))?;
-  for param in closure.params.iter() {
-    if !matches!(param.ident, crate::ast::DestructurePattern::Ident(_, _)) {
+  let arities = kind.arities();
+  let (n_bound, xy_from, max_params) = match kind {
+    CompileKind::Vertex { n_fixed, .. } => (n_fixed, None, n_fixed + 1),
+    _ => (arities.len(), Some(arities.len() + 1), arities.len() + 3),
+  };
+  prefilter(closure, xy_from)?;
+  for (i, param) in closure.params.iter().enumerate() {
+    let is_bag = xy_from.is_none() && i == n_bound;
+    if !is_bag && !matches!(param.ident, crate::ast::DestructurePattern::Ident(_, _)) {
       return bail("destructuring closure param", SourceLoc::default());
     }
   }
@@ -4689,25 +4706,35 @@ fn compile(
     Rc::clone(callable),
   );
 
-  // Params 0..N are the input texels — each a contiguous block of the concatenated input
-  // planes — then uv. uv binds to the shared ctx-cached planes (zero ops, zero copies) and
-  // only when the body actually references it, so uniform bodies never build the planes.
-  if let CompileKind::Zip { arities } = kind {
-    let mut base = 0usize;
-    for (i, &arity) in arities.iter().enumerate() {
-      if i < closure.params.len() {
-        let mut chans = ArrayVec::new();
-        for c in 0..arity as usize {
-          chans.push(Src::In((base + c) as u8));
-        }
-        compiler.cur_mut().slot_abs[meta.param_slots[i] as usize] =
-          SlotState::Varying(VV { chans, mask: false });
-      }
-      base += arity as usize;
+  // Params 0..N are the inputs — each a contiguous block of the concatenated input planes —
+  // then uv. uv binds to the shared ctx-cached planes (zero ops, zero copies) and only when
+  // the body actually references it, so uniform bodies never build the planes.
+  let input_vv = |i: usize| {
+    let base: usize = arities[..i].iter().map(|&a| a as usize).sum();
+    VV {
+      chans: (0..arities[i] as usize)
+        .map(|c| Src::In((base + c) as u8))
+        .collect(),
+      mask: false,
+    }
+  };
+  for (i, param) in closure.params.iter().enumerate().take(n_bound) {
+    let vv = input_vv(i);
+    if xy_from.is_none()
+      && param
+        .type_hint
+        .is_some_and(|h| !Compiler::hint_fits(h, &vv))
+    {
+      return bail("param type hint mismatch", SourceLoc::default());
+    }
+    compiler.cur_mut().slot_abs[meta.param_slots[i] as usize] = SlotState::Varying(vv);
+  }
+  if let CompileKind::Vertex { bag, .. } = kind {
+    for &(slot, input) in bag {
+      compiler.cur_mut().slot_abs[slot as usize] = SlotState::Varying(input_vv(input as usize));
     }
   }
-  let uv_param_ix = xy_from - 1;
-  if closure.params.len() > uv_param_ix {
+  if let Some(uv_param_ix) = xy_from.map(|x| x - 1).filter(|&i| closure.params.len() > i) {
     let uv_slot = meta.param_slots[uv_param_ix] as usize;
     if param_slot_referenced(closure, uv_slot) {
       let mut chans = ArrayVec::new();
@@ -4825,10 +4852,7 @@ fn compile(
       n_folded: compiler.n_folded,
       n_cse: compiler.n_cse,
       n_dead,
-      input_arities: match kind {
-        CompileKind::Zip { arities } => arities.to_vec(),
-        CompileKind::Generator => Vec::new(),
-      },
+      input_arities: arities.to_vec(),
     },
     compiler.uni_vals,
   ))
@@ -4976,26 +5000,36 @@ fn cache_plan(state: &VectorizeState, key: PlanKey, entry: PlanEntry) {
   }
 }
 
+/// The vectorized fast path for a per-vertex callback over `n` vertices: one plane per output
+/// channel. `arities` are the input channel counts, `bag` maps bag frame slots to input
+/// indices, and `input` packs the planes (`None` = some vertex lacks a value). `None` ⇒ invoke
+/// per vertex.
+pub(crate) fn try_vectorized_vertex(
+  ctx: &EvalCtx,
+  cb: &Rc<Callable>,
+  arities: &[u8],
+  n_fixed: usize,
+  bag: &[(u16, u8)],
+  n: usize,
+  input: impl FnOnce() -> Option<Vec<Rc<Plane>>>,
+) -> Option<Result<Vec<Rc<Plane>>, ErrorStack>> {
+  let kind = CompileKind::Vertex {
+    arities,
+    n_fixed,
+    bag,
+  };
+  run_vectorized(ctx, cb, kind, (n, 1), input)
+}
+
 fn try_vectorized(
   ctx: &EvalCtx,
   cb: &Rc<Callable>,
   target: VecTarget,
 ) -> Option<Result<Value, ErrorStack>> {
-  let state = &ctx.tex_vectorize;
-  if state.no_vectorize.get() {
-    return None;
-  }
-  let Callable::Closure(closure) = &**cb else {
-    return None;
-  };
   let (w, h) = match target {
     VecTarget::Zip { texs } => (texs[0].width, texs[0].height),
     VecTarget::Gen { w, h, .. } => (w, h),
   };
-  if w * h < MIN_TEXELS {
-    return None;
-  }
-
   let arities: Vec<u8> = match target {
     VecTarget::Zip { texs } => texs.iter().map(|t| t.channels as u8).collect(),
     VecTarget::Gen { .. } => Vec::new(),
@@ -5004,6 +5038,60 @@ fn try_vectorized(
     VecTarget::Zip { .. } => CompileKind::Zip { arities: &arities },
     VecTarget::Gen { .. } => CompileKind::Generator,
   };
+  let input = || {
+    Some(match target {
+      VecTarget::Zip { texs } => texs.iter().flat_map(|t| t.as_planes()).collect(),
+      VecTarget::Gen { .. } => Vec::new(),
+    })
+  };
+  let planes = match run_vectorized(ctx, cb, kind, (w, h), input)? {
+    Ok(planes) => planes,
+    Err(e) => return Some(Err(e)),
+  };
+  let channels = planes.len();
+  let storage = TexStorage::planes(planes);
+  Some(Ok(Value::Texture(Rc::new(match target {
+    VecTarget::Zip { texs } => TextureHandle {
+      channels,
+      storage,
+      mips: Default::default(),
+      ..texs[0].clone()
+    },
+    VecTarget::Gen { w, h, wrap } => TextureHandle {
+      storage,
+      width: w,
+      height: h,
+      channels,
+      wrap,
+      min_filter: None,
+      mag_filter: None,
+      format: None,
+      transform: crate::Mat4::identity(),
+      mips: Default::default(),
+    },
+  }))))
+}
+
+/// Compile-or-replay `cb`'s plan and run it over `w * h` elements of `input`'s planes.
+fn run_vectorized(
+  ctx: &EvalCtx,
+  cb: &Rc<Callable>,
+  kind: CompileKind,
+  (w, h): (usize, usize),
+  input: impl FnOnce() -> Option<Vec<Rc<Plane>>>,
+) -> Option<Result<Vec<Rc<Plane>>, ErrorStack>> {
+  let state = &ctx.tex_vectorize;
+  if state.no_vectorize.get() {
+    return None;
+  }
+  let Callable::Closure(closure) = &**cb else {
+    return None;
+  };
+  if w * h < MIN_TEXELS {
+    return None;
+  }
+
+  let arities = kind.arities();
   let key = PlanKey {
     body_id: closure.resolved.id,
     input_sig: kind.sig(),
@@ -5111,9 +5199,9 @@ fn try_vectorized(
     abort("uniform shape changed");
     return None;
   };
-  let input: Vec<Rc<Plane>> = match target {
-    VecTarget::Zip { texs } => texs.iter().flat_map(|t| t.as_planes()).collect(),
-    VecTarget::Gen { .. } => Vec::new(),
+  let Some(input) = input() else {
+    abort("an input has no value for some element");
+    return None;
   };
   let uv = plan.uses_uv.then(|| uv_planes_for(ctx, w, h));
   let profile = state.profile.get();
@@ -5140,29 +5228,7 @@ fn try_vectorized(
     render_plan(&plan, &uni, &step_ms, total_ms, kind, w, h, !fresh, loc)
   });
   report_with(true, None, loc, listing);
-
-  let channels = planes.len();
-  let storage = TexStorage::planes(planes);
-  Some(Ok(Value::Texture(Rc::new(match target {
-    VecTarget::Zip { texs } => TextureHandle {
-      channels,
-      storage,
-      mips: Default::default(),
-      ..texs[0].clone()
-    },
-    VecTarget::Gen { w, h, wrap } => TextureHandle {
-      storage,
-      width: w,
-      height: h,
-      channels,
-      wrap,
-      min_filter: None,
-      mag_filter: None,
-      format: None,
-      transform: crate::Mat4::identity(),
-      mips: Default::default(),
-    },
-  }))))
+  Some(Ok(planes))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -5238,17 +5304,15 @@ fn render_plan(
 ) -> String {
   use std::fmt::Write as _;
   let mut o = String::new();
+  let chs = || {
+    let chs: Vec<_> = kind.arities().iter().map(|a| format!("{a}ch")).collect();
+    chs.join(",")
+  };
   let what = match kind {
     CompileKind::Zip { arities: [ar] } => format!("map {ar}ch"),
-    CompileKind::Zip { arities } => format!(
-      "zip {}",
-      arities
-        .iter()
-        .map(|a| format!("{a}ch"))
-        .collect::<Vec<_>>()
-        .join(",")
-    ),
+    CompileKind::Zip { .. } => format!("zip {}", chs()),
     CompileKind::Generator => "generator".into(),
+    CompileKind::Vertex { .. } => format!("vertex {}", chs()),
   };
   let peak_bytes = plan.peak_regs as f64 * (w * h * 4) as f64;
   let peak = if peak_bytes >= 1024. * 1024. {
