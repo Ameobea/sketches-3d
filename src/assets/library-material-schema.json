@@ -372,8 +372,8 @@
                   ]
                 },
                 "vertexAttrs": {
-                  "description": "Custom per-vertex attributes the shaders read, by name and GLSL type. Each is declared as an\n`attribute` in the vertex stage and forwarded to the fragment stage as `v_<name>`.",
-                  "markdownDescription": "Custom per-vertex attributes the shaders read, by name and GLSL type. Each is declared as an\n`attribute` in the vertex stage and forwarded to the fragment stage as `v_<name>`.",
+                  "description": "Custom per-vertex attributes the shaders read, by name and GLSL type. Each is declared as an\n`attribute` in the vertex stage and forwarded to the fragment stage as `v_<name>`. Geoscript\nmeshes rendered with the material must carry each one; they export without `render(attrs=)`.",
+                  "markdownDescription": "Custom per-vertex attributes the shaders read, by name and GLSL type. Each is declared as an\n`attribute` in the vertex stage and forwarded to the fragment stage as `v_<name>`. Geoscript\nmeshes rendered with the material must carry each one; they export without `render(attrs=)`.",
                   "type": "object",
                   "propertyNames": {
                     "type": "string"
@@ -389,9 +389,19 @@
                   }
                 },
                 "stackIndexAttr": {
-                  "description": "Float per-vertex attribute (exported via `render(attrs=[...])`) used as the stack\ninterpolation index, clamped to [0,1]. Ignored when `shaders.stackIndexShader` is set;\noverrides `props.stackIndex`. Declared as a vertex attr automatically.",
-                  "markdownDescription": "Float per-vertex attribute (exported via `render(attrs=[...])`) used as the stack\ninterpolation index, clamped to [0,1]. Ignored when `shaders.stackIndexShader` is set;\noverrides `props.stackIndex`. Declared as a vertex attr automatically.",
+                  "description": "Float per-vertex attribute used as the stack interpolation index (clamped to [0,1]) when\nthe stack index source is `attr`; defaults to `stack_index`. Declared as a vertex attr\nautomatically.",
+                  "markdownDescription": "Float per-vertex attribute used as the stack interpolation index (clamped to [0,1]) when\nthe stack index source is `attr`; defaults to `stack_index`. Declared as a vertex attr\nautomatically.",
                   "type": "string"
+                },
+                "stackIndexSource": {
+                  "description": "Stack index source: the `props.stackIndex` uniform, the `stackIndexAttr` vertex attr, or\n`shaders.stackIndexShader`. Unset infers shader > attr > uniform from which are set.",
+                  "markdownDescription": "Stack index source: the `props.stackIndex` uniform, the `stackIndexAttr` vertex attr, or\n`shaders.stackIndexShader`. Unset infers shader > attr > uniform from which are set.",
+                  "type": "string",
+                  "enum": [
+                    "uniform",
+                    "attr",
+                    "shader"
+                  ]
                 },
                 "useGeneratedUVs": {
                   "type": "boolean"

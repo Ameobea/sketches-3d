@@ -278,6 +278,7 @@ export interface CustomShaderShaders {
 }
 
 export type VertexAttrType = 'float' | 'vec2' | 'vec3' | 'vec4';
+export type StackIndexSource = 'uniform' | 'attr' | 'shader';
 
 export interface CustomShaderOptions {
   /** Multi-tap anisotropic footprint oversampling for the color slot. */
@@ -354,6 +355,10 @@ export interface CustomShaderOptions {
   /** Float vertex attribute read as the stack interpolation index (clamped to [0,1]) when no
    *  `stackIndexShader` is set; takes precedence over the `stackIndex` prop. */
   stackIndexAttr?: string;
+  /** Where the stack index comes from: the `stackIndex` prop, the `stackIndexAttr` vertex attr
+   *  (default name `stack_index`), or the `stackIndexShader` slot. Unset infers shader > attr >
+   *  uniform from which of those are set. */
+  stackIndexSource?: StackIndexSource;
   /**
    * Enables procedural Parallax Occlusion Mapping.  The fragment shader
    * raymarches a height field and shades the displaced hit point, giving the

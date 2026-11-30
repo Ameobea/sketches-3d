@@ -8,6 +8,7 @@ import type {
   RenderedGizmo,
   TextureDetail,
   TextureParamsEntry,
+  WorkerRunJob,
   WorkerRunPayload,
 } from './runner/types';
 import type { TreeKind } from './geotoyAPIClient';
@@ -38,6 +39,8 @@ export interface GeoscriptJob {
   availableMaterials?: string[];
   /** Default material name applied to meshes that don't call `set_material`. */
   defaultMaterialName?: string | null;
+  /** Vertex attrs each available material reads; see `WorkerRunJob.materialAttrs`. */
+  materialAttrs?: WorkerRunJob['materialAttrs'];
   /**
    * Per-tab ambient scopes for multi-tab composition runs (dep tabs first, entry tab last);
    * takes precedence over `ambientSources`/`includePrelude`-derived ambients.
@@ -106,6 +109,7 @@ export class GeoscriptExecutor {
       materials: job.availableMaterials
         ? { defaultName: job.defaultMaterialName ?? null, available: job.availableMaterials }
         : undefined,
+      materialAttrs: job.materialAttrs,
       clearConstEvalCache: job.collectMetadata,
       asyncDeps: job.asyncDeps.filter(d => d !== 'text_to_path') as (keyof GeoscriptAsyncDeps)[],
     }));

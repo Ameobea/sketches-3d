@@ -6706,7 +6706,7 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
             interned_name: Sym(0),
             valid_types: argtype_flags!(ArgType::Sequence, ArgType::Nil),
             default_value: DefaultValue::Optional(|| Value::Nil),
-            description: "Names of custom per-vertex attributes (see `set_attr`) to export as GPU vertex attributes, in addition to the well-known `uv`, `tangent`, and `color` which always export.  Each named attribute must exist on the mesh.  Exported attributes are available to custom shaders as `attribute`s of the same name."
+            description: "Names of custom per-vertex attributes (see `set_attr`) to export as GPU vertex attributes, in addition to the well-known `uv`, `tangent`, and `color` which always export.  Each named attribute must exist on the mesh.  Rarely needed: attributes declared in the vertex attrs of the mesh's material export automatically and are readable in its shader slots as `v_<name>`."
           },
         ],
         description: "Renders a mesh to the scene",
@@ -6739,7 +6739,7 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
             interned_name: Sym(0),
             valid_types: argtype_flags!(ArgType::Sequence, ArgType::Nil),
             default_value: DefaultValue::Optional(|| Value::Nil),
-            description: "Names of custom per-vertex attributes (see `set_attr`) to export as GPU vertex attributes, in addition to the well-known `uv`, `tangent`, and `color` which always export.  Each named attribute must exist on the mesh.  Exported attributes are available to custom shaders as `attribute`s of the same name."
+            description: "Names of custom per-vertex attributes (see `set_attr`) to export as GPU vertex attributes, in addition to the well-known `uv`, `tangent`, and `color` which always export.  Each named attribute must exist on the mesh.  Rarely needed: attributes declared in the vertex attrs of the mesh's material export automatically and are readable in its shader slots as `v_<name>`."
           },
         ],
         description: "Renders a sequence of entities to the scene.  The sequence can contain a heterogeneous mix of meshes, lights, and paths (`Seq<Vec3>` or `Seq<Vec2>`).  `Vec2` paths are rendered in the XZ plane.  Each entity will be rendered separately.",

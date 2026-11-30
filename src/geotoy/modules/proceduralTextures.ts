@@ -219,9 +219,34 @@ const applyGeneratedTexture = (tex: THREE.DataTexture | THREE.DataArrayTexture, 
   tex.needsUpdate = true;
 };
 
-/** In-place upload of a run's outputs into any matching placeholder textures. Stack
- *  outputs only match stack-handle entries (and vice versa) since the handle key encodes
- *  stack-ness — a kind change under the same output name needs a re-pick, not an upload. */
+/** Flips the stack-ness of handles whose output changed kind under the same name
+ *  (`render_texture` ↔ `render_texture_stack`) and registers the new placeholder so the
+ *  following upload fills it. Mutates `defs`. */
+export const retargetProceduralHandles = (
+  defs: Record<string, MaterialDef>,
+  textures: GeneratedTexture[]
+) => {
+  const stackByOutput = new Map(
+    textures.map(t => [t.sourceModule.split(':')[0] + ':' + t.name, t.layers > 1])
+  );
+  for (const def of Object.values(defs)) {
+    if (def.type !== 'customShader' || !def.props) {
+      continue;
+    }
+    for (const slot of TEXTURE_SLOTS) {
+      const parsed = parseProceduralHandle(def.props[slot] ?? '');
+      const stack = parsed && stackByOutput.get(`${parsed.tabId}:${parsed.output}`);
+      if (!parsed || stack == null || stack === parsed.stack) {
+        continue;
+      }
+      def.props[slot] = buildProceduralHandle(parsed.tabId, parsed.output, stack);
+      getProceduralTexture(def.props[slot]);
+    }
+  }
+};
+
+/** In-place upload of a run's outputs into any matching placeholder textures. The handle key
+ *  encodes stack-ness, so stack outputs only match stack-handle entries (and vice versa). */
 export const uploadProceduralTextures = (textures: GeneratedTexture[]) => {
   for (const t of textures) {
     const sep = t.sourceModule.indexOf(':');

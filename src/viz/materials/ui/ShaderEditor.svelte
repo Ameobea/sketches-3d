@@ -1,10 +1,17 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
+  import type { VertexAttrType } from 'src/viz/shaders/customShader.types';
   import type { EditorView } from 'codemirror';
   import type { KeyBinding } from '@codemirror/view';
   import { untrack } from 'svelte';
   import { buildEditor, buildGLSLLanguage } from 'src/geoscript/editor';
-  import { buildDefaultShaders, editorSlotNames, type ShaderSlots } from './shaderSlots';
+  import {
+    buildDefaultShaders,
+    editorSlotNames,
+    shaderReference,
+    type ShaderRefSection,
+    type ShaderSlots,
+  } from './shaderSlots';
 
   type State = { type: 'physical' | 'basic'; shaders: ShaderSlots };
 
@@ -13,12 +20,49 @@
     onchange,
     onclose,
     pomEnabled = false,
+    error = null,
+    attrs = {},
+    availableAttrs = {},
+    onaddattr,
+    uniforms = {},
   }: {
     state: State;
     onchange: (newState: State) => void;
     onclose: () => void;
     pomEnabled?: boolean;
+    error?: string | null;
+    /** Vertex attrs the material declares, name → GLSL type. */
+    attrs?: Record<string, string>;
+    /** Attrs on the meshes last rendered with the material, name → GLSL type. */
+    availableAttrs?: Record<string, VertexAttrType>;
+    onaddattr?: (name: string, type: VertexAttrType) => void;
+    /** The material's custom uniforms, name → GLSL type. */
+    uniforms?: Record<string, string>;
   } = $props();
+
+  let referenceOpen = $state(true);
+  const reference = $derived<ShaderRefSection[]>([
+    ...shaderReference(shaderState.type),
+    ...(shaderState.type === 'physical'
+      ? [
+          {
+            title: 'vertex attrs',
+            entries: Object.keys(attrs).length
+              ? Object.entries(attrs).map(([name, t]) => ({ decl: `${t} v_${name}` }))
+              : [{ decl: 'none declared', doc: "add them in the material's vertex attrs" }],
+          },
+        ]
+      : []),
+    ...(Object.keys(uniforms).length
+      ? [
+          {
+            title: 'custom uniforms',
+            entries: Object.entries(uniforms).map(([name, t]) => ({ decl: `${t} ${name}` })),
+          },
+        ]
+      : []),
+  ]);
+  const undeclaredAttrs = $derived(Object.entries(availableAttrs).filter(([name]) => !(name in attrs)));
 
   let codemirrorContainer = $state<HTMLDivElement | null>(null);
   let editorView = $state<EditorView | null>(null);
@@ -118,7 +162,38 @@
         </div>
       </div>
       <div bind:this={codemirrorContainer} class="codemirror-wrapper"></div>
+      <div class="reference" class:collapsed={!referenceOpen}>
+        <button class="reference-toggle" onclick={() => (referenceOpen = !referenceOpen)}>
+          {referenceOpen ? '[-] in scope' : '[+]'}
+        </button>
+        {#if referenceOpen}
+          {#each reference as section (section.title)}
+            <div class="reference-title">{section.title}</div>
+            {#each section.entries as entry (entry.decl)}
+              <div class="reference-entry">
+                <code>{entry.decl}</code>
+                {#if entry.doc}<span>{entry.doc}</span>{/if}
+              </div>
+            {/each}
+          {/each}
+          {#if onaddattr && undeclaredAttrs.length}
+            <div class="reference-title">on meshes, undeclared</div>
+            {#each undeclaredAttrs as [name, type] (name)}
+              <div class="reference-entry">
+                <code>
+                  {type}
+                  {name}
+                  <button class="add-attr" onclick={() => onaddattr(name, type)}>[declare]</button>
+                </code>
+              </div>
+            {/each}
+          {/if}
+        {/if}
+      </div>
     </div>
+    {#if error}
+      <pre class="error">{error}</pre>
+    {/if}
   </div>
   <div class="actions">
     <button onclick={cancel}>cancel</button>
@@ -185,6 +260,79 @@
     font-size: 12px;
     cursor: pointer;
     padding: 8px;
+  }
+
+  .reference {
+    width: 250px;
+    min-width: 250px;
+    overflow-y: auto;
+    border-left: 1px solid #555;
+    background: #222;
+    font-family: 'IBM Plex Mono', 'Hack', 'Roboto Mono', 'Courier New', Courier, monospace;
+    font-size: 12px;
+  }
+
+  .reference.collapsed {
+    width: auto;
+    min-width: 0;
+  }
+
+  .reference-toggle {
+    display: block;
+    width: 100%;
+    text-align: left;
+    background: none;
+    border: none;
+    border-bottom: 1px solid #333;
+    color: #aaa;
+    font: inherit;
+    cursor: pointer;
+    padding: 6px 8px;
+  }
+
+  .reference-toggle:hover {
+    background: #333;
+  }
+
+  .reference-title {
+    padding: 8px 8px 2px 8px;
+    color: #888;
+  }
+
+  .add-attr {
+    background: none;
+    border: none;
+    color: #6cf;
+    font: inherit;
+    cursor: pointer;
+    padding: 0 0 0 6px;
+  }
+
+  .reference-entry {
+    padding: 2px 8px;
+
+    code {
+      display: block;
+      color: #f0f0f0;
+    }
+
+    span {
+      display: block;
+      padding-left: 12px;
+      color: #888;
+    }
+  }
+
+  .error {
+    flex-shrink: 0;
+    margin: 0;
+    padding: 6px 8px;
+    max-height: 140px;
+    overflow: auto;
+    border-top: 1px solid #555;
+    color: #ff6b6b;
+    font-size: 12px;
+    white-space: pre-wrap;
   }
 
   .actions {

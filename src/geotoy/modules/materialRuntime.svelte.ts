@@ -8,6 +8,8 @@ import type { Viz } from 'src/viz';
 import { composeMaterialDef } from 'src/viz/materials/flatSchema';
 import type { RunMaterial } from 'src/geoscript/runner/types';
 import { materialIsAnimated } from 'src/geotoy/modules/shaderTimeUse';
+import { ATTR_TYPES, SHADER_SLOTS, isValidAttrName } from 'src/viz/materials/schema';
+import type { VertexAttrType } from 'src/viz/shaders/customShader.types';
 
 export interface MaterialRuntimeEntry {
   name: string;
@@ -34,21 +36,74 @@ export class MaterialRuntime {
 
   private builds = new Map<string, { hash: string; gen: number; cb?: (t: number) => void }>();
   private errors: Record<string, string> = {};
+  private shaderErrors: Record<string, string> = {};
+  /** Custom attrs carried by the meshes last rendered with each material, by material name:
+   *  what the material could declare as vertex attrs. */
+  meshAttrs: Record<string, Record<string, VertexAttrType>> = $state.raw({});
   /** Composed defs of the last run's derived / code-defined materials, by entry id. */
   runDefs: Record<string, MaterialDef> = $state.raw({});
   private paletteDefs: Record<string, MaterialDef> = {};
+  private defs: Record<string, MaterialDef> = {};
   private runMaterials: RunMaterial[] = [];
   private loadWaiters: (() => void)[] = [];
 
   constructor(
     private readonly viz: Viz,
     private readonly loader: THREE.ImageBitmapLoader
-  ) {}
+  ) {
+    viz.renderer.debug.onShaderError = (gl, program, vs, fs) => this.onShaderError(gl, program, vs, fs);
+  }
+
+  /** GLSL failures surface asynchronously at a program's first use rather than from the
+   *  build; three stamps the material name (our def id) into the source as `SHADER_NAME`. */
+  private onShaderError(gl: WebGLRenderingContext, program: WebGLProgram, vs: WebGLShader, fs: WebGLShader) {
+    const failed = [vs, fs].find(sh => !gl.getShaderParameter(sh, gl.COMPILE_STATUS));
+    const src = gl.getShaderSource(failed ?? fs) ?? '';
+    const log = (failed ? gl.getShaderInfoLog(failed) : gl.getProgramInfoLog(program)) ?? '';
+    const id = src.match(/#define SHADER_NAME (.*)/)?.[1] ?? '';
+    const def = this.defs[id];
+    const slots = SHADER_SLOTS.flatMap(({ key, editor }) => {
+      const code = ((def as { shaders?: Record<string, unknown> } | undefined)?.shaders ?? {})[key];
+      const ix = typeof code === 'string' && code ? src.indexOf(code) : -1;
+      if (ix < 0) {
+        return [];
+      }
+      const start = src.slice(0, ix).split('\n').length;
+      return [{ name: editor ?? key, start, end: start + (code as string).split('\n').length }];
+    });
+    const srcLines = src.split('\n');
+    const msgs = [...log.matchAll(/ERROR: \d+:(\d+): (.*)/g)].slice(0, 6).map(([, lineStr, msg]) => {
+      const line = Number(lineStr);
+      const slot = slots.find(sl => line >= sl.start && line < sl.end);
+      const where = slot ? `${slot.name} shader, line ${line - slot.start + 1}` : `generated line ${line}`;
+      return `${where}: ${msg}\n    ${(srcLines[line - 1] ?? '').trim()}`;
+    });
+    const report = `GLSL ${failed === vs ? 'vertex' : 'fragment'} shader error\n${msgs.join('\n') || log}`;
+    // The headless render harness fails renders on console errors carrying this prefix.
+    console.error(`THREE.WebGLProgram: Shader Error (material "${def?.name ?? id}")\n${report}`);
+    if (def) {
+      this.shaderErrors[id] = `Material "${def.name}": ${report}`;
+      this.reportErrors();
+    }
+  }
 
   /** Materials the last consumed run derived or defined in code. They're composed against the
    *  current palette on every sync, so palette edits reach them without a rerun. */
-  setRunMaterials(runMaterials: RunMaterial[]) {
+  setRunMaterials(
+    runMaterials: RunMaterial[],
+    meshes: { materialName: string; availableAttrs: Record<string, number> }[]
+  ) {
     this.runMaterials = runMaterials;
+    const fresh: typeof this.meshAttrs = {};
+    for (const { materialName, availableAttrs } of meshes) {
+      fresh[materialName] ??= {};
+      for (const [name, itemSize] of Object.entries(availableAttrs)) {
+        if (isValidAttrName(name)) {
+          fresh[materialName][name] = ATTR_TYPES[itemSize - 1];
+        }
+      }
+    }
+    this.meshAttrs = { ...this.meshAttrs, ...fresh };
     this.sync(this.paletteDefs);
   }
 
@@ -65,6 +120,7 @@ export class MaterialRuntime {
     }
     this.runDefs = runDefs;
     const defs = { ...paletteDefs, ...runDefs };
+    this.defs = defs;
     for (const [id, def] of Object.entries(defs)) {
       const texKey = referencedTextureIDsForDef(def)
         .map(tid => Textures.textures[tid]?.url ?? '')
@@ -106,6 +162,7 @@ export class MaterialRuntime {
       if (build?.cb) this.viz.unregisterBeforeRenderCb(build.cb);
       this.builds.delete(id);
       delete this.errors[id];
+      delete this.shaderErrors[id];
       const mat = this.entries[id].material;
       if (mat && !isSharedMat(mat)) queueMicrotask(() => mat.dispose());
       const next = { ...this.entries };
@@ -146,6 +203,7 @@ export class MaterialRuntime {
       this.viz.registerBeforeRenderCb(build.cb);
     }
     const prevMat = this.entries[id]?.material;
+    delete this.shaderErrors[id];
     this.setEntry(id, { name: def.name, material: mat, loading: false });
     if (prevMat && prevMat !== mat && !isSharedMat(prevMat)) {
       // Deferred so the mesh-assignment effect flushes the swap first.
@@ -164,7 +222,7 @@ export class MaterialRuntime {
   }
 
   private reportErrors() {
-    const msgs = Object.values(this.errors);
+    const msgs = [...Object.values(this.errors), ...Object.values(this.shaderErrors)];
     this.err = msgs.length ? msgs.join('\n\n') : null;
   }
 }

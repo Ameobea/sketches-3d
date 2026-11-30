@@ -122,6 +122,7 @@ const resolveShaderOptions = (optionsJson: ShaderOptionsJson): CustomShaderOptio
     'pom',
     'vertexAttrs',
     'stackIndexAttr',
+    'stackIndexSource',
   ]);
 
   if (optionsJson.useTriplanarMapping !== undefined)

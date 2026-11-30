@@ -11,6 +11,7 @@ import type {
   WorkerRunPayload,
 } from './runner/types';
 import * as Geoscript from 'src/viz/wasmComp/geoscript_repl';
+import type { VertexAttrType } from 'src/viz/shaders/customShader.types';
 
 import { initGeodesics, setGeodesicsWasmURL } from './geodesics';
 import { initCGAL, setCGALWasmURL } from 'src/viz/wasm/cgal/cgal';
@@ -177,18 +178,44 @@ const emptyPayload = (error: string, wasmTrap: boolean): WorkerRunPayload => ({
   controls: [],
 });
 
-const extractMesh = (ctxPtr: number, i: number, buffers: Transferable[]): RenderedMeshPayload => {
+const ATTR_ARITY = { float: 1, vec2: 2, vec3: 3, vec4: 4 };
+
+/** `wanted` = attrs the mesh's material declares, by material id. Throws when the mesh lacks one. */
+const extractMesh = (
+  ctxPtr: number,
+  i: number,
+  buffers: Transferable[],
+  wanted: (material: string) => Record<string, VertexAttrType>
+): RenderedMeshPayload => {
+  const material = Geoscript.geoscript_repl_get_rendered_mesh_material(ctxPtr, i);
+  const want = wanted(material);
   const verts = Geoscript.geoscript_repl_get_rendered_mesh_vertices(ctxPtr, i);
   const indices = Geoscript.geoscript_repl_get_rendered_mesh_indices(ctxPtr, i);
   const normals = Geoscript.geoscript_repl_get_rendered_mesh_normals(ctxPtr, i);
   const attrs: RenderedMeshPayload['attrs'] = [];
   const attrCount = Geoscript.geoscript_repl_get_rendered_mesh_attr_count(ctxPtr, i);
+  const availableAttrs: Record<string, number> = {};
   for (let a = 0; a < attrCount; a += 1) {
-    attrs.push({
-      name: Geoscript.geoscript_repl_get_rendered_mesh_attr_name(ctxPtr, i, a),
-      itemSize: Geoscript.geoscript_repl_get_rendered_mesh_attr_arity(ctxPtr, i, a),
-      data: Geoscript.geoscript_repl_get_rendered_mesh_attr_data(ctxPtr, i, a),
-    });
+    const name = Geoscript.geoscript_repl_get_rendered_mesh_attr_name(ctxPtr, i, a);
+    const itemSize = Geoscript.geoscript_repl_get_rendered_mesh_attr_arity(ctxPtr, i, a);
+    availableAttrs[name] = itemSize;
+    if (name in want || Geoscript.geoscript_repl_get_rendered_mesh_attr_listed(ctxPtr, i, a)) {
+      const data = Geoscript.geoscript_repl_get_rendered_mesh_attr_data(ctxPtr, i, a);
+      attrs.push({ name, itemSize, data });
+    }
+  }
+  for (const [name, type] of Object.entries(want)) {
+    const have = availableAttrs[name];
+    if (have === ATTR_ARITY[type]) {
+      continue;
+    }
+    const where = Geoscript.geoscript_repl_get_rendered_mesh_source_module(ctxPtr, i);
+    const names = Object.keys(availableAttrs).join(', ') || 'none';
+    throw new Error(
+      have === undefined
+        ? `Material \`${material}\` reads vertex attribute \`${name}\` (${type}), but a mesh rendered with it${where ? ` in \`${where}\`` : ''} has no such attribute (set it with \`set_attr\`, or remove it from the material's vertex attrs).  Mesh attributes: ${names}`
+        : `Material \`${material}\` declares vertex attribute \`${name}\` as ${type}, but the mesh rendered with it${where ? ` in \`${where}\`` : ''} has ${have} component${have === 1 ? '' : 's'} per vertex`
+    );
   }
   buffers.push(
     verts.buffer as ArrayBuffer,
@@ -203,8 +230,9 @@ const extractMesh = (ctxPtr: number, i: number, buffers: Transferable[]): Render
     indices,
     normals,
     attrs,
+    availableAttrs,
     transform: Geoscript.geoscript_repl_get_rendered_mesh_transform(ctxPtr, i),
-    material: Geoscript.geoscript_repl_get_rendered_mesh_material(ctxPtr, i),
+    material,
     sourceModule: Geoscript.geoscript_repl_get_rendered_mesh_source_module(ctxPtr, i),
     meshId: Geoscript.geoscript_repl_get_rendered_mesh_id(ctxPtr, i),
   };
@@ -365,10 +393,27 @@ const runAttempt = (
     return { payload: emptyPayload(err, false), buffers };
   }
 
+  const runMaterials: WorkerRunPayload['materials'] = JSON.parse(
+    Geoscript.geoscript_repl_get_run_materials(ctxPtr)
+  );
+  const paletteAttrs = job.materialAttrs ?? {};
+  // Derived materials inherit their base's attrs; a `vertexAttrs` override replaces them.
+  const wantedAttrs = (material: string) => {
+    const run = runMaterials.find(m => m.id === material);
+    return (
+      (run?.overrides.vertexAttrs as Record<string, VertexAttrType> | undefined) ??
+      paletteAttrs[run?.base ?? material] ??
+      {}
+    );
+  };
   const meshes: RenderedMeshPayload[] = [];
   const meshCount = Geoscript.geoscript_repl_get_rendered_mesh_count(ctxPtr);
-  for (let i = 0; i < meshCount; i += 1) {
-    meshes.push(extractMesh(ctxPtr, i, buffers));
+  try {
+    for (let i = 0; i < meshCount; i += 1) {
+      meshes.push(extractMesh(ctxPtr, i, buffers, wantedAttrs));
+    }
+  } catch (err) {
+    return { payload: emptyPayload((err as Error).message, false), buffers: [] };
   }
   const paths: WorkerRunPayload['paths'] = [];
   const pathCount = Geoscript.geoscript_get_rendered_path_count(ctxPtr);
@@ -423,7 +468,7 @@ const runAttempt = (
       constEvalCache: { entries, bytes, maxBytes },
       vectorizeReports: JSON.parse(Geoscript.geoscript_repl_get_vectorize_reports(ctxPtr)),
       meshes,
-      materials: JSON.parse(Geoscript.geoscript_repl_get_run_materials(ctxPtr)),
+      materials: runMaterials,
       paths,
       lights,
       textures,

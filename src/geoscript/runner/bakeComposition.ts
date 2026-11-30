@@ -4,6 +4,8 @@ import { ROOT_NODE_NAME, type TreeDef } from '../geotoyAPIClient';
 import { buildModuleNameToNodeId, qualifyModuleName } from '../treeCodegen';
 import { buildParentMap } from 'src/geotoy/modules/treeOps';
 import type { GeneratedObject } from './types';
+import { materialAttrInputs } from 'src/viz/materials/schema';
+import type { VertexAttrType } from 'src/viz/shaders/customShader.types';
 import { buildWorldMatrixCache, type NodeWorldInstance } from './worldMatrixCache';
 
 export interface BakedCompositionMesh {
@@ -44,6 +46,24 @@ export const resolveCompositionMaterial = (
   if (auto && levelMaterialNames.has(auto)) return { name: auto, unmapped: false };
   const name = objectMaterial && levelMaterialNames.has(objectMaterial) ? objectMaterial : undefined;
   return { name, unmapped: geotoyName.length > 0 };
+};
+
+/** Vertex attrs each palette material's meshes must carry, taken from the level material the
+ *  name resolves to (per-object fallback materials aside). */
+export const compositionMaterialAttrs = (
+  def: { materialNames?: string[]; materialMap?: Record<string, string> },
+  assetId: string,
+  levelMaterials: Record<string, { type: string }> | undefined
+): Record<string, Record<string, VertexAttrType>> => {
+  const names = new Set(Object.keys(levelMaterials ?? {}));
+  const out: Record<string, Record<string, VertexAttrType>> = {};
+  for (const geotoyName of def.materialNames ?? []) {
+    const { name } = resolveCompositionMaterial(names, def.materialMap, assetId, undefined, geotoyName);
+    if (name) {
+      out[geotoyName] = materialAttrInputs(levelMaterials![name]);
+    }
+  }
+  return out;
 };
 
 const IDENTITY_INSTANCE: NodeWorldInstance[] = [{ world: new THREE.Matrix4(), path: [] }];

@@ -5,7 +5,8 @@ import {
   closeBracketsKeymap,
   completionKeymap,
 } from '@codemirror/autocomplete';
-import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
+import { defaultKeymap, historyKeymap, indentWithTab } from '@codemirror/commands';
+import { buildResettableHistory } from './editorHistory';
 import {
   bracketMatching,
   defaultHighlightStyle,
@@ -141,16 +142,15 @@ export const buildEditor = ({
     return diagnostics;
   });
 
-  // History in its own compartment so `resetHistory` can clear it on doc swap
-  // (CM history is per-EditorState; without reset, undo rewinds across swaps).
-  const historyCompartment = new Compartment();
+  // CM history is per-EditorState; without a reset on doc swap, undo rewinds across swaps.
+  const resettableHistory = buildResettableHistory();
 
   // Inlined basicSetup so `history()` can live in its own compartment.
   const baseExtensions: Extension[] = [
     lineNumbers(),
     highlightActiveLineGutter(),
     highlightSpecialChars(),
-    historyCompartment.of(history()),
+    resettableHistory.extension,
     foldGutter(),
     drawSelection(),
     dropCursor(),
@@ -257,7 +257,9 @@ export const buildEditor = ({
     },
     /** Clears CM undo history; call after swapping the doc to a new logical source. */
     resetHistory: () => {
-      editorView.dispatch({ effects: historyCompartment.reconfigure(history()) });
+      for (const spec of resettableHistory.resetSpecs()) {
+        editorView.dispatch(spec);
+      }
     },
   };
 };

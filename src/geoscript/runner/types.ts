@@ -5,6 +5,7 @@ import type { Light } from 'src/geotoy/modes/mesh/lights';
 import type { MaterialDef } from '../materials';
 import type { TreeKind } from '../geotoyAPIClient';
 import type { ChannelStats } from '../textureStats';
+import type { VertexAttrType } from 'src/viz/shaders/customShader.types';
 
 /** Cross-run const-eval cache occupancy. Textures dominate it, so it is the number that goes
  *  wrong first in a long editing session — hence the cap, reported alongside. */
@@ -45,6 +46,7 @@ export interface GeneratedMesh {
   geometry: THREE.BufferGeometry;
   material: THREE.Material;
   materialName: string;
+  availableAttrs: Record<string, number>;
   materialPromise: Promise<THREE.Material> | null;
   transform: THREE.Matrix4;
   castShadow: boolean;
@@ -228,6 +230,8 @@ export interface RunGeoscriptOptions {
   renderMode?: boolean;
   /** Accept derived / code-defined materials in the result; otherwise they fail the run. */
   allowRunMaterials?: boolean;
+  /** Overrides the attrs derived from `materials`; see `WorkerRunJob.materialAttrs`. */
+  materialAttrs?: WorkerRunJob['materialAttrs'];
   /** Defaults to `'full'`; level loading passes `'gpu'`. */
   textureDetail?: TextureDetail;
   modules?: Record<string, string>;
@@ -347,6 +351,8 @@ export interface RenderedMeshPayload {
   indices: Uint32Array;
   normals?: Float32Array;
   attrs: { name: string; itemSize: number; data: Float32Array }[];
+  /** Every attr on the mesh, exported or not: name → component count. */
+  availableAttrs: Record<string, number>;
   transform: Float32Array;
   material: string;
   sourceModule: string;
@@ -402,6 +408,9 @@ export interface WorkerRunJob {
   textureDetail: TextureDetail;
   /** Registered before the run; survives reset, so each job that cares sets its own. */
   materials?: { defaultName: string | null; available: string[] };
+  /** Vertex attrs each palette material reads, by material name; exported on demand and
+   *  required of every mesh rendered with it. */
+  materialAttrs?: Record<string, Record<string, VertexAttrType>>;
   clearConstEvalCache?: boolean;
   /** Initialized before the first attempt; anything else loads on demand via the sentinel retry. */
   asyncDeps?: (keyof GeoscriptAsyncDeps)[];

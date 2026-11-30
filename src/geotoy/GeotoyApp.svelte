@@ -64,6 +64,7 @@
     proceduralOutputOptions,
     proceduralRefTabIds,
     pruneProceduralTextures,
+    retargetProceduralHandles,
     textureOutputsByTab,
     uploadProceduralTextures,
   } from 'src/geotoy/modules/proceduralTextures';
@@ -883,7 +884,11 @@
       const texOutputs = result.objects.filter((o): o is GeneratedTexture => o.type === 'texture');
       // Before the upload: building a run-defined material registers the placeholders its
       // samplers reference, which the upload only fills if they already exist.
-      meshScene.materialRuntime.setRunMaterials(result.materials);
+      meshScene.materialRuntime.setRunMaterials(
+        result.materials,
+        result.objects.filter(o => o.type === 'mesh')
+      );
+      retargetProceduralHandles(persistence.materialDefinitions.materials, texOutputs);
       uploadProceduralTextures(texOutputs);
       // Sync each evaluated texture tab's output index — including to empty, so a removed
       // `render_texture` call drops out of the material editor's picker.
@@ -1540,6 +1545,8 @@
     for (const tab of plan.newTabs) tabs.add(tab);
     return plan.def;
   }}
+  shaderError={meshScene.materialRuntime.err}
+  meshAttrs={meshScene.materialRuntime.meshAttrs}
 />
 
 <EnvironmentSettings

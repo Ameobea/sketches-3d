@@ -880,6 +880,7 @@ export const buildCustomShaderArgs = (
     useTriplanarMapping,
     vertexAttrs = {},
     stackIndexAttr,
+    stackIndexSource,
     pom,
     noOcclusion,
     vertexLighting = false,
@@ -896,7 +897,12 @@ export const buildCustomShaderArgs = (
   // entry points, so it must not pull in their `sampler2DArray` copies.
   const triplanarStacks = stackMap || stackNormalMap || stackRoughnessMap;
   // Index source precedence: snippet > vertex attribute > uniform.
-  const activeStackIndexAttr = hasStacks && !stackIndexShader ? stackIndexAttr : undefined;
+  const stackSource = hasStacks
+    ? (stackIndexSource ?? (stackIndexShader ? 'shader' : stackIndexAttr ? 'attr' : 'uniform'))
+    : undefined;
+  const activeStackIndexAttr = stackSource === 'attr' ? (stackIndexAttr ?? 'stack_index') : undefined;
+  const activeStackIndexShader = stackSource === 'shader' ? stackIndexShader : undefined;
+  const useStackIndexUniform = hasStacks && !activeStackIndexAttr && !activeStackIndexShader;
   if (
     activeStackIndexAttr &&
     vertexAttrs[activeStackIndexAttr] &&
@@ -1027,7 +1033,7 @@ export const buildCustomShaderArgs = (
     }
   }
   uniforms.diffuse = { value: typeof color === 'number' ? new THREE.Color(color) : color };
-  if (hasStacks && !stackIndexShader && !activeStackIndexAttr) {
+  if (useStackIndexUniform) {
     uniforms.stackIndex = { value: stackIndex };
   }
   uniforms.mapTransform = { value: new THREE.Matrix3().identity() };
@@ -1210,9 +1216,6 @@ export const buildCustomShaderArgs = (
   const minFeatureWidth = pom?.minFeatureWidth ?? 0;
   // Both 'generated' and 'tangent' resolve a marched UV (`_pomGenUv`) at the hit.
   const mapUvSym = pomGen || pomTangent ? '_pomGenUv' : 'vMapUv';
-
-  // The snippet only runs when a stack-backed slot exists to consume its index.
-  const activeStackIndexShader = hasStacks ? stackIndexShader : undefined;
 
   const usesSceneCtx = !!(
     colorShader ||
@@ -1990,7 +1993,7 @@ ${useNoise2 ? noise2Shaders : ''}
 // Helpers emitted before user shaders so user shaders can call them.
 ${hasStacks ? STACK_HELPERS_GLSL : ''}
 ${sharp ? buildSharpSamplerGlsl(sharpAnisotropy) + (hasStacks ? SHARP_STACK_SAMPLER_GLSL : '') : ''}
-${hasStacks && !stackIndexShader && !activeStackIndexAttr ? 'uniform float stackIndex;' : ''}
+${useStackIndexUniform ? 'uniform float stackIndex;' : ''}
 ${
   tileBreaking?.type === 'neyret'
     ? tileBreakingNeyretFragment.replace(

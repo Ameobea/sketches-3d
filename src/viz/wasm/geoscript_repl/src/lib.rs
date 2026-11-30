@@ -56,6 +56,8 @@ fn maybe_init() {
 
 pub struct OutputMesh {
   pub mesh: OwnedIndexedMesh,
+  /// Parallel to `mesh.attrs`: well-known or named in `render(attrs=)`.
+  pub listed_attrs: Vec<bool>,
   pub material: Option<String>,
   /// Module that called `render()`; JS composes tree-transforms from this. `None`
   /// for renders fired outside any module (e.g. ambient construction) — JS drops those.
@@ -134,12 +136,19 @@ impl GeoscriptReplCtx {
         mesh.to_raw_indexed(true, false, false)
       };
       owned_mesh.transform = Some(mesh_handle.transform);
-      owned_mesh.attrs.retain(|a| {
-        attrs::known(&a.name).is_some_and(|s| s.export_default)
-          || rendered.export_attrs.iter().any(|n| *n == a.name)
-      });
+      // Every attr stays on the output; the host fetches the listed ones plus whatever the
+      // mesh's material declares.
+      let listed_attrs = owned_mesh
+        .attrs
+        .iter()
+        .map(|a| {
+          attrs::known(&a.name).is_some_and(|s| s.export_default)
+            || rendered.export_attrs.iter().any(|n| *n == a.name)
+        })
+        .collect();
       self.output_meshes.push(OutputMesh {
         mesh: owned_mesh,
+        listed_attrs,
         material: mesh_handle
           .material
           .as_ref()
@@ -772,6 +781,16 @@ pub fn geoscript_repl_get_rendered_mesh_attr_arity(
 ) -> usize {
   let ctx = unsafe { &*ctx };
   ctx.output_meshes[mesh_ix].mesh.attrs[attr_ix].arity
+}
+
+#[wasm_bindgen]
+pub fn geoscript_repl_get_rendered_mesh_attr_listed(
+  ctx: *const GeoscriptReplCtx,
+  mesh_ix: usize,
+  attr_ix: usize,
+) -> bool {
+  let ctx = unsafe { &*ctx };
+  ctx.output_meshes[mesh_ix].listed_attrs[attr_ix]
 }
 
 #[wasm_bindgen]

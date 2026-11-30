@@ -1,6 +1,12 @@
 import { z } from 'zod';
 
-import { MATERIAL_CLASS_NAMES, type MaterialClassName } from 'src/viz/shaders/customShader.types';
+import { isLevelStackTextureKey, isStackHandle } from 'src/geotoy/modules/proceduralHandleFormat';
+import {
+  MATERIAL_CLASS_NAMES,
+  type MaterialClassName,
+  type StackIndexSource,
+  type VertexAttrType,
+} from 'src/viz/shaders/customShader.types';
 
 const Vec2 = z.tuple([z.number(), z.number()]);
 const Vec3 = z.tuple([z.number(), z.number(), z.number()]);
@@ -109,7 +115,7 @@ export const ShaderShadersJsonSchema = z.object({
  * - `red`: single-channel heightmap — loaded as RedFormat with mipmaps off.
  * - `noPicker`: not offered by the material editor's texture picker.
  */
-const THREE_BUILTIN_ATTRS = new Set([
+export const THREE_BUILTIN_ATTRS = new Set([
   'position',
   'normal',
   'uv',
@@ -238,17 +244,21 @@ export const ShaderPropsJsonSchema = z.object({
 export const ShaderOptionsJsonSchema = z.object({
   useTriplanarMapping: z.union([z.boolean(), TriplanarMappingParamsJsonSchema]).optional(),
   /** Custom per-vertex attributes the shaders read, by name and GLSL type. Each is declared as an
-   *  `attribute` in the vertex stage and forwarded to the fragment stage as `v_<name>`. */
+   *  `attribute` in the vertex stage and forwarded to the fragment stage as `v_<name>`. Geoscript
+   *  meshes rendered with the material must carry each one; they export without `render(attrs=)`. */
   vertexAttrs: z
     .record(
       z.string().refine(n => !THREE_BUILTIN_ATTRS.has(n), 'collides with a three.js attribute'),
       z.enum(['float', 'vec2', 'vec3', 'vec4'])
     )
     .optional(),
-  /** Float per-vertex attribute (exported via `render(attrs=[...])`) used as the stack
-   *  interpolation index, clamped to [0,1]. Ignored when `shaders.stackIndexShader` is set;
-   *  overrides `props.stackIndex`. Declared as a vertex attr automatically. */
+  /** Float per-vertex attribute used as the stack interpolation index (clamped to [0,1]) when
+   *  the stack index source is `attr`; defaults to `stack_index`. Declared as a vertex attr
+   *  automatically. */
   stackIndexAttr: z.string().optional(),
+  /** Stack index source: the `props.stackIndex` uniform, the `stackIndexAttr` vertex attr, or
+   *  `shaders.stackIndexShader`. Unset infers shader > attr > uniform from which are set. */
+  stackIndexSource: z.enum(['uniform', 'attr', 'shader']).optional(),
   useGeneratedUVs: z.boolean().optional(),
   useWorldSpaceUVs: z.boolean().optional(),
   tileBreaking: z.object({ type: z.literal('neyret'), patchScale: z.number().optional() }).optional(),
@@ -463,5 +473,31 @@ export type ShaderPropsJson = z.infer<typeof ShaderPropsJsonSchema>;
 export type ShaderOptionsJson = z.infer<typeof ShaderOptionsJsonSchema>;
 export type CustomShaderMatDef = z.infer<typeof CustomShaderMatDefSchema>;
 export type CustomBasicShaderMatDef = z.infer<typeof CustomBasicShaderMatDefSchema>;
+
+export const ATTR_TYPES: readonly VertexAttrType[] = ['float', 'vec2', 'vec3', 'vec4'];
+export const isValidAttrName = (name: string) =>
+  /^[A-Za-z_]\w*$/.test(name) && !THREE_BUILTIN_ATTRS.has(name);
+
+/** Resolved stack index source; undefined when no slot holds a (procedural) stack. */
+export const stackIndexSourceFor = (def: CustomShaderMatDef): StackIndexSource | undefined =>
+  STACK_CAPABLE_SLOTS.some(slot => {
+    const h = def.props?.[slot] ?? '';
+    return isStackHandle(h) || isLevelStackTextureKey(h);
+  })
+    ? (def.options?.stackIndexSource ??
+      (def.shaders?.stackIndexShader ? 'shader' : def.options?.stackIndexAttr ? 'attr' : 'uniform'))
+    : undefined;
+
+/** Every per-vertex attribute the material reads: meshes rendered with it must carry these. */
+export const materialAttrInputs = (def: { type: string }): Record<string, VertexAttrType> => {
+  if (def.type !== 'customShader') {
+    return {};
+  }
+  const cs = def as CustomShaderMatDef;
+  return {
+    ...cs.options?.vertexAttrs,
+    ...(stackIndexSourceFor(cs) === 'attr' ? { [cs.options?.stackIndexAttr ?? 'stack_index']: 'float' } : {}),
+  };
+};
 export type GeneratedMatDef = z.infer<typeof GeneratedMatDefSchema>;
 export type MaterialDef = z.infer<typeof MaterialDefSchema>;

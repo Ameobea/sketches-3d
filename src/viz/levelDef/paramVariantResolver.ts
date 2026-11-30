@@ -11,7 +11,7 @@ import type { InputsJson } from './paramVariants';
 import { LEVEL_PLACEHOLDER_MAT, instantiateLevelObject, meshesFromRunObjects } from './levelObjectUtils';
 import { replaceLeafInstance } from './editorStructuralOps';
 import { buildCompositionChild } from './editorNodeFactory';
-import { resolveCompositionMaterial } from 'src/geoscript/runner/bakeComposition';
+import { compositionMaterialAttrs, resolveCompositionMaterial } from 'src/geoscript/runner/bakeComposition';
 import { isCompositionNode, type CompositionNode, type LevelObject } from './levelSceneTypes';
 import type { LevelSceneNode } from './levelSceneTypes';
 import { WorkerSlot } from './csgResolveRuntime';
@@ -72,8 +72,12 @@ export class ParamVariantResolver {
         let baked = editor.compositionBaked.get(eid);
         if (!baked) {
           baked =
-            (await this.bakeCompositionVariant(eid, assetDef as GeotoyCompositionAssetDef, merged)) ??
-            undefined;
+            (await this.bakeCompositionVariant(
+              eid,
+              def.asset,
+              assetDef as GeotoyCompositionAssetDef,
+              merged
+            )) ?? undefined;
           if (!baked || superseded()) return;
           editor.compositionBaked.set(eid, baked);
         }
@@ -149,6 +153,7 @@ export class ParamVariantResolver {
 
   private async bakeCompositionVariant(
     eid: string,
+    assetId: string,
     def: GeotoyCompositionAssetDef,
     merged: InputsJson
   ): Promise<BakedCompositionMesh[] | null> {
@@ -169,6 +174,7 @@ export class ParamVariantResolver {
       textureParams: run.textureParams,
       rootModuleName: run.rootModuleName,
       gizmoValues: run.gizmoValues,
+      materialAttrs: compositionMaterialAttrs(def, assetId, this.editor.levelDef.materials),
     });
     if (result.error) {
       console.error(`[ParamVariantResolver] composition variant "${eid}" failed:`, result.error);

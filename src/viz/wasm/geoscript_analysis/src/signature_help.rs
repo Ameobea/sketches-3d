@@ -111,9 +111,17 @@ pub(crate) fn signature_help(
 
   // Prefer an overload with a param under the cursor; the AST's match (from the args typed
   // so far) breaks ties but can't override that, since it doesn't know an arg is being added.
+  // A required param under the cursor outranks an optional one: `box(1, ‸)` is far likelier
+  // heading for `height` than for the trailing `uvs` flag of the `box(size)` overload.
   let has_active = |ix: usize| compatible[ix] && active_params[ix].is_some();
+  let has_required_active = |ix: usize| {
+    has_active(ix)
+      && active_params[ix].is_some_and(|p| docs.signatures[ix].params[p].default.is_none())
+  };
   let mut active_signature = matched_sig
-    .filter(|&ix| has_active(ix))
+    .filter(|&ix| has_required_active(ix))
+    .or_else(|| (0..docs.signatures.len()).find(|&ix| has_required_active(ix)))
+    .or(matched_sig.filter(|&ix| has_active(ix)))
     .or_else(|| (0..docs.signatures.len()).find(|&ix| has_active(ix)))
     .or(matched_sig)
     .or_else(|| compatible.iter().position(|c| *c))

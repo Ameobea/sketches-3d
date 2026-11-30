@@ -15,6 +15,7 @@ import { parseChannelStats } from '../textureStats';
 import { FallbackMat, HiddenMat, LineMat, NormalMat, WireframeMat } from '../materials';
 import type { RenderedObject } from './types';
 import { bitmaskToAsyncDepNames } from '../asyncDepBits';
+import { materialAttrInputs } from 'src/viz/materials/schema';
 import type { TreeDef } from '../geotoyAPIClient';
 import { ROOT_NODE_NAME } from '../geotoyAPIClient';
 import { buildParentMap } from 'src/geotoy/modules/treeOps';
@@ -76,6 +77,7 @@ export const buildRunResult = (
     indices,
     normals,
     attrs,
+    availableAttrs,
     material: materialName,
     sourceModule,
     meshId,
@@ -108,6 +110,7 @@ export const buildRunResult = (
       geometry,
       material: overrideMat ?? matEntry.resolved ?? HiddenMat,
       materialName,
+      availableAttrs,
       // Plain-material entries (geotoy's MaterialRuntime) are assigned reactively by
       // the shell, as are names the run's caller didn't supply (run-defined materials);
       // only MatEntry callers rely on populateScene's async swap.
@@ -242,6 +245,10 @@ export const runGeoscript = async (opts: RunGeoscriptOptions): Promise<Geoscript
     textureParams: textureParams ?? [],
     vectorize,
     textureDetail,
+    materialAttrs:
+      opts.materialAttrs ??
+      (materials &&
+        Object.fromEntries(Object.entries(materials).map(([name, m]) => [name, materialAttrInputs(m.def)]))),
   });
   const error = payload.error ?? (allowRunMaterials ? null : runMaterialsError(payload));
   if (error) {

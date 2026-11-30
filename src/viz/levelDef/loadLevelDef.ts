@@ -46,6 +46,7 @@ import { injectInputs, warnUnmatchedInputs } from './inputInjection';
 import { canonicalizeInputs, djb2Hash, expandParamVariants, type InputsJson } from './paramVariants';
 import {
   bakeCompositionMeshes,
+  compositionMaterialAttrs,
   resolveCompositionMaterial,
   type BakedCompositionMesh,
 } from 'src/geoscript/runner/bakeComposition';
@@ -1176,6 +1177,7 @@ export const loadLevelDef = (
         textureDetail: 'gpu',
         availableMaterials: def.materialNames ?? [],
         defaultMaterialName: def.defaultMaterialName ?? null,
+        materialAttrs: compositionMaterialAttrs(def, variantBase.get(id) ?? id, levelDef.materials),
       };
     });
 

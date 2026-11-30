@@ -1,8 +1,13 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
 
-  import type { CustomShaderMatDef, MaterialDef } from 'src/viz/materials/schema';
-  import { isStackHandle } from 'src/geotoy/modules/proceduralTextures';
+  import {
+    ATTR_TYPES,
+    isValidAttrName,
+    stackIndexSourceFor,
+    type CustomShaderMatDef,
+    type MaterialDef,
+  } from 'src/viz/materials/schema';
   import FormField from './FormField.svelte';
   import ColorPicker from './ColorPicker.svelte';
   import DerivedMapConfigurator from './DerivedMapConfigurator.svelte';
@@ -48,15 +53,12 @@
   const mappingMode = (m: ReqCustomShader): 'triplanar' | 'mesh_uv' =>
     m.options.useTriplanarMapping === false ? 'mesh_uv' : 'triplanar';
 
-  const stackAssigned = $derived(
-    material.type === 'customShader' &&
-      [
-        material.props?.map,
-        material.props?.normalMap,
-        material.props?.roughnessMap,
-        material.props?.pomHeightMap,
-      ].some(h => !!h && isStackHandle(h))
-  );
+  const stackSource = $derived(material.type === 'customShader' ? stackIndexSourceFor(material) : undefined);
+
+  const removeVertexAttr = (name: string) => {
+    const { [name]: _, ...rest } = cs.options.vertexAttrs ?? {};
+    cs.options.vertexAttrs = Object.keys(rest).length ? rest : undefined;
+  };
 
   let showRoughnessConfigurator = $state(false);
   let showMetalnessConfigurator = $state(false);
@@ -166,45 +168,88 @@
       cs.props.roughnessMap,
       h => (cs.props.roughnessMap = h)
     )}
-    {#if stackAssigned}
-      {#if cs.shaders?.stackIndexShader}
-        <FormField
-          label="stack index"
-          help="A stack-backed texture slot is assigned and the stackIndex shader slot is defined, so the interpolation index is computed per fragment by that snippet."
+    {#if stackSource}
+      <FormField
+        label="stack index source"
+        help="Where the interpolation index across the assigned stack's slices comes from (0 = first slice, 1 = last). slider: one value for the whole material. vertex attr: a float per-vertex attribute set on the mesh with `set_attr`. shader: the `stackIndex` slot in the shader editor, computed per fragment."
+      >
+        <select
+          value={stackSource}
+          onchange={e =>
+            (cs.options.stackIndexSource = (e.target as HTMLSelectElement).value as typeof stackSource)}
         >
-          <span class="stack-shader-hint">per-fragment via `stackIndex` shader slot</span>
+          <option value="uniform">slider</option>
+          <option value="attr">vertex attr</option>
+          <option value="shader">shader</option>
+        </select>
+      </FormField>
+      {#if stackSource === 'uniform'}
+        <FormField label="stack index">
+          <input
+            type="range"
+            min="0"
+            max="1"
+            step="0.01"
+            value={cs.props.stackIndex ?? 0}
+            oninput={e => (cs.props.stackIndex = (e.target as HTMLInputElement).valueAsNumber)}
+          />
+          <span>{(cs.props.stackIndex ?? 0).toFixed(2)}</span>
         </FormField>
-      {:else}
+      {:else if stackSource === 'attr'}
         <FormField
           label="stack index attr"
-          help="Name of a float per-vertex attribute (set with `set_attr` and exported via `render(attrs=[...])`) to use as the per-vertex interpolation index, clamped to [0,1]. Empty = the slider below."
+          help="Float per-vertex attribute holding the index, clamped to [0,1]. Meshes rendered with this material must carry it."
         >
           <input
             type="text"
-            placeholder="none"
+            placeholder="stack_index"
             value={cs.options.stackIndexAttr ?? ''}
             onchange={e =>
               (cs.options.stackIndexAttr = (e.target as HTMLInputElement).value.trim() || undefined)}
           />
         </FormField>
-        {#if !cs.options.stackIndexAttr}
-          <FormField
-            label="stack index"
-            help="Interpolation index across the assigned stack's slices: 0 = first slice, 1 = last. For per-fragment control (e.g. world-space noise), define the `stackIndex` slot in the shader editor — it overrides this slider."
-          >
-            <input
-              type="range"
-              min="0"
-              max="1"
-              step="0.01"
-              value={cs.props.stackIndex ?? 0}
-              oninput={e => (cs.props.stackIndex = (e.target as HTMLInputElement).valueAsNumber)}
-            />
-            <span>{(cs.props.stackIndex ?? 0).toFixed(2)}</span>
-          </FormField>
-        {/if}
+      {:else}
+        <FormField label="stack index">
+          <span class="stack-shader-hint">
+            {cs.shaders?.stackIndexShader ? 'per-fragment via' : 'define'} the `stackIndex` shader slot
+          </span>
+        </FormField>
       {/if}
     {/if}
+    <FormField
+      label="vertex attrs"
+      help="Per-vertex attributes this material's shaders read, as `v_<name>`. Every mesh rendered with the material must carry each one (set with `set_attr`); they export automatically."
+    >
+      <div class="vertex-attrs">
+        {#each Object.entries(cs.options.vertexAttrs ?? {}) as [name, type] (name)}
+          <div>
+            <code>{name}</code>
+            <select
+              value={type}
+              onchange={e =>
+                (cs.options.vertexAttrs![name] = (e.target as HTMLSelectElement).value as typeof type)}
+            >
+              {#each ATTR_TYPES as t (t)}
+                <option value={t}>{t}</option>
+              {/each}
+            </select>
+            <button onclick={() => removeVertexAttr(name)}>x</button>
+          </div>
+        {/each}
+        <input
+          type="text"
+          placeholder="add attr name"
+          onchange={e => {
+            const input = e.target as HTMLInputElement;
+            const name = input.value.trim();
+            if (isValidAttrName(name)) {
+              (cs.options.vertexAttrs ??= {})[name] ??= 'float';
+              input.value = '';
+            }
+          }}
+        />
+      </div>
+    </FormField>
     {#if cs.props.map}
       <FormField label="derived roughness map">
         <div class="derived-map-controls">
@@ -674,6 +719,22 @@
   .section-divider {
     border-top: 1px solid #333;
     margin: 10px 0;
+  }
+
+  .vertex-attrs {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+
+    div {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    code {
+      flex: 1;
+    }
   }
 
   .stack-shader-hint {

@@ -27,6 +27,7 @@ vec2 getLightAttenuation(vec3 pos, vec3 normal, float curTimeSeconds, SceneCtx c
   stackIndex: `// Per-fragment interpolation index for stack-backed texture slots
 // (map/normalMap/roughnessMap). Return t in [0, 1]: slice 0 at t=0, the last slice at
 // t=1. Only runs when a texture stack is assigned; overrides the stackIndex prop.
+// The material's declared vertex attrs are in scope as \`v_<name>\`.
 float getStackIndex(vec3 pos, vec3 normal, vec2 uv, float curTimeSeconds, SceneCtx ctx) {
   return 0.0;
 }`,
@@ -55,6 +56,67 @@ vec3 getPomNormal(vec3 pos, vec3 N, float depth, float t, float aa) {
   return N;
 }`,
 });
+
+export interface ShaderRefSection {
+  title: string;
+  entries: { decl: string; doc?: string }[];
+}
+
+/** Names in scope for every slot beyond its own arguments; shown in the editor's reference panel. */
+export const shaderReference = (type: 'physical' | 'basic'): ShaderRefSection[] =>
+  type === 'basic'
+    ? [
+        {
+          title: 'SceneCtx ctx',
+          entries: [
+            { decl: 'vec3 cameraPosition', doc: 'world space' },
+            { decl: 'vec2 vUv', doc: 'mesh UV' },
+            { decl: 'vec4 diffuseColor', doc: 'base color after the map' },
+          ],
+        },
+        {
+          title: 'globals',
+          entries: [
+            { decl: 'vec3 vWorldPos' },
+            { decl: 'vec3 vObjectNormal' },
+            { decl: 'float curTimeSeconds' },
+          ],
+        },
+      ]
+    : [
+        {
+          title: 'SceneCtx ctx',
+          entries: [
+            { decl: 'vec2 vUv', doc: 'map UV (after uvScale)' },
+            { decl: 'vec4 diffuseColor', doc: 'base color after the map' },
+            { decl: 'float distanceToCamera', doc: 'world units' },
+            { decl: 'float aaFootprint', doc: 'pixel half-width in world units, for analytic AA' },
+          ],
+        },
+        {
+          title: 'globals',
+          entries: [
+            { decl: 'vec3 vWorldPos', doc: 'world-space position' },
+            { decl: 'vec3 vWorldNormal', doc: 'geometric normal, world space' },
+            { decl: 'vec3 vObjectNormal', doc: 'geometric normal, object space' },
+            { decl: 'vec3 cameraPosition', doc: 'world space' },
+            { decl: 'float curTimeSeconds' },
+            { decl: 'mat4 modelMatrix' },
+            { decl: 'mat4 viewMatrix' },
+            { decl: 'float _stackT', doc: 'resolved stack index; only with a texture stack assigned' },
+          ],
+        },
+        {
+          title: 'helpers',
+          entries: [
+            { decl: 'float hash(float | vec2)' },
+            { decl: 'float noise(float | vec2 | vec3)' },
+            { decl: 'float fbm(float | vec2 | vec3)' },
+            { decl: 'vec4 noised(vec3)', doc: 'value + gradient' },
+            { decl: 'vec4 fbmd(vec3)', doc: 'value + gradient' },
+          ],
+        },
+      ];
 
 type Shaders = CustomShaderMatDef['shaders'];
 

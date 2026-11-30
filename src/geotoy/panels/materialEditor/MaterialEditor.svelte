@@ -11,6 +11,8 @@
   import TexturePicker from './TexturePicker.svelte';
   import TextureUploader from './TextureUploader.svelte';
   import ShaderEditor from 'src/viz/materials/ui/ShaderEditor.svelte';
+  import { materialAttrInputs } from 'src/viz/materials/schema';
+  import type { VertexAttrType } from 'src/viz/shaders/customShader.types';
   import { type ShaderSlots, sharedToSlots, slotsToShared } from 'src/viz/materials/ui/shaderSlots';
   import { makeDraggable } from './util';
 
@@ -34,6 +36,8 @@
     proceduralTextureOptions = [],
     snapshotTabs,
     importTabs,
+    shaderError = null,
+    meshAttrs = {},
   }: {
     isOpen: boolean;
     materials: MaterialDefinitions;
@@ -45,6 +49,9 @@
     /** Adds a library material's tabs to the composition; returns the def with its handles
      *  pointed at them. */
     importTabs: (def: MaterialDef, tabs: MaterialTabSnapshot[]) => MaterialDef;
+    shaderError?: string | null;
+    /** Attrs on each material's meshes (name → GLSL type), by material name. */
+    meshAttrs?: Record<string, Record<string, VertexAttrType>>;
   } = $props();
 
   let dialogElement = $state<HTMLDivElement | null>(null);
@@ -269,6 +276,13 @@
             {state}
             {onchange}
             pomEnabled={!!mat.options?.pom}
+            error={shaderError}
+            attrs={materialAttrInputs(mat)}
+            availableAttrs={meshAttrs[mat.name ?? '']}
+            onaddattr={(name, type) => (((mat.options ??= {}).vertexAttrs ??= {})[name] = type)}
+            uniforms={Object.fromEntries(
+              Object.entries(mat.shaders?.customUniforms ?? {}).map(([name, u]) => [name, u.type])
+            )}
             onclose={() => {
               view = { type: 'properties' };
             }}

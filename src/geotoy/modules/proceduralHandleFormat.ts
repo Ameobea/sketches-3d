@@ -16,6 +16,10 @@ export const isProceduralHandle = (handle: string): boolean =>
 
 export const isStackHandle = (handle: string): boolean => handle.startsWith(PROCEDURAL_STACK_HANDLE_PREFIX);
 
+/** Level-def spelling of a composition's stack output, as synthesized by `procTextureKey`. */
+export const isLevelStackTextureKey = (key: string): boolean =>
+  key.startsWith('__geotoyProc__/') && key.endsWith('/stack');
+
 export const buildProceduralHandle = (tabId: string, output: string, stack = false): string =>
   `${stack ? PROCEDURAL_STACK_HANDLE_PREFIX : PROCEDURAL_HANDLE_PREFIX}${tabId}:${output}`;
 

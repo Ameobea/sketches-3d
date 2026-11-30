@@ -86,6 +86,7 @@ pub static KEYS: &[Key] = &[
   Key { name: "stackIndex", kind: Kind::Num, basic: false },
   Key { name: "stackIndexAttr", kind: Kind::Str, basic: false },
   Key { name: "stackIndexShader", kind: Kind::Str, basic: false },
+  Key { name: "stackIndexSource", kind: Kind::Enum(&["uniform", "attr", "shader"]), basic: false },
   Key { name: "tileBreaking", kind: Kind::Json, basic: false },
   Key { name: "transmission", kind: Kind::Num, basic: false },
   Key { name: "transmissionMap", kind: Kind::Tex(false), basic: false },
