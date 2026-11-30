@@ -22,7 +22,7 @@ use rand::RngExt;
 use rand::{Rng, SeedableRng};
 
 use crate::builtins::trace_path::{expect_path, sample_path_subpaths, PathSegmentsSeq};
-use crate::materials::Material;
+use crate::materials::{Material, Sampler};
 use crate::mesh_ops::compute_uvs::{compute_uvs, UvParams, UvType};
 use crate::mesh_ops::extrude_pipe::PipeRadius;
 use crate::mesh_ops::mesh_ops::{
@@ -30,6 +30,7 @@ use crate::mesh_ops::mesh_ops::{
   get_geodesics_loaded, isotropic_remesh, remesh_planar_patches, smooth_mesh,
   tessellate_svg_path_with_lyon, SmoothType,
 };
+use crate::mesh_ops::primitive_uvs;
 use crate::mesh_ops::tessellate_polygon::GuardEval;
 use crate::mesh_ops::voxels::sample_voxels;
 use crate::noise::{
@@ -7881,9 +7882,12 @@ fn box_impl(
       }
       _ => unimplemented!(),
     };
-    Ok(Value::Mesh(Rc::new(MeshHandle::new(Rc::new(
+    let uvs = arg_refs[if def_ix == 0 { 3 } else { 1 }].resolve(args, kwargs);
+    Ok(with_uvs(
       LinkedMesh::new_box(width, height, depth),
-    )))))
+      uvs,
+      primitive_uvs::facet_uvs,
+    ))
   }
 }
 
@@ -7901,9 +7905,11 @@ fn icosphere_impl(
         return Err(ErrorStack::new("Resolution must be a non-negative integer"));
       }
 
-      Ok(Value::Mesh(Rc::new(MeshHandle::new(Rc::new(
+      Ok(with_uvs(
         LinkedMesh::new_icosphere(radius, resolution as u32),
-      )))))
+        arg_refs[2].resolve(args, kwargs),
+        |m| primitive_uvs::sphere_uvs(m, radius),
+      ))
     }
     _ => unimplemented!(),
   }
@@ -7916,9 +7922,24 @@ fn platonic_impl(
   build: fn(f32) -> LinkedMesh<()>,
 ) -> Result<Value, ErrorStack> {
   let radius = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-  Ok(Value::Mesh(Rc::new(MeshHandle::new(Rc::new(build(
-    radius,
-  ))))))
+  Ok(with_uvs(
+    build(radius),
+    arg_refs[1].resolve(args, kwargs),
+    primitive_uvs::facet_uvs,
+  ))
+}
+
+fn with_uvs(
+  mesh: LinkedMesh<()>,
+  uvs: &Value,
+  f: impl FnOnce(&LinkedMesh<()>) -> LinkedMesh<()>,
+) -> Value {
+  let mesh = if uvs.as_bool().unwrap() {
+    f(&mesh)
+  } else {
+    mesh
+  };
+  Value::Mesh(Rc::new(MeshHandle::new(Rc::new(mesh))))
 }
 
 fn bipyramid_impl(
@@ -7932,9 +7953,11 @@ fn bipyramid_impl(
   }
   let radius = arg_refs[1].resolve(args, kwargs).as_float().unwrap();
   let height = arg_refs[2].resolve(args, kwargs).as_float().unwrap();
-  Ok(Value::Mesh(Rc::new(MeshHandle::new(Rc::new(
+  Ok(with_uvs(
     LinkedMesh::new_bipyramid(n as usize, radius, height),
-  )))))
+    arg_refs[3].resolve(args, kwargs),
+    primitive_uvs::facet_uvs,
+  ))
 }
 
 fn cylinder_impl(
@@ -7956,14 +7979,16 @@ fn cylinder_impl(
         return Err(ErrorStack::new("`height_segments` must be >= 1"));
       }
 
-      Ok(Value::Mesh(Rc::new(MeshHandle::new(Rc::new(
+      Ok(with_uvs(
         LinkedMesh::new_cylinder(
           radius,
           height,
           radial_segments as usize,
           height_segments as usize,
         ),
-      )))))
+        arg_refs[4].resolve(args, kwargs),
+        |m| primitive_uvs::revolved_uvs(m, radius, true, |p| p.y),
+      ))
     }
     _ => unimplemented!(),
   }
@@ -7991,7 +8016,7 @@ fn capsule_impl(
         return Err(ErrorStack::new("`height_segments` must be >= 1"));
       }
 
-      Ok(Value::Mesh(Rc::new(MeshHandle::new(Rc::new(
+      Ok(with_uvs(
         LinkedMesh::new_capsule(
           radius,
           height,
@@ -7999,7 +8024,9 @@ fn capsule_impl(
           radial_segments as usize,
           height_segments as usize,
         ),
-      )))))
+        arg_refs[5].resolve(args, kwargs),
+        |m| primitive_uvs::capsule_uvs(m, radius, height / 2.),
+      ))
     }
     _ => unimplemented!(),
   }
@@ -8024,14 +8051,16 @@ fn cone_impl(
         return Err(ErrorStack::new("`height_segments` must be >= 1"));
       }
 
-      Ok(Value::Mesh(Rc::new(MeshHandle::new(Rc::new(
+      Ok(with_uvs(
         LinkedMesh::new_cone(
           radius,
           height,
           radial_segments as usize,
           height_segments as usize,
         ),
-      )))))
+        arg_refs[4].resolve(args, kwargs),
+        |m| primitive_uvs::cone_uvs(m, radius, height),
+      ))
     }
     _ => unimplemented!(),
   }
@@ -8076,7 +8105,9 @@ fn grid_impl(
       let flipped = arg_refs[2].resolve(args, kwargs).as_bool().unwrap();
 
       let mesh = LinkedMesh::new_grid(size.x, size.y, divisions.0, divisions.1, flipped);
-      Ok(Value::Mesh(Rc::new(MeshHandle::new(Rc::new(mesh)))))
+      Ok(Value::Mesh(Rc::new(MeshHandle::new(Rc::new(
+        primitive_uvs::facet_uvs(&mesh),
+      )))))
     }
     _ => unimplemented!(),
   }
@@ -10201,6 +10232,7 @@ fn str_impl(
         Value::Bool(b) => format!("{b}"),
         Value::String(s) => s.clone(),
         Value::Material(material) => format!("{material:?}"),
+        Value::Sampler(sampler) => format!("{sampler:?}"),
         Value::Mat4(m) => format!("{m:?}"),
         Value::Texture(tex) => format!("{tex:?}"),
         Value::Path(p) => format!("{p:?}"),
@@ -11254,6 +11286,20 @@ pub(crate) static BUILTIN_FN_IMPLS: phf::Map<
   }),
   "set_default_material" => builtin_fn!(set_default_material, |def_ix, arg_refs, args, kwargs, ctx| {
     set_default_material_impl(ctx, def_ix, arg_refs, args, kwargs)
+  }),
+  "library_texture" => builtin_fn!(library_texture, |_def_ix, arg_refs: &[ArgRef], args, kwargs, _ctx| {
+    let id = arg_refs[0].resolve(args, kwargs).as_int().unwrap();
+    let id = u32::try_from(id).map_err(|_| ErrorStack::new(format!("Invalid texture id: {id}")))?;
+    Ok(Value::Sampler(Rc::new(Sampler::Library(id))))
+  }),
+  "material" => builtin_fn!(material, |_def_ix, arg_refs: &[ArgRef], args, kwargs, ctx| {
+    let props = arg_refs[0].resolve(args, kwargs).as_map().unwrap();
+    Ok(Value::Material(Rc::new(Material::define(ctx, props)?)))
+  }),
+  "with" => builtin_fn!(with, |_def_ix, arg_refs: &[ArgRef], args, kwargs, ctx| {
+    let overrides = arg_refs[0].resolve(args, kwargs).as_map().unwrap();
+    let material = arg_refs[1].resolve(args, kwargs).as_material(ctx).unwrap()?;
+    Ok(Value::Material(Rc::new(material.with(ctx, overrides)?)))
   }),
   "set_rng_seed" => builtin_fn!(set_rng_seed, |def_ix, arg_refs, args, kwargs, ctx| {
     set_rng_seed_impl(ctx, def_ix, arg_refs, args, kwargs)

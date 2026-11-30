@@ -1,6 +1,6 @@
 import * as Comlink from 'comlink';
 
-import { buildRunResult } from './runner/geoscriptRunner';
+import { buildRunResult, runMaterialsError } from './runner/geoscriptRunner';
 import type {
   GeneratedObject,
   GizmoValuesByModule,
@@ -115,8 +115,9 @@ export class GeoscriptExecutor {
         return;
       }
       pending.delete(id);
-      if (payload.error) {
-        res(failed(payload.error));
+      const error = payload.error ?? runMaterialsError(payload);
+      if (error) {
+        res(failed(error));
         return;
       }
       try {

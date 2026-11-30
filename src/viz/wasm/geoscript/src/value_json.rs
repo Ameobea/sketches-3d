@@ -7,7 +7,7 @@
 
 use nanoserde::SerJson;
 
-use crate::{materials::Material, EvalCtx, Value, EMPTY_KWARGS};
+use crate::{EvalCtx, Value, EMPTY_KWARGS};
 
 const MAX_SEQ_ITEMS: usize = 4096;
 const MAX_DEPTH: usize = 8;
@@ -171,9 +171,13 @@ fn write_value(out: &mut String, ctx: &EvalCtx, val: &Value, sample_count: usize
       out.push('}');
     }
     Value::Material(mat) => {
-      let Material::External(name) = &**mat;
       out.push_str("{\"t\":\"material\",\"name\":");
-      write_json_string(out, name);
+      write_json_string(out, &mat.id());
+      out.push('}');
+    }
+    Value::Sampler(sampler) => {
+      out.push_str("{\"t\":\"sampler\",\"handle\":");
+      write_json_string(out, &sampler.handle());
       out.push('}');
     }
     Value::Light(light) => {
@@ -259,7 +263,7 @@ fn write_f32(out: &mut String, f: f32) {
   }
 }
 
-fn write_json_string(out: &mut String, s: &str) {
+pub(crate) fn write_json_string(out: &mut String, s: &str) {
   out.push('"');
   for c in s.chars() {
     match c {

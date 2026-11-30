@@ -44,7 +44,7 @@ export interface ProceduralInlineCtx {
  *
  * `procedural:<tab>:<output>` handles resolve against `procedural` (composition palette imports):
  * they synthesize `geotoyProcedural` texture entries bound to the owning asset's bake run. Without
- * a composition context (library materials by id) they're dropped with a warning.
+ * a composition context (library materials by id) they're an error.
  */
 export const inlineGeotoyMaterialTextures = async (
   def: MaterialDef,
@@ -70,6 +70,10 @@ export const inlineGeotoyMaterialTextures = async (
         const parsed = parseProceduralHandle(handle);
         if (procedural && parsed && procedural.compTabIds.has(parsed.tabId)) {
           procRefs.push({ slot, ...parsed });
+        } else if (parsed && !procedural) {
+          throw new Error(
+            `[inlineGeotoyMaterialTextures] ${ctx}: slot "${slot}" uses a Geoscript-generated texture ("${handle}"). Library materials with procedural textures aren't supported in level defs; reference the composition that defines them as a \`geotoyComposition\` asset and use its palette material instead.`
+          );
         } else {
           console.warn(
             `[inlineGeotoyMaterialTextures] ${ctx}: dropping unresolvable handle "${handle}" (slot "${slot}")`

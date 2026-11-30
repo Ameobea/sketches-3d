@@ -15,6 +15,7 @@
     "papercut": "node ./scripts/papercut.mjs",
     "papercut:review": "node ./scripts/papercut-review.mjs",
     "gen:level-schema": "tsx src/viz/levelDef/genSchema.ts",
+    "gen:material-schema": "tsx src/viz/materials/genRustSchema.ts",
     "gen:api:patch": "node ./scripts/patch-api-nocheck.mjs",
     "test:e2e": "vitest run -c vitest.e2e.config.ts"
   },

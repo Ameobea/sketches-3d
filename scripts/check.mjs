@@ -70,11 +70,12 @@ const svelteMachineArgs = [
 if (useTsgo) {
   svelteMachineArgs.push('--tsgo');
 }
-const [svelteResult, lintResult, ctrlResult, schemaResult] = await Promise.all([
+const [svelteResult, lintResult, ctrlResult, schemaResult, matSchemaResult] = await Promise.all([
   run(process.execPath, svelteMachineArgs),
   run(process.execPath, [cliPath('oxlint', 'bin', 'oxlint'), '--format', 'unix', '--deny-warnings']),
   run(process.execPath, [join(process.cwd(), 'scripts', 'lint-control-chars.mjs')]),
   run(process.execPath, [cliPath('tsx', 'dist', 'cli.mjs'), 'src/viz/levelDef/genSchema.ts', '--check']),
+  run(process.execPath, [cliPath('tsx', 'dist', 'cli.mjs'), 'src/viz/materials/genRustSchema.ts', '--check']),
 ]);
 
 if (svelteResult.error) {
@@ -115,6 +116,13 @@ if (schemaResult.error) {
 }
 if (schemaResult.status !== 0) {
   fail('gen-level-schema', `${schemaResult.stdout}${schemaResult.stderr}`, schemaResult.status);
+}
+
+if (matSchemaResult.error) {
+  fail('gen-material-schema', matSchemaResult.error.message);
+}
+if (matSchemaResult.status !== 0) {
+  fail('gen-material-schema', `${matSchemaResult.stdout}${matSchemaResult.stderr}`, matSchemaResult.status);
 }
 
 process.stdout.write('CHECK OK\n');

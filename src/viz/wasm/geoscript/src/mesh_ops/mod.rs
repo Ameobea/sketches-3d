@@ -17,6 +17,7 @@ pub mod mesh_boolean;
 pub mod mesh_ops;
 mod meshopt;
 pub mod parametric_surface;
+pub mod primitive_uvs;
 mod profile_creases;
 #[cfg(test)]
 mod query_tests;

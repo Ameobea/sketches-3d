@@ -129,6 +129,12 @@ impl Walk {
       Value::Material(m) => {
         self.charge(Rc::as_ptr(m) as usize, size_of::<crate::Material>());
       }
+      Value::Sampler(s) => {
+        self.charge(
+          Rc::as_ptr(s) as usize,
+          size_of::<crate::materials::Sampler>(),
+        );
+      }
       Value::Mat4(m) => {
         self.charge(Rc::as_ptr(m) as usize, size_of::<crate::Mat4>());
       }

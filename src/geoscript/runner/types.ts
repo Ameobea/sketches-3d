@@ -226,6 +226,8 @@ export interface RunGeoscriptOptions {
   onStart?: () => void;
   onError?: (error: string) => void;
   renderMode?: boolean;
+  /** Accept derived / code-defined materials in the result; otherwise they fail the run. */
+  allowRunMaterials?: boolean;
   /** Defaults to `'full'`; level loading passes `'gpu'`. */
   textureDetail?: TextureDetail;
   modules?: Record<string, string>;
@@ -286,8 +288,19 @@ export interface VectorizeFlags {
   profile: boolean;
 }
 
+/** A rendered material that isn't an unmodified palette material: `base` (a palette name)
+ *  with flat-key `overrides`, or base-less and fully defined by them. Mesh material ids that
+ *  match no entry are palette names. */
+export interface RunMaterial {
+  id: string;
+  base?: string;
+  overrides: Record<string, unknown>;
+}
+
 export interface GeoscriptRunResult {
   objects: GeneratedObject[];
+  /** Empty on error. */
+  materials: RunMaterial[];
   stats: RunStats;
   error: string | null;
   /** Gizmos evaluated this run, for the editor's interactive overlay (empty on error). */
@@ -405,6 +418,7 @@ export interface WorkerRunPayload {
   constEvalCache: ConstEvalCacheStats;
   vectorizeReports: VectorizeReport[];
   meshes: RenderedMeshPayload[];
+  materials: RunMaterial[];
   paths: RenderedPathPayload[];
   lights: RenderedLightPayload[];
   textures: RenderedTexturePayload[];

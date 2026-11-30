@@ -24,6 +24,8 @@ export type MaterialDef =
   | (CustomShaderMatDef & { name: string })
   | (CustomBasicShaderMatDef & { name: string });
 
+import type { MaterialTabSnapshot } from 'src/geotoy/modules/materialBundle';
+
 export type MaterialID = string;
 
 export interface MaterialDefinitions {
@@ -42,6 +44,8 @@ export interface MaterialDescriptor {
   createdAt: string;
   isShared: boolean;
   tags: string[];
+  /** Tabs the definition's procedural texture handles depend on. */
+  textureTabs?: MaterialTabSnapshot[] | null;
 }
 
 export type { PhysicalMaterialTextureField } from 'src/viz/materials/ui/host';

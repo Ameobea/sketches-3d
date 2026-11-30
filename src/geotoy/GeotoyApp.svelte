@@ -1,6 +1,11 @@
 <script lang="ts">
   import * as THREE from 'three';
   import { onMount, untrack, tick } from 'svelte';
+  import {
+    planMaterialImport,
+    snapshotMaterialTabs,
+    type MaterialTabSnapshot,
+  } from 'src/geotoy/modules/materialBundle';
   import { resolve } from '$app/paths';
 
   import type { Viz } from 'src/viz';
@@ -720,7 +725,7 @@
     setLastRunWasSuccessful: persistence.setLastRunWasSuccessful,
     buildRunInput: () => {
       const defs = $state.snapshot(persistence.materialDefinitions.materials) as Record<string, MaterialDef>;
-      pruneProceduralTextures(defs);
+      pruneProceduralTextures({ ...defs, ...untrack(() => meshScene.materialRuntime.runDefs) });
       // Seed texture fetches before the sync below: a run triggered in the same task as a
       // def swap (clear-local-changes) builds before the fetch effect flushes, and a build
       // that misses the placeholders silently drops its maps.
@@ -876,6 +881,9 @@
       // including texture-mode runs, which is what makes editing a texture tab live-update
       // meshes that consume it.
       const texOutputs = result.objects.filter((o): o is GeneratedTexture => o.type === 'texture');
+      // Before the upload: building a run-defined material registers the placeholders its
+      // samplers reference, which the upload only fills if they already exist.
+      meshScene.materialRuntime.setRunMaterials(result.materials);
       uploadProceduralTextures(texOutputs);
       // Sync each evaluated texture tab's output index — including to empty, so a removed
       // `render_texture` call drops out of the material editor's picker.
@@ -1128,6 +1136,17 @@
   const handleInspectorDisableToggle = (id: string, disabled: boolean) => {
     treeState.setDisabled(id, disabled);
   };
+
+  const tabSnapshots = (): MaterialTabSnapshot[] =>
+    tabs.tabs.map(t => ({
+      id: t.id,
+      kind: t.kind,
+      name: t.name,
+      tree: t.treeState.serialize(),
+      preludeEjected: t.preludeEjected,
+      textureOutputs: t.textureOutputs.length ? [...t.textureOutputs] : undefined,
+      textureParams: Object.keys(t.textureParams).length ? { ...t.textureParams } : undefined,
+    }));
 
   const rerun = async () => {
     await execution.run();
@@ -1515,6 +1534,12 @@
   {rerun}
   me={userData?.me}
   proceduralTextureOptions={proceduralOutputOptions(tabs.tabs)}
+  snapshotTabs={def => snapshotMaterialTabs(def, tabSnapshots())}
+  importTabs={(def, snapshot) => {
+    const plan = planMaterialImport(def, snapshot, tabs.serialize());
+    for (const tab of plan.newTabs) tabs.add(tab);
+    return plan.def;
+  }}
 />
 
 <EnvironmentSettings

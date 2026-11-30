@@ -49,7 +49,7 @@ use crate::{
     resolve_builtin_impl,
   },
   lights::Light,
-  materials::Material,
+  materials::{Material, Sampler},
   mesh_ops::mesh_boolean::{drop_manifold_mesh_handle, eval_mesh_boolean, MeshBooleanOp},
   optimizer::optimize_ast,
   seq::{ArrayLitBuilder, ChainSeq, IntRange, MapSeq},
@@ -71,6 +71,7 @@ pub mod desugar;
 pub mod dmath;
 mod guards;
 pub mod lights;
+pub mod material_schema;
 pub mod materials;
 pub mod mesh_ops;
 pub mod noise;
@@ -509,6 +510,9 @@ impl Debug for Callable {
 pub(crate) fn arg_is_side_effectful(value: &Value) -> bool {
   matches!(value, Value::Callable(callable) if callable.is_side_effectful())
 }
+
+/// Host-provided module exporting the palette's materials by name.
+pub const MATERIALS_MODULE: &str = "materials";
 
 fn builtin_reads_ctx_settings(name: &str) -> bool {
   matches!(
@@ -1362,6 +1366,7 @@ pub enum Value {
   // keyed on `VEC4_DISCRIMINANT`.
   Vec4(Rc<Vec4>),
   Path(Rc<crate::path::Path>),
+  Sampler(Rc<Sampler>),
 }
 
 const VEC4_DISCRIMINANT: u8 = 15;
@@ -1452,6 +1457,7 @@ fn clone_value_slow(val: &Value) -> Value {
     Value::Texture(tex) => Value::Texture(Rc::clone(tex)),
     Value::Vec4(v) => Value::Vec4(Rc::clone(v)),
     Value::Path(p) => Value::Path(Rc::clone(p)),
+    Value::Sampler(s) => Value::Sampler(Rc::clone(s)),
   }
 }
 
@@ -1491,6 +1497,7 @@ impl Debug for Value {
       Value::Bool(b) => write!(f, "Bool({b})"),
       Value::String(s) => write!(f, "String({s})"),
       Value::Material(material) => write!(f, "Material({material:?})"),
+      Value::Sampler(sampler) => write!(f, "{sampler:?}"),
       Value::Mat4(mat) => write!(f, "Mat4({mat:?})"),
       Value::Texture(tex) => write!(f, "{tex:?}"),
       Value::Vec4(v) => write!(f, "Vec4({}, {}, {}, {})", v.x, v.y, v.z, v.w),
@@ -1749,6 +1756,7 @@ const MAT4_FLAG: u32 = 0b0010_0000_0000_0000;
 const TEXTURE_FLAG: u32 = 0b0100_0000_0000_0000;
 const VEC4_FLAG: u32 = 0b1000_0000_0000_0000;
 const PATH_FLAG: u32 = 1 << 16;
+const SAMPLER_FLAG: u32 = 1 << 17;
 /// Number of type bits; sizes the operator dispatch tables.
 pub(crate) const TYPE_FLAG_COUNT: usize = 17;
 const ANY_FLAG: u32 = (1 << TYPE_FLAG_COUNT) - 1;
@@ -1883,6 +1891,7 @@ impl Value {
           ctx.materials.keys().collect::<Vec<_>>()
         )))),
       },
+      Value::Map(props) => Some(Material::define(ctx, props).map(Rc::new)),
       _ => None,
     }
   }
@@ -1912,6 +1921,7 @@ impl Value {
       Value::Texture(_) => ArgType::Texture,
       Value::Vec4(_) => ArgType::Vec4,
       Value::Path(_) => ArgType::Path,
+      Value::Sampler(_) => ArgType::Sampler,
       Value::Nil => ArgType::Nil,
     }
   }
@@ -1934,6 +1944,7 @@ impl Value {
       Value::Texture(_) => TEXTURE_FLAG,
       Value::Vec4(_) => VEC4_FLAG,
       Value::Path(_) => PATH_FLAG,
+      Value::Sampler(_) => SAMPLER_FLAG,
       Value::Nil => NIL_FLAG,
     }
   }
@@ -1958,6 +1969,7 @@ pub enum ArgType {
   Texture,
   Vec4,
   Path,
+  Sampler,
   Nil,
   Any,
 }
@@ -1986,6 +1998,7 @@ impl ArgType {
       ArgType::Texture => TEXTURE_FLAG,
       ArgType::Vec4 => VEC4_FLAG,
       ArgType::Path => PATH_FLAG,
+      ArgType::Sampler => SAMPLER_FLAG,
       ArgType::Nil => NIL_FLAG,
       ArgType::Any => ANY_FLAG,
     }
@@ -2010,6 +2023,7 @@ impl ArgType {
       ArgType::Texture => "texture",
       ArgType::Vec4 => "vec4",
       ArgType::Path => "path",
+      ArgType::Sampler => "sampler",
       ArgType::Nil => "nil",
       ArgType::Any => "any",
     }
@@ -2036,6 +2050,7 @@ impl ArgType {
       ArgType::Mat4,
       ArgType::Texture,
       ArgType::Path,
+      ArgType::Sampler,
       ArgType::Nil,
     ] {
       if valid_types & arg_type.as_bitflags() != 0 {
@@ -3611,6 +3626,19 @@ impl EvalCtx {
         slots,
       } => {
         let exports = self.resolve_module(module_name)?;
+        if let (true, DestructurePattern::Map(keys)) =
+          (self.is_host_materials_module(module_name), bindings)
+        {
+          for key in keys.keys() {
+            self.with_resolved_sym(*key, |name| match exports.contains_key(name) {
+              true => Ok(()),
+              false => Err(ErrorStack::new(format!(
+                "Material not found: \"{name}\"\n\nAvailable materials: {:?}",
+                exports.keys().collect::<Vec<_>>()
+              ))),
+            })?;
+          }
+        }
         self
           .store_destructured_frame_slots(
             frame.slots,
@@ -4689,6 +4717,15 @@ impl EvalCtx {
   /// the importing module's own group, while a name already carrying a `:` is absolute.
   /// Node names are validated to exclude `:`, so the split is unambiguous — and a host
   /// that registers unqualified sources never grows a prefix to inherit.
+  /// A tree node named `materials` predating the reservation still wins.
+  fn is_host_materials_module(&self, module_name: &str) -> bool {
+    module_name == MATERIALS_MODULE
+      && !self
+        .module_sources
+        .borrow()
+        .contains_key(&*self.qualify_module_name(module_name))
+  }
+
   fn qualify_module_name<'a>(&self, module_name: &'a str) -> Cow<'a, str> {
     if module_name.contains(':') {
       return Cow::Borrowed(module_name);
@@ -4780,6 +4817,15 @@ impl EvalCtx {
   }
 
   fn resolve_module(&self, module_name: &str) -> Result<Rc<ValueMap>, ErrorStack> {
+    if self.is_host_materials_module(module_name) {
+      return Ok(Rc::new(
+        self
+          .materials
+          .iter()
+          .map(|(name, mat)| (name.clone(), Value::Material(Rc::clone(mat))))
+          .collect(),
+      ));
+    }
     let qualified = self.qualify_module_name(module_name);
     // Diagnostics report the name as the user wrote it; the host's `<tabId>:` prefix is an
     // internal key and appears nowhere in their source.
@@ -5681,7 +5727,7 @@ fn test_set_default_material_survives_rerun() {
   let mut ctx = EvalCtx::default();
   ctx.materials.insert(
     "mat".to_owned(),
-    Rc::new(Material::External("mat".to_owned())),
+    Rc::new(Material::external("mat".to_owned())),
   );
   let mut ast = parse_program_src(&ctx, r#"set_default_material("mat")"#).unwrap();
 
@@ -7477,7 +7523,7 @@ fn test_prelude() {
   let mut ctx = EvalCtx::default();
   ctx.materials.insert(
     "default".to_owned(),
-    Rc::new(Material::External("default".to_owned())),
+    Rc::new(Material::external("default".to_owned())),
   );
   parse_and_eval_program_with_ctx(src.to_owned(), &ctx, false).unwrap();
 }

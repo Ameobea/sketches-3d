@@ -43,6 +43,8 @@ diffuse | render_texture(name="diffuse", usage="albedo")
 `,
 };
 
+import { snapshotTabMeta, type MaterialTabSnapshot } from './materialBundle';
+
 export interface GeotoyTab {
   readonly id: string;
   readonly kind: TreeKind;
@@ -235,6 +237,14 @@ export class GeotoyTabs {
       },
     ];
     return id;
+  }
+
+  /** Appends a fully-formed tab (a library material's texture tab); its id must be unused. */
+  add(tab: MaterialTabSnapshot): void {
+    this.tabs = [
+      ...this.tabs,
+      ...buildTabs({ version: 2, trees: [tab] }, { [tab.id]: snapshotTabMeta(tab) }, null),
+    ];
   }
 
   /** Refuses the last tab — a composition always has ≥1 tree. */

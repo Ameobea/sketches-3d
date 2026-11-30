@@ -1,6 +1,6 @@
 #![feature(alloc_error_hook)]
 
-use std::rc::Rc;
+use std::{collections::BTreeMap, rc::Rc};
 
 use fxhash::FxHashMap;
 use geoscript::{
@@ -68,6 +68,8 @@ pub struct GeoscriptReplCtx {
   pub last_program: Result<Program, ErrorStack>,
   pub last_result: Result<(), ErrorStack>,
   pub output_meshes: Vec<OutputMesh>,
+  /// Derived and code-defined materials used by `output_meshes`, by id.
+  pub output_materials: BTreeMap<String, Rc<Material>>,
   /// Root program's own top-level bindings after the last successful eval (declaration
   /// order), retained so `geotoy eval` can read its exports.
   pub last_root_bindings: Option<Vec<(Sym, Value)>>,
@@ -84,6 +86,7 @@ impl Default for GeoscriptReplCtx {
       last_program: Err(ErrorStack::new("No program parsed yet")),
       last_result: Ok(()),
       output_meshes: Vec::new(),
+      output_materials: BTreeMap::new(),
       last_root_bindings: None,
       last_value: None,
       host_default_material: None,
@@ -94,6 +97,7 @@ impl Default for GeoscriptReplCtx {
 impl GeoscriptReplCtx {
   pub fn convert_rendered_meshes(&mut self) {
     self.output_meshes.clear();
+    self.output_materials.clear();
 
     for rendered in self.geo_ctx.rendered_meshes.inner.borrow_mut().drain(..) {
       let mesh_handle = rendered.mesh;
@@ -141,8 +145,14 @@ impl GeoscriptReplCtx {
           .as_ref()
           .or(rendered.default_material.as_ref())
           .or(self.host_default_material.as_ref())
-          .map(|mat| match &**mat {
-            Material::External(name) => name.clone(),
+          .map(|mat| {
+            if !mat.overrides.is_empty() || mat.base.is_none() {
+              self
+                .output_materials
+                .entry(mat.id().into_owned())
+                .or_insert_with(|| Rc::clone(mat));
+            }
+            mat.id().into_owned()
           }),
         source_module: rendered.source_module,
         mesh_id: rendered.mesh_id,
@@ -435,6 +445,7 @@ pub fn geoscript_repl_reset(ctx: *mut GeoscriptReplCtx) {
   ctx.last_program = Err(ErrorStack::new("No program parsed yet"));
   ctx.last_result = Ok(());
   ctx.output_meshes.clear();
+  ctx.output_materials.clear();
   ctx.last_root_bindings = None;
   ctx.last_value = None;
   ctx.geo_ctx.clear_run_outputs();
@@ -783,6 +794,22 @@ pub fn geoscript_repl_get_rendered_mesh_source_module(
     .source_module
     .clone()
     .unwrap_or_default()
+}
+
+/// JSON array of `{ id, base?, overrides }` for every rendered material that isn't an
+/// unmodified palette material; mesh material ids not listed here are palette names.
+#[wasm_bindgen]
+pub fn geoscript_repl_get_run_materials(ctx: *const GeoscriptReplCtx) -> String {
+  let ctx = unsafe { &*ctx };
+  let mut out = String::from("[");
+  for (i, mat) in ctx.output_materials.values().enumerate() {
+    if i > 0 {
+      out.push(',');
+    }
+    mat.write_json(&mut out);
+  }
+  out.push(']');
+  out
 }
 
 #[wasm_bindgen]
@@ -1368,7 +1395,7 @@ pub fn geoscript_repl_get_rendered_control(
 #[wasm_bindgen]
 pub fn geoscript_set_default_material(ctx: *mut GeoscriptReplCtx, material_name: Option<String>) {
   let ctx = unsafe { &mut *ctx };
-  ctx.host_default_material = material_name.map(|name| Rc::new(Material::External(name)));
+  ctx.host_default_material = material_name.map(|name| Rc::new(Material::external(name)));
 }
 
 #[wasm_bindgen]
@@ -1379,7 +1406,7 @@ pub fn geoscript_set_materials(
   let ctx = unsafe { &mut *ctx };
   let mut new_materials: FxHashMap<String, Rc<Material>> = FxHashMap::default();
   for material in materials {
-    new_materials.insert(material.clone(), Rc::new(Material::External(material)));
+    new_materials.insert(material.clone(), Rc::new(Material::external(material)));
   }
   let materials_changed = ctx.geo_ctx.materials.len() != new_materials.len()
     || new_materials
@@ -2091,6 +2118,97 @@ mod tests {
     set_tab_ambients(p, &[("t", "k = 3")]);
     let json = eval_last_value(p, "k * 2", "t:_root");
     assert!(json.contains("6"), "{json}");
+  }
+
+  #[test]
+  fn derived_and_code_defined_materials() {
+    let mut ctx = GeoscriptReplCtx::default();
+    let p: *mut GeoscriptReplCtx = &mut ctx;
+    geoscript_set_materials(p, vec!["default".to_owned(), "x".to_owned()]).unwrap();
+    let run = |src: &str| -> Result<(Vec<String>, String), String> {
+      geoscript_repl_reset(p);
+      geoscript_repl_parse_program(p, src.to_owned(), None);
+      geoscript_repl_eval(p, None);
+      unsafe { (*p).last_result.as_ref().map_err(|err| format!("{err}"))? };
+      let ids = (0..geoscript_repl_get_rendered_mesh_count(p))
+        .map(|i| geoscript_repl_get_rendered_mesh_material(p, i))
+        .collect();
+      Ok((ids, geoscript_repl_get_run_materials(p)))
+    };
+
+    let (ids, table) = run(
+      r#"
+import { x } from "materials"
+box(1) | set_material(x) | render
+box(1) | set_material(x | with({ metalness: 0.9, color: 0xff0000 })) | render
+box(1) | set_material('x' | with({ metalness: 0.9 }) | with({ color: srgb(0xff0000) })) | render
+box(1) | set_material(x | with({ metalness: 0.5 }) | with({ metalness: nil })) | render
+box(1) | set_material({ type: 'basic', color: 0x00ff00 }) | render
+box(1) | set_material(material({ uvScale: 2, side: 'double', pom: { depth: 0.5 } })) | render
+"#,
+    )
+    .unwrap();
+    assert_eq!(ids[0], "x");
+    assert!(ids[1].starts_with("x#"));
+    assert_eq!(ids[1], ids[2]);
+    assert_eq!(ids[3], "x");
+    assert!(ids[4].starts_with('#') && ids[5].starts_with('#') && ids[4] != ids[5]);
+    for expected in [
+      format!(
+        r#"{{"id":"{}","base":"x","overrides":{{"color":16711680,"metalness":0.9}}}}"#,
+        ids[1]
+      ),
+      format!(
+        r#"{{"id":"{}","overrides":{{"color":65280,"type":"customBasicShader"}}}}"#,
+        ids[4]
+      ),
+      format!(
+        r#"{{"id":"{}","overrides":{{"pom":{{"depth":0.5}},"side":"double","type":"customShader","uvScale":[2,2]}}}}"#,
+        ids[5]
+      ),
+    ] {
+      assert!(table.contains(&expected), "{expected} not in {table}");
+    }
+
+    let (_, table) = run(
+      r#"
+rock = texture(4, 4, |p| 0.5) | render_texture(name="rock")
+layers = render_texture_stack([texture(4, 4, |p| 0), texture(4, 4, |p| 1)], name="layers")
+box(1) | set_material({ map: rock, roughnessMap: layers, normalMap: library_texture(7) }) | render
+"#,
+    )
+    .unwrap();
+    assert!(
+      table.contains(
+        r#""map":"procedural::rock","normalMap":"7","roughnessMap":"procedural-stack::layers""#
+      ),
+      "{table}"
+    );
+
+    for (src, msg) in [
+      (
+        "'x' | with({ nope: 1 })",
+        "Unknown material property `nope`",
+      ),
+      ("'x' | with({ type: 'basic' })", "fixed by its base"),
+      (
+        "material({ type: 'basic', roughness: 1 })",
+        "isn't supported by basic materials",
+      ),
+      ("material({ side: 'sideways' })", "expected one of"),
+      ("material({ map: 1 })", "expected a sampler"),
+      (
+        "material({ metalnessMap: render_texture_stack([texture(4, 4, |p| 0), texture(4, 4, |p| \
+         1)]) })",
+        "doesn't support texture stacks",
+      ),
+      ("import { nope } from \"materials\"", "nope"),
+    ] {
+      let err = run(src)
+        .err()
+        .unwrap_or_else(|| panic!("expected an error: {src}"));
+      assert!(err.contains(msg), "{src}: {err}");
+    }
   }
 
   #[test]

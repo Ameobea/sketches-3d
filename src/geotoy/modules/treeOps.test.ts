@@ -109,6 +109,7 @@ test('creating a node named _root or _globals is rejected', () => {
   const t = emptyTree() as TreeDef;
   assert.throws(() => createNode(t, { name: '_root' }), /reserved/);
   assert.throws(() => createNode(t, { name: '_globals' }), /reserved/);
+  assert.throws(() => createNode(t, { name: 'materials' }), /reserved/);
 });
 
 test('reparent with null parent attaches to _root', () => {

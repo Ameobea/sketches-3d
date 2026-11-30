@@ -1,4 +1,5 @@
 import type { MaterialDescriptor, MaterialDefinitions, MaterialDef } from './materials';
+import type { MaterialTabSnapshot } from 'src/geotoy/modules/materialBundle';
 
 // Lazily accessed so node-test imports don't blow up on `import.meta.env`.
 let _geotoyAPIBaseURL: string | undefined;
@@ -809,7 +810,11 @@ export const listMaterials = (
 export const createMaterial = (
   def: MaterialDef,
   isShared: boolean,
-  { description, tags }: { description?: string; tags?: string[] } = {},
+  {
+    description,
+    tags,
+    textureTabs,
+  }: { description?: string; tags?: string[]; textureTabs?: MaterialTabSnapshot[] } = {},
   fetch: typeof globalThis.fetch = globalThis.fetch
 ): Promise<MaterialDescriptor> =>
   apiFetch<MaterialDescriptor>(
@@ -822,6 +827,7 @@ export const createMaterial = (
         materialDefinition: def,
         isShared,
         tags,
+        textureTabs: textureTabs?.length ? textureTabs : undefined,
       }),
       headers: { 'Content-Type': 'application/json' },
     },

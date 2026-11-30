@@ -14,7 +14,7 @@ import {
 } from 'src/geoscript/geotoyAPIClient';
 import { composeTransform3 } from 'src/geoscript/runner/worldMatrixCache';
 
-const RESERVED_NAMES: ReadonlySet<string> = new Set([ROOT_NODE_NAME, '_globals']);
+const RESERVED_NAMES: ReadonlySet<string> = new Set([ROOT_NODE_NAME, '_globals', 'materials']);
 
 export { buildIdentityTransform };
 

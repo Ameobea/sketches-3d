@@ -2,15 +2,18 @@
   import { untrack } from 'svelte';
   import { createMaterial } from 'src/geoscript/geotoyAPIClient';
   import type { MaterialDef } from 'src/geoscript/materials';
+  import type { MaterialTabSnapshot } from 'src/geotoy/modules/materialBundle';
   import TagsInput from 'src/geotoy/panels/TagsInput.svelte';
   import { logGeotoyEvent } from 'src/analytics';
 
   let {
     material,
+    textureTabs,
     onclose = () => {},
     onsave = () => {},
   }: {
     material: MaterialDef;
+    textureTabs: MaterialTabSnapshot[];
     onclose: () => void;
     onsave: () => void;
   } = $props();
@@ -26,7 +29,7 @@
     isSaving = true;
     error = null;
     try {
-      await createMaterial({ ...material, name }, isShared, { description, tags });
+      await createMaterial({ ...material, name }, isShared, { description, tags, textureTabs });
       logGeotoyEvent('materials', 'material_saved', { name, is_shared: isShared });
       onsave();
     } catch (e: any) {

@@ -98,7 +98,12 @@ export class MeshScene implements Mode {
   /** Referenced-texture id set (defs + env equirect) as a joined string so unrelated def
    *  edits don't re-fire the fetch effect. */
   private readonly referencedTextureIDsKey = $derived.by(() => {
-    const ids = new Set(getReferencedTextureIDs(this.deps.persistence.materialDefinitions.materials));
+    const ids = new Set(
+      getReferencedTextureIDs({
+        ...this.deps.persistence.materialDefinitions.materials,
+        ...this.materialRuntime.runDefs,
+      })
+    );
     const env = this.deps.getEnvironment();
     if (env?.kind === 'equirect' && env.textureId >= 0) ids.add(env.textureId);
     return [...ids].sort((a, b) => a - b).join(',');

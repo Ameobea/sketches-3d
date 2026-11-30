@@ -5,6 +5,8 @@ import { CustomShaderMaterial } from 'src/viz/shaders/customShader';
 import { Textures } from 'src/geotoy/panels/materialEditor/state.svelte';
 import { referencedTextureIDsForDef } from 'src/geotoy/modules/materialLoading.svelte';
 import type { Viz } from 'src/viz';
+import { composeMaterialDef } from 'src/viz/materials/flatSchema';
+import type { RunMaterial } from 'src/geoscript/runner/types';
 import { materialIsAnimated } from 'src/geotoy/modules/shaderTimeUse';
 
 export interface MaterialRuntimeEntry {
@@ -32,6 +34,10 @@ export class MaterialRuntime {
 
   private builds = new Map<string, { hash: string; gen: number; cb?: (t: number) => void }>();
   private errors: Record<string, string> = {};
+  /** Composed defs of the last run's derived / code-defined materials, by entry id. */
+  runDefs: Record<string, MaterialDef> = $state.raw({});
+  private paletteDefs: Record<string, MaterialDef> = {};
+  private runMaterials: RunMaterial[] = [];
   private loadWaiters: (() => void)[] = [];
 
   constructor(
@@ -39,8 +45,26 @@ export class MaterialRuntime {
     private readonly loader: THREE.ImageBitmapLoader
   ) {}
 
+  /** Materials the last consumed run derived or defined in code. They're composed against the
+   *  current palette on every sync, so palette edits reach them without a rerun. */
+  setRunMaterials(runMaterials: RunMaterial[]) {
+    this.runMaterials = runMaterials;
+    this.sync(this.paletteDefs);
+  }
+
   /** Rebuilds changed/new defs, removes deleted ones. Unchanged defs (by hash) are no-ops. */
-  sync(defs: Record<string, MaterialDef>) {
+  sync(paletteDefs: Record<string, MaterialDef>) {
+    this.paletteDefs = paletteDefs;
+    const runDefs: Record<string, MaterialDef> = {};
+    const paletteByName = new Map(Object.values(paletteDefs).map(d => [d.name, d]));
+    for (const { id, base, overrides } of this.runMaterials) {
+      const baseDef = base === undefined ? undefined : paletteByName.get(base);
+      // A base deleted since the run leaves its meshes on FallbackMat until the next run.
+      if (base !== undefined && !baseDef) continue;
+      runDefs[`run:${id}`] = { ...composeMaterialDef(baseDef, overrides), name: id };
+    }
+    this.runDefs = runDefs;
+    const defs = { ...paletteDefs, ...runDefs };
     for (const [id, def] of Object.entries(defs)) {
       const texKey = referencedTextureIDsForDef(def)
         .map(tid => Textures.textures[tid]?.url ?? '')

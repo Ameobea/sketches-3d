@@ -3,6 +3,7 @@
   import {
     buildDefaultMaterial,
     type CustomShaderMatDef,
+    type MaterialDef,
     type MaterialDefinitions,
     type MaterialID,
     type PhysicalMaterialTextureField,
@@ -16,8 +17,10 @@
   import MaterialLibrary from './MaterialLibrary.svelte';
   import SaveMaterialForm from './SaveMaterialForm.svelte';
   import type { User } from 'src/geoscript/geotoyAPIClient';
+  import type { MaterialTabSnapshot } from 'src/geotoy/modules/materialBundle';
   import {
     isProceduralHandle,
+    proceduralHandlesForDef,
     STACK_CAPABLE_SLOTS,
     type ProceduralTextureOption,
   } from 'src/geotoy/modules/proceduralTextures';
@@ -29,12 +32,19 @@
     rerun,
     me,
     proceduralTextureOptions = [],
+    snapshotTabs,
+    importTabs,
   }: {
     isOpen: boolean;
     materials: MaterialDefinitions;
     rerun: () => Promise<void>;
     me: User | undefined | null;
     proceduralTextureOptions?: ProceduralTextureOption[];
+    /** Tabs a material's procedural textures depend on, for saving to the library. */
+    snapshotTabs: (def: MaterialDef) => MaterialTabSnapshot[];
+    /** Adds a library material's tabs to the composition; returns the def with its handles
+     *  pointed at them. */
+    importTabs: (def: MaterialDef, tabs: MaterialTabSnapshot[]) => MaterialDef;
   } = $props();
 
   let dialogElement = $state<HTMLDivElement | null>(null);
@@ -169,7 +179,11 @@
 
             const id = crypto.randomUUID();
             const name = uniqueMaterialName(material.name);
-            materials.materials[id] = { ...material.materialDefinition, name };
+            const def = importTabs(material.materialDefinition, material.textureTabs ?? []);
+            materials.materials[id] = { ...def, name };
+            // As with a procedural pick: its texture tabs' outputs only land once a run
+            // includes them.
+            if (proceduralHandlesForDef(def).length) void rerun();
             pickedID = id;
             view = { type: 'properties' };
             logGeotoyEvent('materials', 'library_pick', { name: material.name });
@@ -179,6 +193,7 @@
         {#if selectedMaterialID !== null && !!materials.materials[selectedMaterialID]}
           <SaveMaterialForm
             material={materials.materials[selectedMaterialID]}
+            textureTabs={snapshotTabs(materials.materials[selectedMaterialID])}
             onclose={() => {
               view = { type: 'properties' };
             }}

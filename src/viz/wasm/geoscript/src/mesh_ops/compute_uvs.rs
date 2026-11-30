@@ -900,7 +900,12 @@ fn planar_uvs(mesh: &MeshHandle, scale: f32) -> Result<MeshHandle, ErrorStack> {
   })
 }
 
-fn attach_uv_tangent(mesh: &mut LinkedMesh<()>, uvs: &[f32], tangents: Option<&[f32]>, scale: f32) {
+pub(super) fn attach_uv_tangent(
+  mesh: &mut LinkedMesh<()>,
+  uvs: &[f32],
+  tangents: Option<&[f32]>,
+  scale: f32,
+) {
   let vtx_count = uvs.len() / 2;
   let mut uv_ch = uv_channel();
   for i in 0..vtx_count {

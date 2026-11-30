@@ -21,8 +21,8 @@ use crate::{
 const MATERIAL_SELECT: &str = "SELECT materials.id, materials.name, materials.description, \
                                materials.thumbnail_url, materials.material_definition, \
                                materials.owner_id, users.username as owner_name, \
-                               materials.created_at, materials.is_shared FROM materials JOIN \
-                               users ON materials.owner_id = users.id";
+                               materials.created_at, materials.is_shared, materials.texture_tabs \
+                               FROM materials JOIN users ON materials.owner_id = users.id";
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,6 +37,7 @@ pub struct Material {
   created_at: DateTime<Utc>,
   is_shared: bool,
   tags: Vec<String>,
+  texture_tabs: Option<JsonValue>,
 }
 
 #[derive(FromRow, Debug)]
@@ -50,6 +51,7 @@ pub struct MaterialRow {
   owner_name: String,
   created_at: DateTime<Utc>,
   is_shared: bool,
+  texture_tabs: Option<String>,
 }
 
 impl MaterialRow {
@@ -70,6 +72,16 @@ impl MaterialRow {
       })
       .transpose()?;
 
+    let texture_tabs = self
+      .texture_tabs
+      .map(|tabs| {
+        serde_json::from_str(&tabs).map_err(|err| {
+          error!("invalid texture tabs JSON in db: {}: {err}", self.id);
+          APIError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
+        })
+      })
+      .transpose()?;
+
     Ok(Material {
       id: self.id,
       name: self.name,
@@ -81,6 +93,7 @@ impl MaterialRow {
       created_at: self.created_at,
       is_shared: self.is_shared,
       tags,
+      texture_tabs,
     })
   }
 }
@@ -178,6 +191,7 @@ pub struct CreateMaterialBody {
   is_shared: Option<bool>,
   #[serde(default)]
   tags: Vec<String>,
+  texture_tabs: Option<JsonValue>,
 }
 
 pub async fn create_material(
@@ -198,8 +212,8 @@ pub async fn create_material(
 
   let material_id = sqlx::query_scalar::<_, i64>(
     r#"
-    INSERT INTO materials (name, description, material_definition, owner_id, is_shared)
-    VALUES (?, ?, ?, ?, ?)
+    INSERT INTO materials (name, description, material_definition, owner_id, is_shared, texture_tabs)
+    VALUES (?, ?, ?, ?, ?, ?)
     RETURNING id
     "#,
   )
@@ -208,6 +222,7 @@ pub async fn create_material(
   .bind(&material_definition_str)
   .bind(user.id)
   .bind(body.is_shared.unwrap_or(false))
+  .bind(body.texture_tabs.as_ref().map(JsonValue::to_string))
   .fetch_one(&mut *tx)
   .await
   .map_err(|err| {

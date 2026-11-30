@@ -222,6 +222,13 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
             default_value: DefaultValue::Required,
             description: "Depth along the Z axis"
           },
+          ArgDef {
+            name: "uvs",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Bool),
+            default_value: DefaultValue::Optional(|| Value::Bool(false)),
+            description: "Generate UVs: one planar chart per face, in world units.  Every edge becomes a UV seam with duplicated vertices, so the mesh is no longer a single welded surface; leave this off for meshes that will be smoothed, displaced, or used in booleans."
+          },
         ],
         description: "Creates a rectangular prism mesh with the specified width, height, and depth",
         return_type: &[ArgType::Mesh],
@@ -235,6 +242,13 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
             valid_types: argtype_flags!(ArgType::Vec3, ArgType::Numeric),
             default_value: DefaultValue::Optional(|| Value::Vec3(Vec3::new(1., 1., 1.))),
             description: "Size of the box as a Vec3, or a single numeric value for a cube"
+          },
+          ArgDef {
+            name: "uvs",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Bool),
+            default_value: DefaultValue::Optional(|| Value::Bool(false)),
+            description: "Generate UVs: one planar chart per face, in world units.  Every edge becomes a UV seam with duplicated vertices, so the mesh is no longer a single welded surface; leave this off for meshes that will be smoothed, displaced, or used in booleans."
           },
         ],
         description: "Creates a box using a uniform or vector size",
@@ -12885,6 +12899,13 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
             default_value: DefaultValue::Required,
             description: "Number of subdivisions to apply when generating the icosphere.  0 -> 20 faces, 1 -> 80 faces, 2 -> 320 faces, ..."
           },
+          ArgDef {
+            name: "uvs",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Bool),
+            default_value: DefaultValue::Optional(|| Value::Bool(false)),
+            description: "Generate equirectangular UVs: U wraps the equator once, V is latitude in circumferences (square texels at the equator, pinching toward the poles).  Duplicates the vertices along one meridian and at the poles, so the mesh is no longer a single welded surface."
+          },
         ],
         description: "Generates an icosphere mesh",
         return_type: &[ArgType::Mesh],
@@ -12903,6 +12924,13 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
             valid_types: argtype_flags!(ArgType::Numeric),
             default_value: DefaultValue::Optional(|| Value::Float(1.)),
             description: "Circumradius (center-to-vertex distance)"
+          },
+          ArgDef {
+            name: "uvs",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Bool),
+            default_value: DefaultValue::Optional(|| Value::Bool(false)),
+            description: "Generate UVs: one planar chart per face, in world units.  Every edge becomes a UV seam with duplicated vertices, so the mesh is no longer a single welded surface."
           },
         ],
         description: "Regular octahedron with vertices on the ±X/±Y/±Z axes (a vertex points straight up). Alias: `diamond`.",
@@ -12923,6 +12951,13 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
             default_value: DefaultValue::Optional(|| Value::Float(1.)),
             description: "Circumradius (center-to-vertex distance)"
           },
+          ArgDef {
+            name: "uvs",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Bool),
+            default_value: DefaultValue::Optional(|| Value::Bool(false)),
+            description: "Generate UVs: one planar chart per face, in world units.  Every edge becomes a UV seam with duplicated vertices, so the mesh is no longer a single welded surface."
+          },
         ],
         description: "Regular tetrahedron with circumradius `radius`, inscribed in the cube (sits edge-up).",
         return_type: &[ArgType::Mesh],
@@ -12942,6 +12977,13 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
             default_value: DefaultValue::Optional(|| Value::Float(1.)),
             description: "Circumradius (center-to-vertex distance)"
           },
+          ArgDef {
+            name: "uvs",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Bool),
+            default_value: DefaultValue::Optional(|| Value::Bool(false)),
+            description: "Generate UVs: one planar chart per face, in world units.  Every edge becomes a UV seam with duplicated vertices, so the mesh is no longer a single welded surface."
+          },
         ],
         description: "Regular dodecahedron with circumradius `radius` (sits edge-up).",
         return_type: &[ArgType::Mesh],
@@ -12960,6 +13002,13 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
             valid_types: argtype_flags!(ArgType::Numeric),
             default_value: DefaultValue::Optional(|| Value::Float(1.)),
             description: "Circumradius (center-to-vertex distance)"
+          },
+          ArgDef {
+            name: "uvs",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Bool),
+            default_value: DefaultValue::Optional(|| Value::Bool(false)),
+            description: "Generate UVs: one planar chart per face, in world units.  Every edge becomes a UV seam with duplicated vertices, so the mesh is no longer a single welded surface."
           },
         ],
         description: "Regular icosahedron with circumradius `radius` (sits edge-up; same as `icosphere(radius, 0)`).",
@@ -12993,6 +13042,13 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
             valid_types: argtype_flags!(ArgType::Numeric),
             default_value: DefaultValue::Optional(|| Value::Float(1.)),
             description: "Distance from the center to each apex along Y"
+          },
+          ArgDef {
+            name: "uvs",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Bool),
+            default_value: DefaultValue::Optional(|| Value::Bool(false)),
+            description: "Generate UVs: one planar chart per face, in world units.  Every edge becomes a UV seam with duplicated vertices, so the mesh is no longer a single welded surface."
           },
         ],
         description: "N-gonal bipyramid: a regular `n`-gon equator (radius) in the XZ plane with apexes at ±`height` on Y. `bipyramid(4)` is the axis-aligned octahedron; larger `n` gives gem-like diamonds.",
@@ -13033,6 +13089,13 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
             valid_types: argtype_flags!(ArgType::Int),
             default_value: DefaultValue::Optional(|| Value::Int(1)),
             description: ""
+          },
+          ArgDef {
+            name: "uvs",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Bool),
+            default_value: DefaultValue::Optional(|| Value::Bool(false)),
+            description: "Generate UVs: U wraps the axis once, V runs along the surface in circumferences (square texels); flat caps get a planar disk at the same density.  Duplicates the vertices along one meridian and around cap rims, so the mesh is no longer a single welded surface."
           },
         ],
         description: "Generates a cylinder mesh",
@@ -13081,6 +13144,13 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
             default_value: DefaultValue::Optional(|| Value::Int(1)),
             description: "Number of rows of faces along the height of the middle section"
           },
+          ArgDef {
+            name: "uvs",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Bool),
+            default_value: DefaultValue::Optional(|| Value::Bool(false)),
+            description: "Generate UVs: U wraps the axis once, V runs along the surface in circumferences (square texels); flat caps get a planar disk at the same density.  Duplicates the vertices along one meridian and around cap rims, so the mesh is no longer a single welded surface."
+          },
         ],
         description: "Generates a capsule mesh (cylinder with hemispherical caps)",
         return_type: &[ArgType::Mesh],
@@ -13121,6 +13191,13 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
             default_value: DefaultValue::Optional(|| Value::Int(1)),
             description: ""
           },
+          ArgDef {
+            name: "uvs",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Bool),
+            default_value: DefaultValue::Optional(|| Value::Bool(false)),
+            description: "Generate UVs: U wraps the axis once, V runs along the surface in circumferences (square texels); flat caps get a planar disk at the same density.  Duplicates the vertices along one meridian and around cap rims, so the mesh is no longer a single welded surface."
+          },
         ],
         description: "Generates a cone mesh.  The base of the cone is centered at the origin, and the cone extends upwards along the positive Y axis.",
         return_type: &[ArgType::Mesh],
@@ -13155,7 +13232,7 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
             description: "If true, the winding order of the triangles will be flipped - making the front side face downwards (negative Y)."
           }
         ],
-        description: "Generates a flat grid mesh in the XZ plane centered at the origin with the specified size and number of subdivisions.",
+        description: "Generates a flat grid mesh in the XZ plane centered at the origin with the specified size and number of subdivisions..  Carries planar `uv`s in world units; a plane needs no seams, so they come for free",
         return_type: &[ArgType::Mesh],
       },
     ],
@@ -14458,9 +14535,9 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
           ArgDef {
             name: "material",
             interned_name: Sym(0),
-            valid_types: argtype_flags!(ArgType::Material, ArgType::String),
+            valid_types: argtype_flags!(ArgType::Material, ArgType::String, ArgType::Map),
             default_value: DefaultValue::Required,
-            description: "Can be either a `Material` value or a string specifying the name of an externally defined material"
+            description: "A `Material` value, the name of a material defined in the material editor, or a map of properties as accepted by `material`"
           },
           ArgDef {
             name: "mesh",
@@ -14484,13 +14561,77 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
           ArgDef {
             name: "material",
             interned_name: Sym(0),
-            valid_types: argtype_flags!(ArgType::Material, ArgType::String),
+            valid_types: argtype_flags!(ArgType::Material, ArgType::String, ArgType::Map),
             default_value: DefaultValue::Required,
-            description: "Can be either a `Material` value or a string specifying the name of an externally defined material"
+            description: "A `Material` value, the name of a material defined in the material editor, or a map of properties as accepted by `material`"
           },
         ],
         description: "Sets the default material for all meshes that do not have a specific material set",
         return_type: &[ArgType::Nil],
+      }
+    ],
+  },
+  "library_texture" => FnDef {
+    module: "mesh",
+    examples: &[],
+    signatures: &[
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "id",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Int),
+            default_value: DefaultValue::Required,
+            description: "Numeric ID of a texture in the texture library"
+          },
+        ],
+        description: "References a texture from the texture library as a `sampler` for use in material texture slots.  The pixels aren't loaded.",
+        return_type: &[ArgType::Sampler],
+      }
+    ],
+  },
+  "material" => FnDef {
+    module: "mesh",
+    examples: &[],
+    signatures: &[
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "props",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Map),
+            default_value: DefaultValue::Required,
+            description: "Material properties, using the same names as the material editor (`color`, `roughness`, `metalness`, `colorShader`, ...).  `type` is \"physical\" (default) or \"basic\".  Colors are linear vec3s (e.g. from `srgb`) or `0xRRGGBB` sRGB ints."
+          },
+        ],
+        description: "Defines a material entirely in code; unspecified properties take their defaults.\n\nTo adjust a material from the material editor instead, import it and use `with`.",
+        return_type: &[ArgType::Material],
+      }
+    ],
+  },
+  "with" => FnDef {
+    module: "mesh",
+    examples: &[],
+    signatures: &[
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "overrides",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Map),
+            default_value: DefaultValue::Required,
+            description: "Properties to override, as accepted by `material`.  A `nil` value removes an earlier override."
+          },
+          ArgDef {
+            name: "material",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Material, ArgType::String),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+        ],
+        description: "Returns a copy of a material with some properties overridden.  The result stays linked to its base, so edits made in the material editor still apply live.\n\n`import { default } from \"materials\"` then `default | with({ metalness: 0.9 })`.",
+        return_type: &[ArgType::Material],
       }
     ],
   },
@@ -17441,8 +17582,8 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
             description: "Semantic role of this output: one of \"albedo\", \"normal\", \"roughness\", \"height\", \"metalness\", \"ao\", \"mask\". Drives colorspace handling and preview auto-binding in consumers."
           },
         ],
-        description: "Registers a texture as a named output of the composition, symmetric to `render` for meshes",
-        return_type: &[ArgType::Nil],
+        description: "Registers a texture as a named output of the composition, symmetric to `render` for meshes.\n\nReturns a `sampler` referencing the output, usable in material texture slots: `material({ map: tex | render_texture(name=\"rock\") })`.  `export` it to use it from another tab.",
+        return_type: &[ArgType::Sampler],
       },
     ],
   },
@@ -17475,7 +17616,7 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
           },
         ],
         description: "Registers an ordered set of texture slices as a named stack output of the composition. Consumers sample it as a texture array, interpolating adjacent slices by a per-fragment index t in [0,1].",
-        return_type: &[ArgType::Nil],
+        return_type: &[ArgType::Sampler],
       },
     ],
   },

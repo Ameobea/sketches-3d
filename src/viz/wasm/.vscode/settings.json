@@ -73,5 +73,6 @@
     "**/bower_components": true,
     "**/*.code-search": true,
     "geodesics/deps/**": true
-  }
+  },
+  "cmake.sourceDirectory": "/home/casey/dream/src/viz/wasm/geodesics"
 }

@@ -1249,10 +1249,8 @@ fn hash_value(value: &Value, hasher: &mut SipHasher, uses: &mut Uses) -> Option<
         elem.to_bits().hash(hasher);
       }
     }
-    Value::Material(material) => {
-      (Rc::as_ptr(material) as usize).hash(hasher);
-      uses.pins.push(value.clone());
-    }
+    Value::Material(material) => material.hash(hasher),
+    Value::Sampler(sampler) => sampler.hash(hasher),
     Value::Light(light) => {
       (light.as_ref() as *const _ as usize).hash(hasher);
     }

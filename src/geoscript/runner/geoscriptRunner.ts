@@ -80,10 +80,7 @@ export const buildRunResult = (
     sourceModule,
     meshId,
   } of payload.meshes) {
-    const mat = materials[materialName]?.mat ?? {
-      resolved: FallbackMat,
-      promise: Promise.resolve(FallbackMat),
-    };
+    const mat = materials[materialName]?.mat;
     stats.totalVtxCount += verts.length / 3;
     stats.totalFaceCount += indices.length / 3;
 
@@ -100,7 +97,7 @@ export const buildRunResult = (
       geometry.setAttribute(name, new THREE.BufferAttribute(data, itemSize));
     }
 
-    const matEntry: MatEntry = !materialName
+    const matEntry: MatEntry = !mat
       ? { resolved: FallbackMat, promise: Promise.resolve(FallbackMat) }
       : 'promise' in mat
         ? mat
@@ -112,8 +109,9 @@ export const buildRunResult = (
       material: overrideMat ?? matEntry.resolved ?? HiddenMat,
       materialName,
       // Plain-material entries (geotoy's MaterialRuntime) are assigned reactively by
-      // the shell; only MatEntry callers rely on populateScene's async swap.
-      materialPromise: 'promise' in mat ? matEntry.promise : null,
+      // the shell, as are names the run's caller didn't supply (run-defined materials);
+      // only MatEntry callers rely on populateScene's async swap.
+      materialPromise: mat && 'promise' in mat ? matEntry.promise : null,
       transform: new THREE.Matrix4().fromArray(transform),
       castShadow: true,
       receiveShadow: true,
@@ -200,6 +198,18 @@ export const buildRunResult = (
   return { objects, stats, gizmos, controls };
 };
 
+/** Only Geotoy composes derived / code-defined materials; every other consumer resolves
+ *  materials before the run and can only map palette names. */
+export const runMaterialsError = (payload: WorkerRunPayload): string | null => {
+  if (payload.materials.length === 0) return null;
+  const uses = payload.materials.map(({ id, base }) => {
+    const modules = new Set(payload.meshes.filter(m => m.material === id).map(m => m.sourceModule ?? '?'));
+    const what = base ? `material derived from "${base}"` : 'code-defined material';
+    return `  - ${what}, rendered by ${[...modules].join(', ')}`;
+  });
+  return `Materials created in Geoscript (\`material\`, \`with\`, map shorthand) are only supported in Geotoy; assign palette materials by name here.\n${uses.join('\n')}`;
+};
+
 export const runGeoscript = async (opts: RunGeoscriptOptions): Promise<GeoscriptRunResult> => {
   const {
     code,
@@ -209,6 +219,7 @@ export const runGeoscript = async (opts: RunGeoscriptOptions): Promise<Geoscript
     preludeKind,
     materialOverride,
     renderMode,
+    allowRunMaterials = false,
     textureDetail = 'full',
     modules,
     modulePreludes,
@@ -232,11 +243,13 @@ export const runGeoscript = async (opts: RunGeoscriptOptions): Promise<Geoscript
     vectorize,
     textureDetail,
   });
-  if (payload.error) {
+  const error = payload.error ?? (allowRunMaterials ? null : runMaterialsError(payload));
+  if (error) {
     return {
       objects: [],
+      materials: [],
       stats: buildEmptyRunStats(),
-      error: payload.error,
+      error,
       wasmTrap: payload.wasmTrap,
       gizmos: [],
       controls: [],
@@ -246,6 +259,7 @@ export const runGeoscript = async (opts: RunGeoscriptOptions): Promise<Geoscript
   return {
     ...buildRunResult(payload, { materials, materialOverride, renderMode }),
     error: null,
+    materials: payload.materials,
     vectorizeReports: payload.vectorizeReports,
   };
 };

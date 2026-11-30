@@ -10,6 +10,7 @@ import {
 import type { PageServerLoad } from './$types';
 import { error } from '@sveltejs/kit';
 import type { MaterialDescriptor } from 'src/geoscript/materials';
+import { planMaterialImport, snapshotTabMeta } from 'src/geotoy/modules/materialBundle';
 
 const DEMO_COMPOSITION_ID = 63;
 
@@ -53,12 +54,14 @@ export const load: PageServerLoad = async ({
     }
   }
 
-  version.value.metadata.materials = {
-    defaultMaterialID: 'default',
-    materials: {
-      default: materialDef.value.materialDefinition,
-    },
-  };
+  const { def, newTabs } = planMaterialImport(
+    materialDef.value.materialDefinition,
+    materialDef.value.textureTabs ?? [],
+    version.value.tree.trees
+  );
+  version.value.tree.trees.push(...newTabs.map(({ id, kind, name, tree }) => ({ id, kind, name, tree })));
+  for (const tab of newTabs) version.value.metadata.tabs[tab.id] = snapshotTabMeta(tab);
+  version.value.metadata.materials = { defaultMaterialID: 'default', materials: { default: def } };
 
   return { mat: materialDef.value, comp: comp.value, version: version.value };
 };

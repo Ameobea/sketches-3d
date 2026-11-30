@@ -68,6 +68,7 @@ impl FromStr for ArgType {
       "texture" | "tex" => Ok(ArgType::Texture),
       "light" => Ok(ArgType::Light),
       "path" => Ok(ArgType::Path),
+      "sampler" => Ok(ArgType::Sampler),
       _ => Err(format!("Unknown type name: {s}")),
     }
   }
@@ -95,6 +96,7 @@ impl ArgType {
       (ArgType::Texture, Value::Texture(_)) => Ok(()),
       (ArgType::Light, Value::Light(_)) => Ok(()),
       (ArgType::Path, Value::Path(_)) => Ok(()),
+      (ArgType::Sampler, Value::Sampler(_)) => Ok(()),
       _ => Err(ErrorStack::new(format!(
         "Value {val:?} does not match type {self:?}"
       ))),

@@ -4,6 +4,7 @@ use std::rc::Rc;
 use fxhash::FxHashMap;
 
 use super::tex_kernels as kern;
+use crate::materials::Sampler;
 use crate::{
   ArgRef, Callable, ErrorStack, EvalCtx, Mat4, Plane, RenderedTexture, Sym, TexKind, TexStorage,
   TextureHandle, TextureUsage, TextureWrap, Value, Vec2, Vec3, Vec4, EMPTY_KWARGS,
@@ -1314,7 +1315,7 @@ pub(crate) fn render_texture_impl(
     source_module: ctx.current_module.borrow().clone(),
     texture_id: ctx.next_render_id(),
   });
-  Ok(Value::Nil)
+  Ok(Value::Sampler(Rc::new(Sampler::output(ctx, name, false))))
 }
 
 const MAX_STACK_LAYERS: usize = 256;
@@ -1382,7 +1383,7 @@ pub(crate) fn render_texture_stack_impl(
     source_module: ctx.current_module.borrow().clone(),
     texture_id: ctx.next_render_id(),
   });
-  Ok(Value::Nil)
+  Ok(Value::Sampler(Rc::new(Sampler::output(ctx, name, true))))
 }
 
 #[cfg(test)]
