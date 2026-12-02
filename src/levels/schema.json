@@ -43,8 +43,8 @@
                 ]
               },
               "magFilter": {
-                "description": "Default: 'linear' above low graphics quality (customShader snaps to texel centers for the nearest look), else 'nearest'",
-                "markdownDescription": "Default: 'linear' above low graphics quality (customShader snaps to texel centers for the nearest look), else 'nearest'",
+                "description": "Default: 'linear' above low graphics quality (customShader holds samples at texel centers for the nearest look), else 'nearest'",
+                "markdownDescription": "Default: 'linear' above low graphics quality (customShader holds samples at texel centers for the nearest look), else 'nearest'",
                 "type": "string",
                 "enum": [
                   "nearest",
@@ -52,8 +52,8 @@
                 ]
               },
               "minFilter": {
-                "description": "Default: 'nearestMipLinear'",
-                "markdownDescription": "Default: 'nearestMipLinear'",
+                "description": "Default: 'linearMipLinear' above low graphics quality, else 'nearestMipLinear'",
+                "markdownDescription": "Default: 'linearMipLinear' above low graphics quality, else 'nearestMipLinear'",
                 "type": "string",
                 "enum": [
                   "nearest",

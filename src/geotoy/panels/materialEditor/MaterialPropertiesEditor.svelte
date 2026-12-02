@@ -1,7 +1,7 @@
 <script lang="ts">
   import { type MaterialDef, type PhysicalMaterialTextureField } from 'src/geoscript/materials';
   import MaterialForm from 'src/viz/materials/ui/MaterialForm.svelte';
-  import type { MaterialEditorHost } from 'src/viz/materials/ui/host';
+  import type { MaterialEditorHost, MaterialFormTab } from 'src/viz/materials/ui/host';
   import TexturePreview from './TexturePreview.svelte';
   import { Textures } from './state.svelte';
   import { isProceduralHandle, isStackHandle } from 'src/geotoy/modules/proceduralTextures';
@@ -12,7 +12,7 @@
     onpicktexture,
     oneditshaders,
     rerun,
-    showAdvanced = $bindable(),
+    tab = $bindable(),
     onsavetolibrary,
     me,
   }: {
@@ -20,7 +20,7 @@
     onpicktexture: (name: PhysicalMaterialTextureField) => void;
     oneditshaders: () => void;
     rerun: () => void;
-    showAdvanced: boolean;
+    tab: MaterialFormTab;
     onsavetolibrary: () => void;
     me: User | undefined | null;
   } = $props();
@@ -59,4 +59,4 @@
   />
 {/snippet}
 
-<MaterialForm bind:material {host} bind:showAdvanced {textureSlot} />
+<MaterialForm bind:material {host} bind:tab {textureSlot} />

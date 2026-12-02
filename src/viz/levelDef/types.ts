@@ -298,9 +298,9 @@ export const TextureDefSchema = z.object({
   wrapS: z.enum(['repeat', 'clamp', 'mirror']).optional(),
   /** Default: 'repeat' */
   wrapT: z.enum(['repeat', 'clamp', 'mirror']).optional(),
-  /** Default: 'linear' above low graphics quality (customShader snaps to texel centers for the nearest look), else 'nearest' */
+  /** Default: 'linear' above low graphics quality (customShader holds samples at texel centers for the nearest look), else 'nearest' */
   magFilter: z.enum(['nearest', 'linear']).optional(),
-  /** Default: 'nearestMipLinear' */
+  /** Default: 'linearMipLinear' above low graphics quality, else 'nearestMipLinear' */
   minFilter: z.enum(['nearest', 'nearestMipNearest', 'nearestMipLinear', 'linearMipLinear']).optional(),
   /** Default: by graphics quality (low 1 / medium 8 / high 16) */
   anisotropy: z.number().optional(),

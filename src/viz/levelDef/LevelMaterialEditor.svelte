@@ -4,7 +4,11 @@
   import MaterialForm from 'src/viz/materials/ui/MaterialForm.svelte';
   import ShaderEditor from 'src/viz/materials/ui/ShaderEditor.svelte';
   import { sharedToSlots, slotsToShared } from 'src/viz/materials/ui/shaderSlots';
-  import type { MaterialEditorHost, PhysicalMaterialTextureField } from 'src/viz/materials/ui/host';
+  import type {
+    MaterialEditorHost,
+    MaterialFormTab,
+    PhysicalMaterialTextureField,
+  } from 'src/viz/materials/ui/host';
 
   interface Props {
     materials: Record<string, MaterialDef>;
@@ -24,7 +28,7 @@
   };
 
   let view = $state<'properties' | 'shader_editor'>('properties');
-  let showAdvanced = $state(false);
+  let tab = $state<MaterialFormTab>('surface');
   let nameInputMode = $state<'none' | 'new' | 'clone'>('none');
   let nameInputValue = $state('');
 
@@ -176,7 +180,7 @@
 
       <div class="mat-form">
         {#if localDef}
-          <MaterialForm bind:material={localDef} {host} bind:showAdvanced {textureSlot} />
+          <MaterialForm bind:material={localDef} {host} bind:tab {textureSlot} />
         {:else}
           <div class="placeholder">select a material</div>
         {/if}
@@ -202,7 +206,7 @@
     position: fixed;
     top: 12px;
     right: 12px;
-    width: 640px;
+    width: min(880px, 100vw - 24px);
     background: #1a1a1a;
     color: #e8e8e8;
     font:
@@ -311,8 +315,9 @@
 
   .mat-form {
     flex: 1;
-    overflow-y: auto;
+    display: flex;
     min-width: 0;
+    min-height: 0;
   }
 
   .placeholder {

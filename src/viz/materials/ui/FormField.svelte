@@ -20,10 +20,11 @@
 <style>
   .form-field {
     display: grid;
-    grid-template-columns: 160px 1fr;
+    grid-template-columns: 170px 1fr;
     align-items: center;
     gap: 8px;
-    margin-bottom: 12px;
+    margin-bottom: 8px;
+    min-height: 24px;
   }
   label {
     text-align: right;
@@ -43,6 +44,7 @@
     margin-left: 4px;
   }
   .control {
+    min-width: 0;
     display: flex;
     align-items: center;
     gap: 8px;
@@ -62,6 +64,7 @@
 
   :global(.control input[type='range']) {
     flex-grow: 1;
+    min-width: 0;
   }
 
   @media (max-width: 600px) {

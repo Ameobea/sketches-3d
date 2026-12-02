@@ -159,8 +159,8 @@ export const getDefaultAnisotropy = (): number => ANISOTROPY_BY_QUALITY[loadVizC
 
 /**
  * Default texture magnification filter. Hardware anisotropic filtering is dropped when any filter is
- * NEAREST, so above low quality textures default to LINEAR and `customShader` snaps to texel centers
- * for the nearest look; low keeps plain NEAREST (no AF, no shader work).
+ * NEAREST, so above low quality textures default to LINEAR (trilinear when minified) and `customShader`
+ * holds samples at texel centers for the nearest look; low keeps plain NEAREST (no AF, no shader work).
  */
 export const getDefaultMagFilter = (): 'linear' | 'nearest' =>
   loadVizConfig().graphics.quality > GraphicsQuality.Low ? 'linear' : 'nearest';

@@ -22,7 +22,14 @@ export interface SampleGrad {
   dy: string;
   res: string;
 }
-type SampleExprBuilder = (sampler: string, uv: string, mean: string, grad: SampleGrad) => string;
+type SampleExprBuilder = (
+  sampler: string,
+  uv: string,
+  mean: string,
+  grad: SampleGrad,
+  /** Normal-map fetch: see `sharpUv`'s `hardEdges`. */
+  hardEdges: boolean
+) => string;
 
 /** Name of a triplanar entry point for a slot; stack-backed slots get the `sampler2DArray` copy. */
 export const triplanarFn = (base: string, stack: boolean): string => (stack ? `${base}Stack` : base);
@@ -56,7 +63,8 @@ export const buildTriplanarDefsFragment = (
       dy: `_dpdy.${sw} * uvScale`,
       res: '_res',
     });
-    const sampleAxis = (sw: string) => sample('map', axis(sw), 'meanColor', grad(sw));
+    const sampleAxis = (sw: string, hardEdges = false) =>
+      sample('map', axis(sw), 'meanColor', grad(sw), hardEdges);
     const resExpr =
       samplerType === 'sampler2DArray' ? 'vec2(textureSize(map, 0).xy)' : 'vec2(textureSize(map, 0))';
     const prelude = /* glsl */ `
@@ -99,9 +107,9 @@ export const buildTriplanarDefsFragment = (
     }
 
     vec2 tnormalX_xy = vec2(0.), tnormalY_xy = vec2(0.), tnormalZ_xy = vec2(0.);
-    if (weights.x > 0.) tnormalX_xy = (${sampleAxis('yz')}.xy * 2. - 1.) * normalScale;
-    if (weights.y > 0.) tnormalY_xy = (${sampleAxis('zx')}.xy * 2. - 1.) * normalScale;
-    if (weights.z > 0.) tnormalZ_xy = (${sampleAxis('xy')}.xy * 2. - 1.) * normalScale;
+    if (weights.x > 0.) tnormalX_xy = (${sampleAxis('yz', true)}.xy * 2. - 1.) * normalScale;
+    if (weights.y > 0.) tnormalY_xy = (${sampleAxis('zx', true)}.xy * 2. - 1.) * normalScale;
+    if (weights.z > 0.) tnormalZ_xy = (${sampleAxis('xy', true)}.xy * 2. - 1.) * normalScale;
 
     vec3 normalX = vec3(0.0, tnormalX_xy.x, tnormalX_xy.y);
     vec3 normalY = vec3(tnormalY_xy.y, 0.0, tnormalY_xy.x);

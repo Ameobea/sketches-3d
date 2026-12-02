@@ -6,6 +6,8 @@ import { getNormalGenWorkers, getTextureCrossfadeWorkers } from './workerPool';
 
 const defaultMagFilter = () =>
   getDefaultMagFilter() === 'linear' ? THREE.LinearFilter : THREE.NearestFilter;
+const defaultMinFilter = () =>
+  getDefaultMagFilter() === 'linear' ? THREE.LinearMipMapLinearFilter : THREE.NearestMipMapLinearFilter;
 
 // three >= r170 builds a mip chain whenever `generateMipmaps` is set, even if `minFilter` never samples it.
 const minFilterUsesMips = (f: THREE.TextureFilter) => f !== THREE.NearestFilter && f !== THREE.LinearFilter;
@@ -42,7 +44,7 @@ export const loadTexture = (
     wrapS = THREE.RepeatWrapping,
     wrapT = THREE.RepeatWrapping,
     magFilter = defaultMagFilter(),
-    minFilter = THREE.NearestMipMapLinearFilter,
+    minFilter = defaultMinFilter(),
     format,
     type,
     anisotropy = getDefaultAnisotropy(),
@@ -193,7 +195,7 @@ export const generateNormalMapFromTexture = async (
     wrapS = THREE.RepeatWrapping,
     wrapT = THREE.RepeatWrapping,
     magFilter = defaultMagFilter(),
-    minFilter = THREE.NearestMipMapLinearFilter,
+    minFilter = defaultMinFilter(),
     format = THREE.RGBAFormat,
     type = THREE.UnsignedByteType,
     anisotropy = getDefaultAnisotropy(),
@@ -258,7 +260,7 @@ export const genCrossfadedTexture = async (
     wrapS = THREE.RepeatWrapping,
     wrapT = THREE.RepeatWrapping,
     magFilter = defaultMagFilter(),
-    minFilter = THREE.NearestMipMapLinearFilter,
+    minFilter = defaultMinFilter(),
     format = THREE.RGBAFormat,
     type = THREE.UnsignedByteType,
     anisotropy = getDefaultAnisotropy(),

@@ -12,6 +12,7 @@
   import TextureUploader from './TextureUploader.svelte';
   import ShaderEditor from 'src/viz/materials/ui/ShaderEditor.svelte';
   import { materialAttrInputs } from 'src/viz/materials/schema';
+  import type { MaterialFormTab } from 'src/viz/materials/ui/host';
   import type { VertexAttrType } from 'src/viz/shaders/customShader.types';
   import { type ShaderSlots, sharedToSlots, slotsToShared } from 'src/viz/materials/ui/shaderSlots';
   import { makeDraggable } from './util';
@@ -74,7 +75,7 @@
       ? pickedID
       : (Object.keys(materials.materials)[0] ?? null)
   );
-  let showAdvanced = $state(false);
+  let tab = $state<MaterialFormTab>('surface');
 
   const uniqueMaterialName = (base: string) => {
     let name = base;
@@ -167,7 +168,7 @@
               view = { type: 'shader_editor' };
             }}
             {rerun}
-            bind:showAdvanced
+            bind:tab
             onsavetolibrary={() => {
               view = { type: 'save_material' };
             }}
@@ -302,10 +303,8 @@
     background: #222;
     color: #f0f0f0;
     border: 1px solid #888;
-    width: 600px;
-    max-width: calc(min(600px, 100vw));
-    min-height: calc(max(20vh, 400px) + 30px);
-    max-height: calc(min(50vh, 600px));
+    width: min(1000px, 100vw - 32px);
+    height: min(700px, 100vh - 80px);
     z-index: 100;
     display: flex;
     flex-direction: column;
@@ -313,14 +312,8 @@
   }
 
   .shader-editor-open {
-    width: 80vw;
-    height: 80vh;
-    max-width: 1200px;
-    max-height: 900px;
-
-    .content {
-      max-height: calc(100% - 70px) !important;
-    }
+    width: min(1200px, 100vw - 32px);
+    height: min(900px, 100vh - 80px);
   }
 
   .drag-handle {
@@ -351,8 +344,8 @@
 
   .content {
     display: flex;
-    flex-grow: 1;
-    max-height: calc(max(20vh, 400px));
+    flex: 1;
+    min-height: 0;
   }
 
   .sidebar {
@@ -362,6 +355,7 @@
     padding: 4px;
     display: flex;
     flex-direction: column;
+    border-right: 1px solid #444;
   }
 
   .material-list {
@@ -401,16 +395,16 @@
   .material-list .delete {
     background: none;
     border: none;
-    color: #f00;
-    font-size: 24px;
+    color: #888;
+    font-size: 18px;
     cursor: pointer;
-    padding: 0 4px;
+    padding: 0 6px;
     flex: 0;
     line-height: 24px;
   }
 
   .material-list .delete:hover {
-    color: #f88;
+    color: #f44;
   }
 
   .action-buttons {

@@ -13,14 +13,18 @@
 
   let materials = $state<MaterialDescriptor[]>([]);
   let isLoading = $state(true);
+  let loadFailed = $state(false);
   let selectedId = $state<number | null>(null);
 
   $effect(() => {
     isLoading = true;
-    listMaterials().then(materialList => {
-      materials = materialList;
-      isLoading = false;
-    });
+    listMaterials().then(
+      materialList => {
+        materials = materialList;
+        isLoading = false;
+      },
+      () => (loadFailed = true)
+    );
   });
 
   const handleSubmit = () => {
@@ -42,7 +46,12 @@
   };
 </script>
 
-{#if isLoading}
+{#if loadFailed}
+  <div class="loading">
+    failed to load materials
+    <button class="footer-button" onclick={onclose}>back</button>
+  </div>
+{:else if isLoading}
   <div class="loading">loading...</div>
 {:else}
   <ItemPicker
@@ -69,5 +78,6 @@
     flex: 1;
     align-items: center;
     justify-content: center;
+    gap: 12px;
   }
 </style>

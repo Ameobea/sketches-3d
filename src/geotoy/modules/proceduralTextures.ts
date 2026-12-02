@@ -54,7 +54,8 @@ const FILTERS: Record<string, THREE.TextureFilter> = {
 };
 
 /** Unset filters fall back to the app-wide `loadTexture` defaults. */
-export const DEFAULT_MIN_FILTER = 'nearest_mipmap_linear';
+export const defaultMinFilter = (): string =>
+  getDefaultMagFilter() === 'linear' ? 'linear_mipmap_linear' : 'nearest_mipmap_linear';
 export const defaultMagFilter = (): string => getDefaultMagFilter();
 export const DEFAULT_FORMAT = 'rgba8';
 
@@ -91,7 +92,7 @@ export const getProceduralTexture = (handle: string): THREE.DataTexture | THREE.
       : new THREE.DataTexture(gray(1), 1, 1);
     tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
     tex.magFilter = FILTERS[defaultMagFilter()] as THREE.MagnificationTextureFilter;
-    tex.minFilter = FILTERS[DEFAULT_MIN_FILTER];
+    tex.minFilter = FILTERS[defaultMinFilter()];
     tex.generateMipmaps = true;
     tex.anisotropy = getDefaultAnisotropy();
     tex.needsUpdate = true;
@@ -183,7 +184,7 @@ const applyGeneratedTexture = (tex: THREE.DataTexture | THREE.DataArrayTexture, 
   const isStack = t.layers > 1;
   const format = t.format ?? DEFAULT_FORMAT;
   const isFloat = format.endsWith('32f');
-  let minName = t.minFilter ?? DEFAULT_MIN_FILTER;
+  let minName = t.minFilter ?? defaultMinFilter();
   if (isFloat) minName = clampMinFilterForFloat(minName);
   const genMips = !isFloat && minName.includes('mipmap');
   const { data, glFormat, type } = encodePixels(t, format);
@@ -211,7 +212,7 @@ const applyGeneratedTexture = (tex: THREE.DataTexture | THREE.DataArrayTexture, 
   tex.generateMipmaps = genMips;
   // Tightly-packed u8 rows aren't 4-byte multiples in general.
   tex.unpackAlignment = format === 'r8' || format === 'rg8' ? 1 : 4;
-  tex.minFilter = FILTERS[minName] ?? FILTERS[DEFAULT_MIN_FILTER];
+  tex.minFilter = FILTERS[minName] ?? FILTERS[defaultMinFilter()];
   tex.magFilter = (FILTERS[t.magFilter ?? defaultMagFilter()] ??
     FILTERS[defaultMagFilter()]) as THREE.MagnificationTextureFilter;
   tex.wrapS = tex.wrapT = WRAP[t.wrap];

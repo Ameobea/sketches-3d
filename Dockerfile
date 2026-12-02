@@ -23,7 +23,9 @@ ENV NODE_ENV=production
 
 COPY package.json yarn.lock ./
 COPY stubs ./stubs
-RUN yarn install --frozen-lockfile --production=true --ignore-scripts && yarn cache clean
+RUN yarn install --frozen-lockfile --production=true --ignore-scripts && yarn cache clean \
+  && rm -rf node_modules/n8ao/example* node_modules/@types node_modules/three/src \
+  && find node_modules -type f \( -name '*.map' -o -name '*.d.ts' -o -name '*.d.cts' -o -name '*.d.mts' \) -delete
 
 FROM node:24-slim
 
@@ -32,10 +34,14 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV LEVELS_DIR=/app/src/levels
 ENV ASSETS_DIR=/app/src/assets
-COPY --from=builder /app/build build/
+# Ordered least- to most-frequently changing: a layer is re-sent on deploy whenever any layer
+# beneath it changes.
 COPY --from=prod-deps /app/node_modules node_modules/
-# Keep the source tree available for runtime generator modules imported from `src/...`.
-COPY --from=builder /app/src src/
 COPY package.json .
+# `node_modules/manifold-3d` is a symlink into here.
+COPY --from=builder /app/src/viz/wasmComp/manifold src/viz/wasmComp/manifold/
+COPY --from=builder /app/src/assets src/assets/
+COPY --from=builder /app/src/levels src/levels/
+COPY --from=builder /app/build build/
 
 CMD BODY_SIZE_LIMIT="500M" node ./build/index.js

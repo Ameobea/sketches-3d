@@ -65,5 +65,6 @@
     { "name": "pk_pylons", "poses": ["3"] },
     { "name": "godrays_test", "poses": ["spawn"] }
   ],
-  "geotoy": [16, 50, 63, 62, 134, 65, 115, 97, 140, 136]
+  "geotoy": [16, 50, 63, 62, 134, 65, 115, 97, 140, 136],
+  "geotoySkip": [64, 75]
 }

@@ -37,7 +37,10 @@ const toTextureArgs = (def: TextureDef, name: string) => ({
   wrapS: WRAPPING_MAP[def.wrapS ?? 'repeat'],
   wrapT: WRAPPING_MAP[def.wrapT ?? 'repeat'],
   magFilter: MAG_FILTER_MAP[def.magFilter ?? getDefaultMagFilter()],
-  minFilter: MIN_FILTER_MAP[def.minFilter ?? 'nearestMipLinear'],
+  minFilter:
+    MIN_FILTER_MAP[
+      def.minFilter ?? (getDefaultMagFilter() === 'linear' ? 'linearMipLinear' : 'nearestMipLinear')
+    ],
   anisotropy: def.anisotropy ?? getDefaultAnisotropy(),
   colorSpace: COLOR_SPACE_MAP[def.colorSpace ?? ''],
   format: def.format ? FORMAT_MAP[def.format] : undefined,

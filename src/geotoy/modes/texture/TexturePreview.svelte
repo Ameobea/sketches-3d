@@ -11,7 +11,7 @@
   import {
     DEFAULT_FORMAT,
     defaultMagFilter,
-    DEFAULT_MIN_FILTER,
+    defaultMinFilter,
     formatOptionsForChannels,
   } from 'src/geotoy/modules/proceduralTextures';
   import { setTopLeftSlot, topLeftOffset, TopLeftSlot } from 'src/geotoy/modules/topLeftOverlay.svelte';
@@ -47,7 +47,7 @@
   ];
   const MAG_FILTERS = ['nearest', 'linear'];
   const PARAM_DEFAULTS = {
-    minFilter: DEFAULT_MIN_FILTER,
+    minFilter: defaultMinFilter(),
     magFilter: defaultMagFilter(),
     format: DEFAULT_FORMAT,
   };
@@ -235,9 +235,11 @@
     const layer = t.layers > 1 ? Math.round(mode.stackT * (t.layers - 1)) : 0;
     const base = ((layer * t.height + y) * t.width + x) * ch;
     const vals = shownChannels(t, mode.channel).map(c => fw(px4[base + c]));
-    const name = t !== mode.selected ? `${t.name} · ` : '';
-    return `${name}${wu.toFixed(3)}, ${wv.toFixed(3)} →${vals.join('')}`;
+    return `${wu.toFixed(3)}, ${wv.toFixed(3)} →${vals.join('')}`;
   };
+  const readoutChars = $derived(
+    15 + 9 * Math.max(0, ...cells.map(c => shownChannels(c.tex, mode.channel).length))
+  );
   let hover = $state<string | null>(null);
 
   let dragLast: [number, number] | null = null;
@@ -400,7 +402,7 @@
             </div>
           {/if}
           <span class="label">cursor</span>
-          <span class="value num pre">{hover ?? '—'}</span>
+          <span class="value num pre" style:min-width="{readoutChars}ch">{hover ?? '—'}</span>
         {/if}
         <span class="label">format</span>
         <select class="value" value={fmt} onchange={e => setParam('format', e.currentTarget.value)}>
@@ -411,7 +413,7 @@
         <span class="label">min filter</span>
         <select
           class="value"
-          value={sel.minFilter ?? DEFAULT_MIN_FILTER}
+          value={sel.minFilter ?? defaultMinFilter()}
           onchange={e => setParam('minFilter', e.currentTarget.value)}
         >
           {#each MIN_FILTERS as f (f)}

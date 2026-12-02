@@ -260,7 +260,7 @@ export const getServerState = (userData: GeoscriptPlaygroundUserData | undefined
 
 export const clearSavedState = (userData: GeoscriptPlaygroundUserData | undefined) => {
   const suffix = getLocalStorageKeySuffix(userData);
-  for (const key of [KEY_DOC, KEY_MATERIALS, KEY_TAB_META, KEY_ACTIVE_TREE]) {
+  for (const key of [KEY_DOC, KEY_MATERIALS, KEY_TAB_META, KEY_ACTIVE_TREE, KEY_LAST_RUN_COMPLETED]) {
     localStorage.removeItem(`${key}${suffix}`);
   }
 };

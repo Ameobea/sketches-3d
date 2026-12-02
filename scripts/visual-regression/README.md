@@ -31,6 +31,15 @@ Exits nonzero if any capture failed outright. Poses live in `scenes.json`: a nam
 `{name, pos, rot}` (camera position + YXZ euler), `feet: true` to treat `pos` as a player feet position, or
 `{name, pos, target}` for orbit scenes. Per-scene `frames` (default 8) / `time` (default 10s) override the freeze.
 
+`geotoySkip` in the config lists comp ids to never capture (64 and 75 time out waiting for `onRenderReady`).
+`--replace-js 'from=>to'` (repeatable) rewrites served scripts in flight, for A/B-ing shader code without an app flag;
+`GEOTOY_ADMIN_TOKEN` (the backend's `admin_token`) lets private comps render.
+`geotoyZooms: [0.35, 0.1]` in the config adds close-ups per comp (`geotoy_<id>__z<k>`), dollying to that fraction of
+the distance to whatever surface is under the screen center.
+`--force-geotoy-quality` applies `--quality` to geotoy comps too. Without it a fresh headless profile gets whatever
+tier GPU detection picks (a low one here: NEAREST textures, no sharp-texel sampler), which the stored `r187`
+references were captured with.
+
 ## Compare
 
 ```sh

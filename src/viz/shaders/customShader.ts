@@ -110,40 +110,38 @@ vec4 sampleStackLod0(sampler2DArray s, vec2 uv, float t) {
 `;
 
 // Nearest-texel look on LINEAR-filtered textures (hardware anisotropic filtering is dropped whenever a
-// texture uses a NEAREST filter, so the sharp look is done here instead): snap the sample to a texel
-// center of the mip level the hardware will pick — minor-axis LOD, ratio-capped by the anisotropy —
-// which is exact nearest while magnified and nearest-within-level under minification, while the
-// unsnapped gradients passed to textureGrad keep the hardware's own LOD and anisotropic taps.
-const buildSharpSamplerGlsl = (anisotropy: number) => /* glsl */ `
-const float SHARP_INV_ANISO2 = ${(1 / (anisotropy * anisotropy)).toExponential(6)};
-vec2 sharpUv(vec2 uv, vec2 res, vec2 dx, vec2 dy) {
-  vec2 tx = dx * res, ty = dy * res;
-  float px = dot(tx, tx), py = dot(ty, ty);
-  // level = floor(0.5 * log2(footprint²)) via the float exponent: no transcendentals
-  float f2 = max(max(min(px, py), max(px, py) * SHARP_INV_ANISO2), 1e-12);
-  int level = max((int(floatBitsToUint(f2) >> 23u) - 127) >> 1, 0);
-  vec2 resL = res * uintBitsToFloat(uint(127 - level) << 23u);
-  return (floor(uv * resL) + 0.5) / resL;
+// texture uses a NEAREST filter): hold the sample at its texel center and ramp to the neighbor across one
+// screen pixel at each texel edge. The ramp spans the whole texel as it nears 1px, so this fades into the
+// hardware's own trilinear/anisotropic result with no seam; the unwarped gradients passed to textureGrad
+// keep its LOD and taps. `hardEdges` (normal maps) fades the ramp out between 1px and 2px texels: a normal
+// blended across a texel edge sweeps through the specular highlight, which reads as a bright seam around each texel.
+const SHARP_SAMPLER_GLSL = /* glsl */ `
+vec2 sharpUv(vec2 uv, vec2 res, vec2 dx, vec2 dy, float hardEdges) {
+  vec2 t = uv * res;
+  vec2 texelsPerPx = clamp(sqrt(dx * dx + dy * dy) * res, 1e-6, 1.);
+  texelsPerPx = max(texelsPerPx * mix(vec2(1.), smoothstep(0.5, 1., texelsPerPx), hardEdges), 1e-6);
+  vec2 seam = floor(t + 0.5);
+  return (seam + clamp((t - seam) / texelsPerPx, -0.5, 0.5)) / res;
 }
-vec4 sampleSharp(sampler2D s, vec2 uv, vec2 res, vec2 dx, vec2 dy) {
-  return textureGrad(s, sharpUv(uv, res, dx, dy), dx, dy);
+vec4 sampleSharp(sampler2D s, vec2 uv, vec2 res, vec2 dx, vec2 dy, float hardEdges) {
+  return textureGrad(s, sharpUv(uv, res, dx, dy, hardEdges), dx, dy);
 }
-vec4 sampleSharp(sampler2D s, vec2 uv) {
-  return sampleSharp(s, uv, vec2(textureSize(s, 0)), dFdx(uv), dFdy(uv));
+vec4 sampleSharp(sampler2D s, vec2 uv, float hardEdges) {
+  return sampleSharp(s, uv, vec2(textureSize(s, 0)), dFdx(uv), dFdy(uv), hardEdges);
 }
 `;
 const SHARP_STACK_SAMPLER_GLSL = /* glsl */ `
-vec4 sampleStackSharp(sampler2DArray s, vec2 uv, float t, vec2 res, vec2 dx, vec2 dy) {
+vec4 sampleStackSharp(sampler2DArray s, vec2 uv, float t, vec2 res, vec2 dx, vec2 dy, float hardEdges) {
   float layers = float(textureSize(s, 0).z);
   float layer = clamp(t, 0., 1.) * (layers - 1.);
   float lo = floor(layer);
-  vec2 p = sharpUv(uv, res, dx, dy);
+  vec2 p = sharpUv(uv, res, dx, dy, hardEdges);
   vec4 a = textureGrad(s, vec3(p, lo), dx, dy);
   vec4 b = textureGrad(s, vec3(p, min(lo + 1., layers - 1.)), dx, dy);
   return mix(a, b, fract(layer));
 }
-vec4 sampleStackSharp(sampler2DArray s, vec2 uv, float t) {
-  return sampleStackSharp(s, uv, t, vec2(textureSize(s, 0).xy), dFdx(uv), dFdy(uv));
+vec4 sampleStackSharp(sampler2DArray s, vec2 uv, float t, float hardEdges) {
+  return sampleStackSharp(s, uv, t, vec2(textureSize(s, 0).xy), dFdx(uv), dFdy(uv), hardEdges);
 }
 `;
 
@@ -366,6 +364,26 @@ const CSM_LIGHT_FRAGMENT = /* glsl */ `
 			}
 		}
 		#endif`;
+
+// Geometric specular AA via Tokuyoshi & Kaplanyan's variance kernel, fed by view-independent curvature (dN/dP) ×
+// the analytic pixel footprint; stock three's raw `dFdx(normal)` saturates on foreshortened silhouette triangles.
+const LIGHTS_PHYSICAL_FRAGMENT = spliceChunk(
+  'lights_physical_fragment',
+  `vec3 dxy = max( abs( dFdx( nonPerturbedNormal ) ), abs( dFdy( nonPerturbedNormal ) ) );
+float geometryRoughness = max( max( dxy.x, dxy.y ), dxy.z );`,
+  /* glsl */ `vec3 dNdx = dFdx( nonPerturbedNormal ), dNdy = dFdy( nonPerturbedNormal );
+vec3 dPdx = dFdx( vViewPosition ), dPdy = dFdy( vViewPosition );
+float curvatureSq = ( dot( dNdx, dNdx ) + dot( dNdy, dNdy ) ) / max( dot( dPdx, dPdx ) + dot( dPdy, dPdy ), 1e-20 );
+// mean-square pixel footprint ⟂ to the view ray: a pixel at angle θ off-axis subtends cos²θ radially, cosθ tangentially
+float cosViewSq = pow2( vViewPosition.z ) / dot( vViewPosition, vViewPosition );
+float footprintSq = 0.5 * pow2( unitsPerPxScale * vViewPosition.z ) * ( 1.0 + cosViewSq );
+float specAaKernel = min( 1.5 * curvatureSq * footprintSq, 0.18 );
+// edge-on faces only reach the screen as sub-pixel slivers along silhouettes, where the boost reads as fireflies
+vec3 faceNormal = cross( dPdx, dPdy );
+specAaKernel *= smoothstep( 0.05, 0.3, abs( dot( faceNormal, vViewPosition ) ) * inversesqrt( max( dot( faceNormal, faceNormal ) * dot( vViewPosition, vViewPosition ), 1e-30 ) ) );
+float specAaBase = max( roughnessFactor, 0.045 );
+float geometryRoughness = sqrt( sqrt( saturate( pow4( specAaBase ) + specAaKernel ) ) ) - specAaBase;`
+);
 
 const buildLightsFragmentBegin = (ambientLightScale: number, amp: AmbientDistanceAmpParams | undefined) => {
   const scale = ambientLightScale.toFixed(4);
@@ -925,22 +943,34 @@ export const buildCustomShaderArgs = (
     metalnessMap,
     emissiveMap,
   };
-  // LINEAR-magnified slots get the texel-center snap above Low quality (textures default to LINEAR
+  // LINEAR-magnified slots get the texel-center hold above Low quality (textures default to LINEAR
   // there so hardware anisotropic filtering stays on); Low keeps plain sampling everywhere.
   const sharpQuality = loadVizConfig().graphics.quality > GraphicsQuality.Low;
   const linearMag = (t?: THREE.Texture) => t?.magFilter === THREE.LinearFilter;
   const sharpSlot = (sampler: string) => sharpQuality && linearMag(slotTextures[sampler]);
   const sharp = sharpQuality && Object.values(slotTextures).some(linearMag);
-  const sharpAnisotropy = Math.max(
-    1,
-    ...Object.values(slotTextures).map(t => (linearMag(t) ? t!.anisotropy : 1))
-  );
   const gradArgs = (g?: SampleGrad) => (g ? `, ${g.res}, ${g.dx}, ${g.dy}` : '');
-  const sample2D = (sampler: string, uv: string, on = sharpSlot(sampler), grad?: SampleGrad) =>
-    on ? `sampleSharp(${sampler}, ${uv}${gradArgs(grad)})` : `texture2D( ${sampler}, ${uv} )`;
-  const sampleStk = (sampler: string, uv: string, on = sharpSlot(sampler), grad?: SampleGrad) =>
+  const hardArg = (hard: boolean) => (hard ? ', 1.' : ', 0.');
+  const isNormalSlot = (sampler: string) => sampler.endsWith('ormalMap');
+  const sample2D = (
+    sampler: string,
+    uv: string,
+    on = sharpSlot(sampler),
+    grad?: SampleGrad,
+    hardEdges = isNormalSlot(sampler)
+  ) =>
     on
-      ? `sampleStackSharp(${sampler}, ${uv}, _stackT${gradArgs(grad)})`
+      ? `sampleSharp(${sampler}, ${uv}${gradArgs(grad)}${hardArg(hardEdges)})`
+      : `texture2D( ${sampler}, ${uv} )`;
+  const sampleStk = (
+    sampler: string,
+    uv: string,
+    on = sharpSlot(sampler),
+    grad?: SampleGrad,
+    hardEdges = isNormalSlot(sampler)
+  ) =>
+    on
+      ? `sampleStackSharp(${sampler}, ${uv}, _stackT${gradArgs(grad)}${hardArg(hardEdges)})`
       : `sampleStack(${sampler}, ${uv}, _stackT)`;
 
   const uniforms = THREE.UniformsUtils.merge([
@@ -1992,7 +2022,7 @@ ${useNoise2 ? noise2Shaders : ''}
 
 // Helpers emitted before user shaders so user shaders can call them.
 ${hasStacks ? STACK_HELPERS_GLSL : ''}
-${sharp ? buildSharpSamplerGlsl(sharpAnisotropy) + (hasStacks ? SHARP_STACK_SAMPLER_GLSL : '') : ''}
+${sharp ? SHARP_SAMPLER_GLSL + (hasStacks ? SHARP_STACK_SAMPLER_GLSL : '') : ''}
 ${useStackIndexUniform ? 'uniform float stackIndex;' : ''}
 ${
   tileBreaking?.type === 'neyret'
@@ -2008,12 +2038,14 @@ ${
         typeof useTriplanarMapping === 'boolean'
           ? buildDefaultTriplanarParams()
           : { ...buildDefaultTriplanarParams(), ...useTriplanarMapping },
-        (sampler, uv, mean, grad) =>
+        (sampler, uv, mean, grad, hardEdges) =>
           tileBreaking
             ? buildTileBreakSampleExpr(sampler, uv, tileBreaking, mean)
-            : sample2D(sampler, uv, sharp, grad),
+            : sample2D(sampler, uv, sharp, grad, hardEdges),
         tileBreaking ? 'neyret' : 'none',
-        triplanarStacks ? (s, u, _mean, grad) => sampleStk(s, u, sharp, grad) : undefined
+        triplanarStacks
+          ? (s, u, _mean, grad, hardEdges) => sampleStk(s, u, sharp, grad, hardEdges)
+          : undefined
       )
     : ''
 }
@@ -2260,7 +2292,7 @@ void main() {
     vertexLighting
       ? VERTEX_LIGHTING_FRAGMENT
       : /* glsl */ `
-	#include <lights_physical_fragment>
+	${LIGHTS_PHYSICAL_FRAGMENT}
   ${buildRunIridescenceShaderFragment(iridescenceShader)}
   ${iridescenceReverseColorRamp ? 'material.iridescence = iridescenceFromColor(sampledDiffuseColor_.rgb);' : ''}
 

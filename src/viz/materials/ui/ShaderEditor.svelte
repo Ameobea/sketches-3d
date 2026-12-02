@@ -137,7 +137,7 @@
   };
 </script>
 
-<div style="width: 100%" class="shader-editor">
+<div class="shader-editor">
   <div class="root">
     <div class="content">
       <div class="sidebar">
@@ -203,12 +203,13 @@
 </div>
 
 <style lang="css">
+  .shader-editor,
   .root {
     display: flex;
     flex-direction: column;
     flex: 1;
+    min-width: 0;
     min-height: 0;
-    height: 100%;
   }
 
   .content {
@@ -339,9 +340,7 @@
     display: flex;
     flex-direction: row-reverse;
     gap: 6px;
-    padding-top: 6px;
-    padding-left: 8px;
-    padding-right: 8px;
+    padding: 6px 8px;
     border-top: 1px solid #555;
 
     button {

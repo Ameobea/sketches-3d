@@ -1338,18 +1338,30 @@
     };
   });
 
-  const goHome = () => {
+  const leaveTo = (path: 'geotoy' | 'geotoy/edit') => {
     persistence.saveDraft();
 
     if (persistence.isDirty) {
       if (!confirm('You have unsaved changes. Really leave page?')) {
-        return;
+        return false;
       }
     }
 
     workerManager.terminate();
 
-    goto(resolve('geotoy'));
+    goto(resolve(path));
+    return true;
+  };
+
+  const goHome = () => void leaveTo('geotoy');
+
+  const newComposition = () => {
+    if (!userData?.initialComposition) {
+      clearLocalChanges();
+      return;
+    }
+    // The blank editor's draft lives under the unsuffixed keys.
+    if (leaveTo('geotoy/edit')) clearSavedState(undefined);
   };
 
   const viewMenuActions = $derived({
@@ -1436,7 +1448,12 @@
             },
           ],
         },
-        { items: [{ label: 'back to geotoy', action: goHome }] },
+        {
+          items: [
+            { label: 'new composition', action: newComposition },
+            { label: 'back to geotoy', action: goHome },
+          ],
+        },
       ],
     },
     {

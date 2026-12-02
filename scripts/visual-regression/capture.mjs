@@ -20,6 +20,8 @@ const { values: opt } = parseArgs({
     'no-scenes': { type: 'boolean', default: false },
     chrome: { type: 'string', default: '/usr/bin/google-chrome-unstable' },
     'timeout-s': { type: 'string', default: '180' },
+    'replace-js': { type: 'string', multiple: true },
+    'force-geotoy-quality': { type: 'boolean', default: false },
   },
 });
 if (!['low', 'med', 'high'].includes(opt.quality)) throw new Error(`--quality must be low|med|high`);
@@ -61,9 +63,36 @@ const timeout = (ms, what) =>
   new Promise((_, rej) => setTimeout(() => rej(new Error(`${what} timed out after ${ms / 1e3}s`)), ms));
 const safe = s => String(s).replace(/[^\w.-]+/g, '_');
 
+// `--replace-js 'from=>to'` rewrites served scripts in flight (shader-chunk A/Bs without an app flag).
+const jsPatches = (opt['replace-js'] ?? []).map(p => p.split('=>'));
+let jsPatchHits = 0;
+const patchScripts = async page => {
+  const cdp = await page.createCDPSession();
+  await cdp.send('Fetch.enable', { patterns: [{ resourceType: 'Script', requestStage: 'Response' }] });
+  cdp.on('Fetch.requestPaused', async ({ requestId, responseStatusCode, responseHeaders }) => {
+    try {
+      if (responseStatusCode !== 200) return await cdp.send('Fetch.continueRequest', { requestId });
+      const { body, base64Encoded } = await cdp.send('Fetch.getResponseBody', { requestId });
+      const src = base64Encoded ? Buffer.from(body, 'base64').toString('utf8') : body;
+      const hits = jsPatches.filter(([from]) => src.includes(from));
+      if (!hits.length) return await cdp.send('Fetch.continueRequest', { requestId });
+      jsPatchHits += hits.length;
+      await cdp.send('Fetch.fulfillRequest', {
+        requestId,
+        responseCode: 200,
+        responseHeaders: responseHeaders.filter(h => !/^content-(length|encoding)$/i.test(h.name)),
+        body: Buffer.from(hits.reduce((acc, [from, to]) => acc.replaceAll(from, to), src)).toString('base64'),
+      });
+    } catch {
+      // page closed mid-request
+    }
+  });
+};
+
 const openPage = async (w, h) => {
   const page = await browser.newPage();
   await page.setViewport({ width: w, height: h, deviceScaleFactor: 1 });
+  if (jsPatches.length) await patchScripts(page);
   const log = [];
   page.on(
     'console',
@@ -181,13 +210,23 @@ const captureGeotoy = async id => {
   const name = `geotoy_${id}`;
   // not `capture=1`: geotoy's own render harness needs the live rAF loop that capture mode freezes
   const url = `${opt.base}/geotoy/edit/${id}?render=true`;
+  const token = process.env.GEOTOY_ADMIN_TOKEN;
   const t0 = Date.now();
   try {
+    // a fresh profile otherwise gets whatever tier GPU detection picks for the headless backend
+    if (opt['force-geotoy-quality'])
+      await page.evaluateOnNewDocument(
+        q => localStorage.setItem('vizConfig', JSON.stringify({ graphics: { quality: q } })),
+        { low: 1, med: 2, high: 3 }[opt.quality]
+      );
     const ready = new Promise((res, rej) => {
       page.exposeFunction('onRenderReady', res);
       page.exposeFunction('onRenderError', m => rej(new Error(`onRenderError: ${m}`)));
     });
-    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: TIMEOUT });
+    await page.goto(token ? `${url}&admin_token=${token}` : url, {
+      waitUntil: 'domcontentloaded',
+      timeout: TIMEOUT,
+    });
     await recordGpu(page);
     await Promise.race([ready, timeout(TIMEOUT, 'onRenderReady')]);
     const { png, ...meta } = await page.evaluate(() => {
@@ -200,6 +239,29 @@ const captureGeotoy = async id => {
       };
     });
     save(name, png, { geotoy: id, url, readyMs: Date.now() - t0, ...meta }, log);
+    // `geotoyZooms`: extra close-ups, dollying toward whatever surface is under the screen center. Render mode's
+    // override only draws its one requested frame, so these go to the pipeline directly.
+    for (const k of cfg.geotoyZooms ?? []) {
+      const zoomed = await page.evaluate(k => {
+        const { viz, THREE } = window;
+        const cam = viz.camera;
+        const ray = new THREE.Raycaster();
+        ray.setFromCamera(new THREE.Vector2(0, 0), cam);
+        const hit = ray
+          .intersectObjects(viz.scene.children, true)
+          .find(h => h.object.isMesh && h.object.visible);
+        if (!hit) return null;
+        const home = cam.position.clone();
+        cam.position.lerpVectors(hit.point, home, k);
+        cam.updateMatrixWorld(true);
+        viz.postprocessingController.renderFrameCb(0);
+        const png = viz.renderer.domElement.toDataURL('image/png');
+        cam.position.copy(home);
+        cam.updateMatrixWorld(true);
+        return { png, camera: { pos: cam.position.toArray(), zoom: k } };
+      }, k);
+      if (zoomed) save(`${name}__z${k}`, zoomed.png, { geotoy: id, url, camera: zoomed.camera }, log);
+    }
   } catch (e) {
     report.failures.push({ name, error: String(e.message ?? e).slice(0, 800), console: [...log] });
     console.log(`${name}: FAILED ${String(e.message ?? e).slice(0, 300)}`);
@@ -209,7 +271,9 @@ const captureGeotoy = async id => {
 
 try {
   if (!opt['no-scenes']) for (const sc of cfg.scenes) if (pick(sc.name)) await captureScene(sc);
-  if (!opt['no-geotoy']) for (const id of cfg.geotoy ?? []) if (pick(`geotoy_${id}`)) await captureGeotoy(id);
+  if (!opt['no-geotoy'])
+    for (const id of cfg.geotoy ?? [])
+      if (!cfg.geotoySkip?.includes(id) && pick(`geotoy_${id}`)) await captureGeotoy(id);
 } finally {
   await browser.close();
   fs.rmSync(profile, { recursive: true, force: true });
@@ -219,7 +283,10 @@ const bySha = Object.groupBy(report.images, i => i.sha1);
 report.duplicates = Object.values(bySha)
   .filter(g => g.length > 1)
   .map(g => g.map(i => i.name));
+if (jsPatches.length) report.jsPatch = { patches: jsPatches, hits: jsPatchHits };
 fs.writeFileSync(path.join(opt.out, 'report.json'), JSON.stringify(report, null, 1));
+if (jsPatches.length && jsPatchHits < jsPatches.length)
+  console.log('WARNING: --replace-js matched no script');
 console.log(
   `\n${report.images.length} images, ${report.failures.length} failures -> ${opt.out}  [GPU: ${report.gpu}]`
 );

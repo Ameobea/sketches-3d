@@ -2,6 +2,8 @@ import type { PhysicalMaterialTextureField } from 'src/viz/materials/schema';
 
 export type { PhysicalMaterialTextureField };
 
+export type MaterialFormTab = 'surface' | 'emissive' | 'mesh' | 'layers' | 'pom' | 'level';
+
 /**
  * Capabilities + intents a host (Geotoy / level editor) supplies to the shared `MaterialForm`.
  * Flags gate genuinely host-specific affordances; the callbacks are routed to the host's own

@@ -32,6 +32,7 @@
   const origSelectedTextureId = untrack(() => selectedTextureId);
   let textures = $state<TextureDescriptor[]>([]);
   let isLoading = $state(true);
+  let loadFailed = $state(false);
   let editing = $state<TextureDescriptor | null>(null);
 
   const refresh = async () => {
@@ -48,7 +49,7 @@
 
   $effect(() => {
     isLoading = true;
-    refresh();
+    refresh().catch(() => (loadFailed = true));
   });
 
   const SECTIONS = [
@@ -73,7 +74,12 @@
   ]);
 </script>
 
-{#if isLoading}
+{#if loadFailed}
+  <div class="loading">
+    failed to load textures
+    <button class="footer-button" onclick={onclose}>back</button>
+  </div>
+{:else if isLoading}
   <div class="loading">loading...</div>
 {:else if editing}
   <TextureUploader
@@ -139,6 +145,7 @@
     flex: 1;
     align-items: center;
     justify-content: center;
+    gap: 12px;
   }
   :global(.footer-button) {
     background: #333;
