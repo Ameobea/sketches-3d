@@ -1412,17 +1412,19 @@ impl<'a> Compiler<'a> {
     let ar = vv.chans.len();
     let mut chans = ArrayVec::new();
     for ch in field.chars() {
-      let ix = match ch {
-        'x' | 'r' => 0usize,
-        'y' | 'g' => 1,
-        'z' | 'b' => 2,
-        'w' | 'a' => 3,
-        _ => return bail(format!("unknown swizzle char `{ch}`"), loc),
+      let Some(ix) = crate::swizzle_ix(ch) else {
+        return bail(format!("unknown swizzle char `{ch}`"), loc);
       };
-      if ix >= ar || chans.len() == 4 {
+      let src = match ix {
+        crate::SWIZZLE_ZERO => Src::Const(0.),
+        crate::SWIZZLE_ONE => Src::Const(1.),
+        _ if (ix as usize) < ar => vv.chans[ix as usize],
+        _ => return bail(format!("invalid swizzle `.{field}` for arity {ar}"), loc),
+      };
+      if chans.len() == 4 {
         return bail(format!("invalid swizzle `.{field}` for arity {ar}"), loc);
       }
-      chans.push(vv.chans[ix]);
+      chans.push(src);
     }
     if chans.is_empty() {
       return bail("empty swizzle", loc);
@@ -3245,10 +3247,16 @@ impl Renamer<'_> {
         inclusive: *inclusive,
         loc: *loc,
       },
-      Expr::StaticFieldAccess { lhs, field, loc } => Expr::StaticFieldAccess {
+      Expr::StaticFieldAccess {
+        lhs,
+        field,
+        loc,
+        field_loc,
+      } => Expr::StaticFieldAccess {
         lhs: self.boxed(lhs)?,
         field: field.clone(),
         loc: *loc,
+        field_loc: *field_loc,
       },
       Expr::FieldAccess {
         lhs,

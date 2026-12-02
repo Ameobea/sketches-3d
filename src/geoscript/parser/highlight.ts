@@ -8,6 +8,7 @@ export const geoscriptHighlighting = styleTags({
   'ClosureParamList/Identifier': t.function(t.definition(t.variableName)),
   'TypeHint/Identifier': t.typeName,
   'StaticFieldAccessExpr/Identifier': t.propertyName,
+  'StaticFieldAccessExpr/ConstLedSwizzle': t.propertyName,
   LineComment: t.lineComment,
   Integer: t.integer,
   HexInteger: t.integer,

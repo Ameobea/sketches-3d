@@ -1902,7 +1902,9 @@ fn fold_constants<'a>(
       *expr = val.into_literal_expr(*loc);
       Ok(())
     }
-    Expr::StaticFieldAccess { lhs, field, loc } => {
+    Expr::StaticFieldAccess {
+      lhs, field, loc, ..
+    } => {
       optimize_expr(ctx, local_scope, lhs, allow_rng_const_eval)?;
 
       let Some(lhs_val) = lhs.as_literal() else {
@@ -1916,6 +1918,7 @@ fn fold_constants<'a>(
         }),
         field: field.clone(),
         loc: SourceLoc::default(),
+        field_loc: SourceLoc::default(),
       });
       let cache_lookup = const_eval_cache_lookup_with(ctx, allow_rng_const_eval, |hasher, uses| {
         static_access_discriminant.hash(hasher);

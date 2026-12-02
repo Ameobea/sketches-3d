@@ -394,6 +394,7 @@ pub enum Expr {
     lhs: Box<Expr>,
     field: String,
     loc: SourceLoc,
+    field_loc: SourceLoc,
   },
   FieldAccess {
     lhs: Box<Expr>,
@@ -1647,11 +1648,13 @@ fn parse_chained_term(ctx: &EvalCtx, chained: Pair<Rule>) -> Result<Expr, ErrorS
     let loc = expr.loc();
     match access_rule {
       Rule::static_field_access => {
-        let field = access.into_inner().next().unwrap().as_str().to_owned();
+        let field = access.into_inner().next().unwrap();
+        let (line, col) = field.line_col();
         expr = Expr::StaticFieldAccess {
           lhs: Box::new(expr),
-          field,
+          field: field.as_str().to_owned(),
           loc,
+          field_loc: ctx.add_source_loc(line, col),
         };
       }
       Rule::field_access => {
@@ -2055,34 +2058,31 @@ impl<'a> ScopeTracker<'a> {
   }
 }
 
-fn swizzle_result_ty(field: &str, valid: impl Fn(char) -> bool) -> Option<ArgType> {
-  if !field.chars().all(valid) {
-    return None;
-  }
-  match field.chars().count() {
-    1 => Some(ArgType::Float),
-    2 => Some(ArgType::Vec2),
-    3 => Some(ArgType::Vec3),
-    4 => Some(ArgType::Vec4),
-    _ => None,
-  }
+fn valid_swizzle(field: &str, arity: u8) -> bool {
+  (1..=4).contains(&field.len())
+    && field
+      .chars()
+      .all(|c| crate::swizzle_ix(c).is_some_and(|ix| ix < arity || ix >= crate::SWIZZLE_ZERO))
+}
+
+fn swizzle_result_ty(field: &str, arity: u8) -> Option<ArgType> {
+  valid_swizzle(field, arity).then(|| match field.len() {
+    1 => ArgType::Float,
+    2 => ArgType::Vec2,
+    3 => ArgType::Vec3,
+    _ => ArgType::Vec4,
+  })
 }
 
 /// Type-level static field access (e.g. `v.x`, `v.xyz`).  Mirrors
 /// `EvalCtx::eval_static_field_access` but operates purely on types.
 pub fn infer_static_field_access_ty(lhs_ty: ArgType, field: &str) -> Option<ArgType> {
   match lhs_ty {
-    ArgType::Vec2 => swizzle_result_ty(field, |c| matches!(c, 'x' | 'y' | 'r' | 'g')),
-    ArgType::Vec3 => swizzle_result_ty(field, |c| matches!(c, 'x' | 'y' | 'z' | 'r' | 'g' | 'b')),
-    ArgType::Vec4 => swizzle_result_ty(field, |c| {
-      matches!(c, 'x' | 'y' | 'z' | 'w' | 'r' | 'g' | 'b' | 'a')
-    }),
+    ArgType::Vec2 => swizzle_result_ty(field, 2),
+    ArgType::Vec3 => swizzle_result_ty(field, 3),
+    ArgType::Vec4 => swizzle_result_ty(field, 4),
     // Channel count isn't in the type system; char-vs-channel validation is runtime-only.
-    ArgType::Texture => ((1..=4).contains(&field.len())
-      && field
-        .chars()
-        .all(|c| matches!(c, 'x' | 'y' | 'z' | 'w' | 'r' | 'g' | 'b' | 'a')))
-    .then_some(ArgType::Texture),
+    ArgType::Texture => valid_swizzle(field, 4).then_some(ArgType::Texture),
     _ => None,
   }
 }

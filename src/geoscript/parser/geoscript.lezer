@@ -108,7 +108,7 @@ BinaryExpr {
 }
 
 StaticFieldAccessExpr {
-  Expr !fieldAccess "." Identifier
+  Expr !fieldAccess "." (Identifier | ConstLedSwizzle)
 }
 
 // `TightLBrack` keeps `x = { 1 }\n[1, 2, 3]` from being parsed as a field access on the
@@ -169,6 +169,7 @@ MapEntry { MapKV | MapSplat }
 
   Identifier { $[a-zA-Z_] $[a-zA-Z0-9_]* }
   GlobalIdentifier { "@" $[a-zA-Z_] $[a-zA-Z0-9_]* }
+  ConstLedSwizzle { $[01]+ $[a-zA-Z_] $[a-zA-Z0-9_]* }
 
   If { "if" }
   ElseIf { "else if" }

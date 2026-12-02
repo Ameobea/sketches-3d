@@ -359,3 +359,71 @@ fn known_results_flow_through_dynamic_builtin_calls() {
   // Optimizing the still-dynamic closure must also accept the inferred path intermediates.
   geoscript::optimizer::optimize_ast(&ctx, &mut program).unwrap();
 }
+
+#[test]
+fn invalid_static_field_access_is_flagged_only_for_known_types() {
+  let ctx = AnalysisCtx::new();
+  let diags = |src: &str| ctx.analyze(src, false, "").diagnostics;
+
+  let d = diags("f = |uv: vec2| uv.xz\n");
+  assert_eq!(d.len(), 1, "{d:?}");
+  assert_eq!(d[0].message, "no field `xz` on type `vec2`");
+  assert_eq!((d[0].start_col, d[0].end_col), (19, 21));
+
+  assert_eq!(diags("a = 1.5\nb = a.x\n").len(), 1);
+  assert_eq!(diags("a = vec3(1).xyzzy\n").len(), 1);
+
+  for ok in [
+    "f = |uv: vec2| uv.xyx\n",
+    "f = |uv| uv.xz\n",
+    "m = { a: 1 }\nb = m.whatever\n",
+    "c = vec3(1).rgb.bg.x\n",
+    "f = |uv: vec2|: vec3 uv.x0y\ng = |uv: vec2|: vec4 uv.0xy1\n",
+  ] {
+    let d = diags(ok);
+    assert!(d.is_empty(), "{ok}: {d:?}");
+  }
+}
+
+#[test]
+fn operator_and_index_type_errors() {
+  let ctx = AnalysisCtx::new();
+  let diags = |src: &str| ctx.analyze(src, false, "").diagnostics;
+
+  for (src, needle) in [
+    (
+      "a = box(1) + \"s\"\n",
+      "operator is not defined for `mesh` and `str`",
+    ),
+    ("f = |m: mesh, v: vec2| m * v\n", "operator is not defined"),
+    ("a = -\"s\"\n", "operator is not defined for `str`"),
+    ("a = !box(1)\n", "operator is not defined for `mesh`"),
+    (
+      "a = vec3(1) == vec3(1)\n",
+      "operator is not defined for `vec3` and `vec3`",
+    ),
+    ("a = 1.5\nb = a[0]\n", "can't be indexed"),
+    ("a = vec2(1)[2]\n", "index 2 out of bounds for `vec2`"),
+    ("a = vec2(1)[\"xz\"]\n", "no field `xz`"),
+    ("a = vec3(1)[0, 1]\n", "comma indexing"),
+  ] {
+    let d = diags(src);
+    assert_eq!(d.len(), 1, "{src}: {d:?}");
+    assert!(d[0].message.contains(needle), "{src}: {d:?}");
+  }
+
+  let d = diags("a = box(1) + \"s\"\n");
+  assert_eq!((d[0].start_col, d[0].end_col), (5, 15));
+
+  for ok in [
+    "f = |a, b| a + b * -a\n",
+    "f = |a: num, b: vec3| [a * b, b + b, a % 2, a == 2, !true, -b]\n",
+    "f = |a| a[0]\ng = |s: seq, m: map| [s[0], m[0], m[\"k\"]]\n",
+    "a = vec4(1)[3] + vec2(1)[\"yx\"].x\n",
+    "t = texture(4, 4, |uv| uv.x)\nb = [t[0, 1], t[0], t[0..2]]\n",
+    "a = box(1) + box(2) - box(3) | scale(2)\nb = 1 | 2\n",
+  ] {
+    let d = diags(ok);
+    assert!(d.is_empty(), "{ok}: {d:?}");
+  }
+}

@@ -42,7 +42,9 @@ parenthized_term             = _{ "(" ~ expr ~ ")" }
 term                         = { map_literal | array_literal | closure | func_call | block_expr | if_expression | literal
                                  | string_literal | global_ident | ident | parenthized_term }
 
-static_field_access          = { "." ~ ident }
+static_field_access          = { "." ~ (const_led_swizzle | ident) }
+// `v.0xy`: a swizzle whose leading components are the constants 0/1, which `ident` can't lex.
+const_led_swizzle            = @{ ("0" | "1")+ ~ ident }
 field_access                 = { "[" ~ expr ~ ("," ~ expr)* ~ "]" }
 
 if_expression                = { &kw_if ~ "if" ~ expr ~ block_expr ~ else_if_expr* ~ else_expr? }

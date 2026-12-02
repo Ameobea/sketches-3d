@@ -1266,27 +1266,39 @@ impl TextureHandle {
   }
 
   /// O(1) channel select/permute/duplicate: a plane-list permutation, zero-copy in both
-  /// storage kinds. `sel` entries are validated against `self.channels` by the caller.
-  pub(crate) fn swizzle_view(&self, sel: &[u8]) -> TextureHandle {
-    let pick = |planes: &[Rc<Plane>]| -> Vec<Rc<Plane>> {
+  /// storage kinds. `sel` entries are validated against `self.channels` by the caller;
+  /// `SWIZZLE_ZERO`/`SWIZZLE_ONE` entries get a constant plane sized like the base buffers so
+  /// view addressing still lands in bounds.
+  pub(crate) fn swizzle_view(&self, sel: &[u8]) -> Result<TextureHandle, ErrorStack> {
+    let mut consts: [Option<Rc<Plane>>; 2] = [None, None];
+    let mut pick = |planes: &[Rc<Plane>]| -> Result<Vec<Rc<Plane>>, ErrorStack> {
       sel
         .iter()
-        .map(|&s| Rc::clone(&planes[s as usize]))
+        .map(|&s| match s.checked_sub(SWIZZLE_ZERO) {
+          None => Ok(Rc::clone(&planes[s as usize])),
+          Some(c) => {
+            if consts[c as usize].is_none() {
+              let len = planes[0].as_slice().len();
+              consts[c as usize] = Some(Rc::new(Plane::filled(len, c as f32)?));
+            }
+            Ok(Rc::clone(consts[c as usize].as_ref().unwrap()))
+          }
+        })
         .collect()
     };
     let storage = match &self.storage.kind {
-      TexKind::Planes(p) => TexStorage::planes(pick(p)),
+      TexKind::Planes(p) => TexStorage::planes(pick(p)?),
       TexKind::View(v) => TexStorage::view(TexView {
-        planes: pick(&v.planes),
+        planes: pick(&v.planes)?,
         ..v.clone()
       }),
     };
-    TextureHandle {
+    Ok(TextureHandle {
       storage,
       channels: sel.len(),
       mips: MipCache::default(),
       ..self.clone()
-    }
+    })
   }
 
   /// Borrowed planes + `(origin, x_pitch, y_pitch)` addressing, for either storage kind.
@@ -1948,6 +1960,22 @@ impl Value {
       Value::Nil => NIL_FLAG,
     }
   }
+}
+
+pub(crate) const SWIZZLE_ZERO: u8 = 4;
+pub(crate) const SWIZZLE_ONE: u8 = 5;
+
+/// Component index for a swizzle char; the constants `0`/`1` map to `SWIZZLE_ZERO`/`SWIZZLE_ONE`.
+pub(crate) fn swizzle_ix(c: char) -> Option<u8> {
+  Some(match c {
+    'x' | 'r' => 0,
+    'y' | 'g' => 1,
+    'z' | 'b' => 2,
+    'w' | 'a' => 3,
+    '0' => SWIZZLE_ZERO,
+    '1' => SWIZZLE_ONE,
+    _ => return None,
+  })
 }
 
 #[derive(Clone, Copy, Debug, SerJson)]
@@ -4102,17 +4130,19 @@ impl EvalCtx {
     lhs: &Value,
     field: &str,
   ) -> Result<Value, ErrorStack> {
-    fn swizzle(
-      field: &str,
-      comp: impl Fn(char) -> Result<f32, ErrorStack>,
-    ) -> Result<Value, ErrorStack> {
+    fn swizzle(field: &str, comps: &[f32], ty: &str) -> Result<Value, ErrorStack> {
       let mut vals = [0f32; 4];
       let mut n = 0usize;
       for c in field.chars() {
         if n == 4 {
           return Err(ErrorStack::new("invalid swizzle; expected 1 to 4 chars"));
         }
-        vals[n] = comp(c)?;
+        vals[n] = match swizzle_ix(c) {
+          Some(SWIZZLE_ZERO) => 0.,
+          Some(SWIZZLE_ONE) => 1.,
+          Some(ix) if (ix as usize) < comps.len() => comps[ix as usize],
+          _ => return Err(ErrorStack::new(format!("Unknown field `{c}` for {ty}"))),
+        };
         n += 1;
       }
       match n {
@@ -4127,24 +4157,9 @@ impl EvalCtx {
     }
 
     match lhs {
-      Value::Vec2(v2) => swizzle(field, |c| match c {
-        'x' | 'r' => Ok(v2.x),
-        'y' | 'g' => Ok(v2.y),
-        _ => Err(ErrorStack::new(format!("Unknown field `{c}` for Vec2"))),
-      }),
-      Value::Vec3(v3) => swizzle(field, |c| match c {
-        'x' | 'r' => Ok(v3.x),
-        'y' | 'g' => Ok(v3.y),
-        'z' | 'b' => Ok(v3.z),
-        _ => Err(ErrorStack::new(format!("Unknown field `{c}` for Vec3"))),
-      }),
-      Value::Vec4(v4) => swizzle(field, |c| match c {
-        'x' | 'r' => Ok(v4.x),
-        'y' | 'g' => Ok(v4.y),
-        'z' | 'b' => Ok(v4.z),
-        'w' | 'a' => Ok(v4.w),
-        _ => Err(ErrorStack::new(format!("Unknown field `{c}` for Vec4"))),
-      }),
+      Value::Vec2(v) => swizzle(field, &[v.x, v.y], "Vec2"),
+      Value::Vec3(v) => swizzle(field, &[v.x, v.y, v.z], "Vec3"),
+      Value::Vec4(v) => swizzle(field, &[v.x, v.y, v.z, v.w], "Vec4"),
       Value::Map(map) => Ok(if let Some(val) = map.get(field) {
         val.clone()
       } else {
@@ -4164,18 +4179,12 @@ impl EvalCtx {
               "invalid texture swizzle; expected 1 to 4 chars",
             ));
           }
-          let ix = match c {
-            'x' | 'r' => 0u8,
-            'y' | 'g' => 1,
-            'z' | 'b' => 2,
-            'w' | 'a' => 3,
-            _ => {
-              return Err(ErrorStack::new(format!(
-                "Unknown field `{c}` for Texture; expected rgba/xyzw swizzle chars"
-              )))
-            }
+          let Some(ix) = swizzle_ix(c) else {
+            return Err(ErrorStack::new(format!(
+              "Unknown field `{c}` for Texture; expected rgba/xyzw swizzle chars or 0/1"
+            )));
           };
-          if ix as usize >= t.channels {
+          if ix < SWIZZLE_ZERO && ix as usize >= t.channels {
             return Err(ErrorStack::new(format!(
               "swizzle char `{c}` is invalid for a {}-channel texture",
               t.channels
@@ -4184,7 +4193,7 @@ impl EvalCtx {
           sel[n] = ix;
           n += 1;
         }
-        Ok(Value::Texture(Rc::new(t.swizzle_view(&sel[..n]))))
+        Ok(Value::Texture(Rc::new(t.swizzle_view(&sel[..n])?)))
       }
       _ => Err(ErrorStack::new(format!(
         "field access not supported for type: {lhs:?}"
@@ -5807,6 +5816,10 @@ const PARSER_PARITY_CASES: &[(&str, ParseOutcome)] = &[
   ("arr[0]", ParseOutcome::Ok(1)),
   ("arr[0][1]", ParseOutcome::Ok(1)),
   ("arr[0].field", ParseOutcome::Ok(1)),
+  ("v.x0y", ParseOutcome::Ok(1)),
+  ("v.0xy1.x", ParseOutcome::Ok(1)),
+  ("v.0x1y", ParseOutcome::Ok(1)),
+  ("a = 1.0\nv.1x", ParseOutcome::Ok(2)),
   ("[1,2,3][0]", ParseOutcome::Ok(1)),
   ("{ 1 }[0]", ParseOutcome::Ok(1)),
   ("f(1)[0]", ParseOutcome::Ok(1)),

@@ -54,12 +54,12 @@ fn crop_view_reads() {
 #[test]
 fn swizzle_views_including_duplicates() {
   let t = tex(2, 2, 3);
-  let bgr = t.swizzle_view(&[2, 1, 0]);
+  let bgr = t.swizzle_view(&[2, 1, 0]).unwrap();
   assert_eq!(dense_of(&bgr)[0..3], [2., 1., 0.]);
-  let rrr = t.swizzle_view(&[0, 0, 0]);
+  let rrr = t.swizzle_view(&[0, 0, 0]).unwrap();
   assert_eq!(dense_of(&rrr)[0..3], [0., 0., 0.]);
   assert_eq!(dense_of(&rrr)[3..6], [3., 3., 3.]);
-  let r = t.swizzle_view(&[1]);
+  let r = t.swizzle_view(&[1]).unwrap();
   assert_eq!(r.channels, 1);
   assert_eq!(dense_of(&r), [1., 4., 7., 10.]);
 }
@@ -81,11 +81,13 @@ fn view_composition_stays_flat() {
     .flip_view(true, false)
     .crop_view(1, 1, 2, 2)
     .swizzle_view(&[2, 0])
-    .swizzle_view(&[1, 1]);
+    .unwrap()
+    .swizzle_view(&[1, 1])
+    .unwrap();
   // Equivalent single-step reference: materialize each step separately.
   let step = t.flip_view(true, false).dense_clone().crop_view(1, 1, 2, 2);
-  let step = step.dense_clone().swizzle_view(&[2, 0]);
-  let step = step.dense_clone().swizzle_view(&[1, 1]);
+  let step = step.dense_clone().swizzle_view(&[2, 0]).unwrap();
+  let step = step.dense_clone().swizzle_view(&[1, 1]).unwrap();
   assert_eq!(dense_of(&composed), dense_of(&step));
   // Composition flattened to a single view whose planes are the ORIGINAL allocations:
   // [2,0] then [1,1] selects base plane 0 for both output channels, with zero copies.
@@ -118,7 +120,7 @@ fn wrap_applies_in_view_space() {
 #[test]
 fn dense_clone_materializes() {
   let t = tex(3, 3, 2);
-  let v = t.flip_view(true, true).swizzle_view(&[1, 0]);
+  let v = t.flip_view(true, true).swizzle_view(&[1, 0]).unwrap();
   let d = v.dense_clone();
   assert!(d.is_dense());
   assert_eq!(dense_of(&d), dense_of(&v));
@@ -180,6 +182,27 @@ xy = t.xy
     let rrr = get_tex(&ctx, "rrr");
     assert_eq!(rrr.as_interleaved()[..3], [td[0], td[0], td[0]]);
     assert_eq!(get_tex(&ctx, "xy").channels, 2);
+
+    let ctx = eval(&format!(
+      "{SETUP}
+c = t.b01
+fc = flip_x(crop(1, 0, 2, 2, t)).0x1
+v = v2(3, 4)
+a = v.x0y
+b = v.0xy1
+tx = texture(2, 2, |uv| uv.1x0)
+"
+    ));
+    let c = get_tex(&ctx, "c").as_interleaved();
+    assert_eq!(c[..6], [td[2], 0., 1., td[5], 0., 1.]);
+    assert_eq!(get_tex(&ctx, "fc").as_interleaved()[..3], [0., td[6], 1.]);
+    assert_eq!(get_tex(&ctx, "tx").as_interleaved()[..3], [1., 0.25, 0.]);
+    assert!(
+      matches!(ctx.get_global("a").unwrap(), Value::Vec3(v) if (v.x, v.y, v.z) == (3., 0., 4.))
+    );
+    assert!(
+      matches!(ctx.get_global("b").unwrap(), Value::Vec4(v) if (v.x, v.y, v.z, v.w) == (0., 3., 4., 1.))
+    );
 
     let err = parse_and_eval_program("texture(2, 2, |uv| v2(uv.x, uv.y)).b").unwrap_err();
     assert!(err.to_string().contains("2-channel"), "{err}");

@@ -11893,13 +11893,6 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
       FnSignature {
         arg_defs: &[
           ArgDef {
-            name: "path",
-            interned_name: Sym(0),
-            valid_types: argtype_flags!(ArgType::Sequence, ArgType::Path),
-            default_value: DefaultValue::Required,
-            description: "A filled 2D region to embed and thicken.  A sequence of Vec2 points, a sequence of Vec2 sequences (outer + holes via subpath nesting), or a path.  Holes drilled through the plate come straight from subpath nesting, exactly like `tessellate_path`."
-          },
-          ArgDef {
             name: "embed",
             interned_name: Sym(0),
             valid_types: argtype_flags!(ArgType::Callable),
@@ -11912,6 +11905,13 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
             valid_types: argtype_flags!(ArgType::Numeric, ArgType::Callable),
             default_value: DefaultValue::Required,
             description: "How far to thicken the embedded surface into a closed solid, offset along the per-vertex embedded normal.  A number for uniform thickness, or a callable for per-vertex thickness (like `extrude_along_normals`): `|pos: vec3|: num` or `|pos: vec3, uv: vec2|: num` — the 2-arg form also receives the pre-embed 2D domain coordinate, so thickness can be authored in path space without inverting `embed`."
+          },
+          ArgDef {
+            name: "path",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sequence, ArgType::Path),
+            default_value: DefaultValue::Required,
+            description: "A filled 2D region to embed and thicken.  A sequence of Vec2 points, a sequence of Vec2 sequences (outer + holes via subpath nesting), or a path.  Holes drilled through the plate come straight from subpath nesting, exactly like `tessellate_path`."
           },
           ArgDef {
             name: "flipped",

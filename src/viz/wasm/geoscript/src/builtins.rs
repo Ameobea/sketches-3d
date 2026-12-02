@@ -3189,13 +3189,13 @@ fn embed_path_impl(
 
   match def_ix {
     0 => {
-      let path_val = arg_refs[0].resolve(args, kwargs).clone();
-      let embed_cb = arg_refs[1]
+      let embed_cb = arg_refs[0]
         .resolve(args, kwargs)
         .as_callable()
         .unwrap()
         .clone();
-      let thickness_val = arg_refs[2].resolve(args, kwargs).clone();
+      let thickness_val = arg_refs[1].resolve(args, kwargs).clone();
+      let path_val = arg_refs[2].resolve(args, kwargs).clone();
       let flipped = arg_refs[3].resolve(args, kwargs).as_bool().unwrap();
       let tolerance: Option<f32> = match arg_refs[4].resolve(args, kwargs) {
         Value::Nil => None,

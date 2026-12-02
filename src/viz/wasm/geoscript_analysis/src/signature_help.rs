@@ -357,6 +357,19 @@ my_mesh | translate(‸)"#,
   }
 
   #[test]
+  fn piped_path_leaves_embed_path_callbacks_positional() {
+    let h =
+      help("p = path() | move(0, 0) | line(1, 0) | line(1, 1) | close\np | embed_path(‸)").unwrap();
+    assert_eq!(active(&h), Some("embed"));
+    let h = help(
+      "p = path() | move(0, 0) | line(1, 0) | line(1, 1) | close\np | embed_path(|uv: vec2|: vec3 \
+       v3(uv.x, 0, uv.y), ‸)",
+    )
+    .unwrap();
+    assert_eq!(active(&h), Some("thickness"));
+  }
+
+  #[test]
   fn kwargs_anywhere_in_the_call_follow_runtime_binding_order() {
     let h = help(r#"box() | translate(‸1, x=0, z=0)"#).unwrap();
     assert_eq!(active(&h), Some("y"));

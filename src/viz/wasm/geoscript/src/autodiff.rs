@@ -359,12 +359,18 @@ impl<'a> DerivCtx<'a> {
           )),
         }
       }
-      Expr::StaticFieldAccess { lhs, field, loc } => {
+      Expr::StaticFieldAccess {
+        lhs,
+        field,
+        loc,
+        field_loc,
+      } => {
         let (lp, lt) = self.diff_expr(lhs)?;
         let primal = Expr::StaticFieldAccess {
           lhs: Box::new(lp.clone()),
           field: field.clone(),
           loc: *loc,
+          field_loc: *field_loc,
         };
         let primal_atom = self.tape_primal(primal, *loc);
         let tangent = match lt {
@@ -380,8 +386,10 @@ impl<'a> DerivCtx<'a> {
             }
             Tangent::Expr(Expr::StaticFieldAccess {
               lhs: Box::new(e),
-              field: field.clone(),
+              // constant components have a zero tangent
+              field: field.replace('1', "0"),
               loc: *loc,
+              field_loc: *field_loc,
             })
           }
         };
@@ -694,10 +702,16 @@ impl<'a> DerivCtx<'a> {
         expr: Box::new(self.subst_primal(inner)?),
         loc: *loc,
       },
-      Expr::StaticFieldAccess { lhs, field, loc } => Expr::StaticFieldAccess {
+      Expr::StaticFieldAccess {
+        lhs,
+        field,
+        loc,
+        field_loc,
+      } => Expr::StaticFieldAccess {
         lhs: Box::new(self.subst_primal(lhs)?),
         field: field.clone(),
         loc: *loc,
+        field_loc: *field_loc,
       },
       Expr::FieldAccess {
         lhs,
@@ -2158,6 +2172,19 @@ du = make(2.0)
       Vec3::new(2., 0., 0.),
       1e-5,
       "dynamic deriv",
+    );
+  }
+
+  #[test]
+  fn test_constant_swizzle_components_have_zero_tangent() {
+    let src = "du = deriv(|p: vec2|: vec3 { (p * 2).x1y }, vec2(1, 0))";
+    let ctx = parse_and_eval_program(src).unwrap();
+    let du = ctx.get_global("du").unwrap();
+    assert_close_v3(
+      call_v3(&ctx, &du, Vec2::new(0.4, -0.9)),
+      Vec3::new(2., 0., 0.),
+      1e-5,
+      "const swizzle deriv",
     );
   }
 

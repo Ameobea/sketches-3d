@@ -504,10 +504,14 @@ impl<'a> AnalysisWalker<'a> {
         op, expr: inner, ..
       } => {
         let arg_ty = self.walk_expr(inner);
-        let Some(arg_concrete) = arg_ty.as_single_arg_type() else {
+        let Some(entry_ix) = get_builtin_fn_sig_entry_ix(op.get_builtin_fn_name()) else {
           return AbstractType::Unknown;
         };
-        let Some(entry_ix) = get_builtin_fn_sig_entry_ix(op.get_builtin_fn_name()) else {
+        if !op_can_match(entry_ix, &[&arg_ty]) {
+          let message = format!("operator is not defined for `{}`", show_ty(&arg_ty));
+          self.push_error(expr.loc(), 1, message);
+        }
+        let Some(arg_concrete) = arg_ty.as_single_arg_type() else {
           return AbstractType::Unknown;
         };
         match match_unop_by_arg_types(entry_ix, arg_concrete) {
@@ -522,13 +526,22 @@ impl<'a> AnalysisWalker<'a> {
         }
         AbstractType::Concrete(ArgType::Sequence)
       }
-      Expr::StaticFieldAccess { lhs, field, .. } => {
+      Expr::StaticFieldAccess {
+        lhs,
+        field,
+        field_loc,
+        ..
+      } => {
         let lhs_ty = self.walk_expr(lhs);
         let Some(lhs_c) = lhs_ty.as_single_arg_type() else {
           return AbstractType::Unknown;
         };
-        infer_static_field_access_ty(lhs_c, field)
-          .map(AbstractType::Concrete)
+        let ty = infer_static_field_access_ty(lhs_c, field);
+        if ty.is_none() && !matches!(lhs_c, ArgType::Map | ArgType::Any) {
+          let message = format!("no field `{field}` on type `{}`", lhs_c.as_str());
+          self.push_error(*field_loc, field.len() as u32, message);
+        }
+        ty.map(AbstractType::Concrete)
           .unwrap_or(AbstractType::Unknown)
       }
       Expr::FieldAccess {
@@ -537,6 +550,9 @@ impl<'a> AnalysisWalker<'a> {
         let lhs_ty = self.walk_expr(lhs);
         let field_ty = self.walk_expr(field);
         let field2_ty = field2.as_ref().map(|f2| self.walk_expr(f2));
+        if let Some(message) = invalid_index(&lhs_ty, field, field2.is_some()) {
+          self.push_error(field.loc(), 1, message);
+        }
         let (Some(lhs_c), Some(field_c)) =
           (lhs_ty.as_single_arg_type(), field_ty.as_single_arg_type())
         else {
@@ -751,11 +767,14 @@ impl<'a> AnalysisWalker<'a> {
     let Some(name) = op.get_builtin_fn_name() else {
       return AbstractType::Unknown;
     };
-    let (Some(lhs_c), Some(rhs_c)) = (lhs_ty.as_single_arg_type(), rhs_ty.as_single_arg_type())
-    else {
+    let Some(entry_ix) = get_builtin_fn_sig_entry_ix(name) else {
       return AbstractType::Unknown;
     };
-    let Some(entry_ix) = get_builtin_fn_sig_entry_ix(name) else {
+    if !op_can_match(entry_ix, &[&lhs_ty, &rhs_ty]) {
+      self.push_op_error(lhs.loc(), rhs.loc(), &lhs_ty, &rhs_ty);
+    }
+    let (Some(lhs_c), Some(rhs_c)) = (lhs_ty.as_single_arg_type(), rhs_ty.as_single_arg_type())
+    else {
       return AbstractType::Unknown;
     };
     match match_binop_by_arg_types(entry_ix, lhs_c, rhs_c) {
@@ -772,6 +791,48 @@ impl<'a> AnalysisWalker<'a> {
       .unwrap_or(AbstractType::Unknown)
   }
 
+  fn push_error(&mut self, loc: SourceLoc, width: u32, message: String) {
+    let (line, col) = self.ctx.resolve_loc(loc);
+    if (line, col) != (0, 0) {
+      self.diagnostics.push(AnalysisDiagnostic {
+        start_line: line,
+        start_col: col,
+        end_line: line,
+        end_col: col + width.max(1),
+        severity: DiagnosticSeverity::Error,
+        message,
+      });
+    }
+  }
+
+  /// Binary ops carry no operator location, so the span runs from the lhs start through the
+  /// first char of the rhs.
+  fn push_op_error(
+    &mut self,
+    lhs_loc: SourceLoc,
+    rhs_loc: SourceLoc,
+    lhs_ty: &AbstractType,
+    rhs_ty: &AbstractType,
+  ) {
+    let (start_line, start_col) = self.ctx.resolve_loc(lhs_loc);
+    let (end_line, end_col) = self.ctx.resolve_loc(rhs_loc);
+    if (start_line, start_col) == (0, 0) || (end_line, end_col) < (start_line, start_col) {
+      return;
+    }
+    self.diagnostics.push(AnalysisDiagnostic {
+      start_line,
+      start_col,
+      end_line,
+      end_col: end_col + 1,
+      severity: DiagnosticSeverity::Error,
+      message: format!(
+        "operator is not defined for `{}` and `{}`",
+        show_ty(lhs_ty),
+        show_ty(rhs_ty)
+      ),
+    });
+  }
+
   fn record_call_resolution(
     &mut self,
     resolution: CallResolution,
@@ -779,17 +840,7 @@ impl<'a> AnalysisWalker<'a> {
     width: u32,
   ) -> (AbstractType, Option<usize>) {
     if let Some(message) = resolution.error {
-      let (line, col) = self.ctx.resolve_loc(loc);
-      if (line, col) != (0, 0) {
-        self.diagnostics.push(AnalysisDiagnostic {
-          start_line: line,
-          start_col: col,
-          end_line: line,
-          end_col: col + width.max(1),
-          severity: DiagnosticSeverity::Error,
-          message,
-        });
-      }
+      self.push_error(loc, width, message);
     }
     (resolution.return_ty, resolution.matched_signature)
   }
@@ -937,5 +988,66 @@ impl<'a> AnalysisWalker<'a> {
         bad_ty
       ),
     });
+  }
+}
+
+fn show_ty(ty: &AbstractType) -> String {
+  ty.display_str().unwrap_or_else(|| "?".to_owned())
+}
+
+/// Whether any signature of an operator's builtin could accept operands of these types.
+fn op_can_match(entry_ix: usize, operands: &[&AbstractType]) -> bool {
+  fn_sigs().entries[entry_ix].1.signatures.iter().any(|sig| {
+    operands
+      .iter()
+      .zip(sig.arg_defs)
+      .all(|(ty, def)| ty.possible_type_flags() & def.valid_types != 0)
+  })
+}
+
+/// Mirrors the failure cases of `EvalCtx::eval_field_access` that are decidable from types.
+fn invalid_index(lhs_ty: &AbstractType, field: &Expr, comma: bool) -> Option<String> {
+  const INDEXABLE: &[ArgType] = &[
+    ArgType::Vec2,
+    ArgType::Vec3,
+    ArgType::Vec4,
+    ArgType::Map,
+    ArgType::Sequence,
+    ArgType::Texture,
+  ];
+  let flags = lhs_ty.possible_type_flags();
+  if INDEXABLE.iter().all(|t| flags & t.as_bitflags() == 0) {
+    return Some(format!("type `{}` can't be indexed", show_ty(lhs_ty)));
+  }
+  if comma {
+    return (flags & ArgType::Texture.as_bitflags() == 0).then(|| {
+      format!(
+        "comma indexing `[a, b]` is only supported for textures; found `{}`",
+        show_ty(lhs_ty)
+      )
+    });
+  }
+  let lhs_c = lhs_ty.as_single_arg_type()?;
+  let arity = match lhs_c {
+    ArgType::Vec2 => 2,
+    ArgType::Vec3 => 3,
+    ArgType::Vec4 => 4,
+    ArgType::Texture => 0,
+    _ => return None,
+  };
+  match field {
+    Expr::Literal {
+      value: Value::String(s),
+      ..
+    } if infer_static_field_access_ty(lhs_c, s).is_none() => {
+      Some(format!("no field `{s}` on type `{}`", lhs_c.as_str()))
+    }
+    Expr::Literal {
+      value: Value::Int(i),
+      ..
+    } if arity != 0 && !(0..arity).contains(i) => {
+      Some(format!("index {i} out of bounds for `{}`", lhs_c.as_str()))
+    }
+    _ => None,
   }
 }
