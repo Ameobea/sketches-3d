@@ -1258,6 +1258,7 @@ fn emboss_solid(
     false,
     true,
     None,
+    &mut Default::default(),
   )?;
   let keep = |m: &mut LinkedMesh<()>, keep: &dyn Fn(&LinkedMesh<()>, [VertexKey; 3]) -> bool| {
     let drop: Vec<_> = m
@@ -1345,6 +1346,7 @@ fn emboss_solid(
       false,
       false,
       None,
+      &mut Default::default(),
     )?;
   }
   if !transformed {

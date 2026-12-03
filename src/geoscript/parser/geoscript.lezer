@@ -32,9 +32,10 @@ topLevelStatement {
 ImportStatement { Import MapDestructure From StringLiteral ";"? }
 ExportStatement { Export Identifier TypeHint? "=" Expr ";"? }
 
-DestructureElem { Identifier | ArrayDestructure | MapDestructure }
+DestructureDefault { Identifier ~maybedefault "=" Expr }
+DestructureElem { DestructureDefault | Identifier | ArrayDestructure | MapDestructure }
 MapDestructureKV { Identifier ":" DestructureElem }
-MapDestructureElem { MapDestructureKV | Identifier }
+MapDestructureElem { MapDestructureKV | DestructureDefault | Identifier }
 ArrayDestructure { "[" (DestructureElem ~maybedestructure ("," DestructureElem?)*)? "]" }
 MapDestructure { "{" (MapDestructureElem ~maybedestructure ("," MapDestructureElem?)*)? "}" }
 
@@ -46,7 +47,7 @@ statement {
   AssignmentStatement { Identifier TypeHint? "=" Expr ";"? }
 }
 
-TypeHint { ":" Identifier }
+TypeHint { ":" Identifier ~maybedefault }
 
 UnaryOp { "+" | "-" | "!" }
 

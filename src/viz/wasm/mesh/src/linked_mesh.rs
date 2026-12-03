@@ -120,6 +120,12 @@ fn swap_retain_sv<T: smallvec::Array>(
 }
 
 impl<T> Face<T> {
+  /// Reverses the winding, keeping `edges[i]` the edge leaving `vertices[i]`.
+  pub fn flip_winding(&mut self) {
+    self.vertices.swap(0, 2);
+    self.edges.swap(0, 1);
+  }
+
   pub fn vertex_positions(&self, verts: &SlotMap<VertexKey, Vertex>) -> [Vec3; 3] {
     [
       verts[self.vertices[0]].position,
@@ -3202,8 +3208,7 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
 
       // Flip the winding order and vertex normals of all faces in this component
       for &face_key in &component {
-        let face = &mut self.faces[face_key];
-        face.vertices.swap(0, 2);
+        self.faces[face_key].flip_winding();
       }
 
       for vtx_key in uniq_vtx_keys {
@@ -3306,6 +3311,9 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
         let mut f: ArrayVec<VertexKey, 4> = ArrayVec::new();
         let mut b: ArrayVec<VertexKey, 4> = ArrayVec::new();
         let face_verts = self.faces[face_key].vertices;
+        // (ends, vertex splitting it, sharp, displacement normal) of the face's edges, which
+        // removing the face may drop
+        let mut edge_data: ArrayVec<_, 3> = ArrayVec::new();
 
         for i in 0..3 {
           let j = (i + 1) % 3;
@@ -3321,6 +3329,8 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
             b.push(vi_key);
           }
 
+          let old_edge = self.faces[face_key].edges[i];
+          let mut split_by = None;
           if (ti | tj) == PolygonClass::Spanning {
             let edge_key = sort_edge(vi_key, vj_key);
             let new_v_key = if let Some(&key) = created_vertices.get(&edge_key) {
@@ -3348,7 +3358,14 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
 
             f.push(new_v_key);
             b.push(new_v_key);
+            split_by = Some(new_v_key);
           }
+          edge_data.push((
+            [vi_key, vj_key],
+            split_by,
+            self.edges[old_edge].sharp,
+            self.edge_displacement_normals.get(old_edge).copied(),
+          ));
         }
 
         self.remove_face(face_key);
@@ -3364,6 +3381,22 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
           self.add_face::<false>([b[0], b[1], b[2]], Default::default());
           if b.len() == 4 {
             self.add_face::<false>([b[0], b[2], b[3]], Default::default());
+          }
+        }
+
+        for ([vi, vj], split_by, sharp, normal) in edge_data {
+          let pieces: ArrayVec<_, 2> = match split_by {
+            Some(m) => [[vi, m], [m, vj]].into_iter().collect(),
+            None => [[vi, vj]].into_iter().collect(),
+          };
+          for piece in pieces {
+            let Some(ek) = self.get_edge_key(piece) else {
+              continue;
+            };
+            self.edges[ek].sharp |= sharp;
+            if let Some(n) = normal {
+              self.edge_displacement_normals.insert(ek, n);
+            }
           }
         }
       }
@@ -3977,7 +4010,7 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
   /// displacement normals accordingly.
   pub fn flip_normals(&mut self) {
     for face in self.faces.values_mut() {
-      face.vertices.swap(0, 2);
+      face.flip_winding();
     }
 
     for n in self.shading_normals.values_mut() {
@@ -4032,7 +4065,7 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
 
     if linear.determinant() < 0. {
       for face in self.faces.values_mut() {
-        face.vertices.swap(0, 2);
+        face.flip_winding();
       }
       for ch in self.vertex_channels.values_mut() {
         ch.store.flip_all(ch.flip);
@@ -4094,7 +4127,14 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
           nk
         })
       });
-      self.add_face::<false>(verts, face.data.clone());
+      let new_face = self.add_face::<false>(verts, face.data.clone());
+      let new_edges = self.faces[new_face].edges;
+      for (&ek, nk) in face.edges.iter().zip(new_edges) {
+        self.edges[nk].sharp |= other.edges[ek].sharp;
+        if let Some(n) = other.edge_displacement_normals.get(ek) {
+          self.edge_displacement_normals.insert(nk, *n);
+        }
+      }
     }
     for (name, ch) in self.vertex_channels.iter_mut() {
       let src = other.vertex_channels.get(name);

@@ -55,13 +55,12 @@ fn extrude_with_offsets(
       new_vtx_keys[i] = new_vtx_key;
     }
 
-    if along_normal {
-      mesh.add_face::<false>(new_vtx_keys, ());
-      mesh.faces[face_key].vertices.reverse();
-    } else {
-      new_vtx_keys.reverse();
-      mesh.add_face::<false>(new_vtx_keys, ());
+    let sharp = mesh.faces[face_key].edges.map(|e| mesh.edges[e].sharp);
+    let new_face = mesh.add_face::<false>(new_vtx_keys, ());
+    for (e, sharp) in mesh.faces[new_face].edges.into_iter().zip(sharp) {
+      mesh.edges[e].sharp |= sharp;
     }
+    mesh.faces[if along_normal { face_key } else { new_face }].flip_winding();
   }
 
   // Wall winding follows the (possibly flipped) original faces.
@@ -266,5 +265,24 @@ fn extrude_against_normal_faces_outward() {
     let mut m = quad();
     extrude_along_normals(&mut m, |_, _| Ok(dz * 0.5)).unwrap();
     assert!((signed_volume(&m) - 0.5).abs() < 1e-5, "normals dz={dz}");
+  }
+}
+
+#[test]
+fn extruded_layer_keeps_sharp_edges() {
+  let verts = &[0., 0., 0., 1., 0., 0., 1., 1., 0., 0., 1., 0.];
+  for dz in [1., -1.] {
+    let mut m = LinkedMesh::from_raw_indexed(verts, &[0u32, 1, 2, 0, 2, 3], None, None);
+    let diagonal = m.edges.values_mut().find(|e| e.faces.len() == 2).unwrap();
+    diagonal.sharp = true;
+    extrude(&mut m, |_, _| Ok(Vec3::new(0., 0., dz))).unwrap();
+    let mut zs: Vec<_> = m
+      .edges
+      .values()
+      .filter(|e| e.sharp)
+      .map(|e| e.vertices.map(|v| m.vertices[v].position.z))
+      .collect();
+    zs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    assert_eq!(zs, [[dz.min(0.); 2], [dz.max(0.); 2]], "dz={dz}");
   }
 }

@@ -75,6 +75,15 @@ const CASES: Case[] = [
   { src: '{ 1 }\n[1, 2, 3]', expected: { ok: 2 } },
   { src: 'x = { 1 }\n[1, 2, 3]', expected: { ok: 2 } },
   { src: '[1,2,3]\n[4,5,6]', expected: { ok: 2 } },
+  { src: 'f(|x| {\n  h = x ?? 2\n  [p, b] = g(h)\n})', expected: { ok: 1 } },
+  { src: 'f(a\n[0])', expected: { err: true } },
+  // Destructure defaults
+  { src: 'f = |[a, b = 1], {c = 2, d: e = 3 + 4}| a', expected: { ok: 1 } },
+  { src: '{ [a, b = 1] = x }', expected: { ok: 1 } },
+  { src: '{ {a = 1, b: c = [2]} = m }', expected: { ok: 1 } },
+  { src: '{ a = 1 }', expected: { ok: 1 } },
+  { src: '{ a: int = 1 }', expected: { ok: 1 } },
+  { src: '[a = 1]', expected: { err: true } },
   // Function calls — tight rule already in place
   { src: 'foo()', expected: { ok: 1 } },
   { src: 'foo ()', expected: { err: true }, lezerOnlyOk: 1 },

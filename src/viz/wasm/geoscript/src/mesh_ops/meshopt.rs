@@ -145,6 +145,7 @@ fn rebuild(
     source.transform,
   );
   out.flags = source.flags;
+  super::sharp_edges::carry_sharp_chains(source, &mut out);
   for (name, channel) in &source.vertex_channels {
     let mut dst = channel.empty_like();
     for (i, &key) in kept.iter().enumerate() {

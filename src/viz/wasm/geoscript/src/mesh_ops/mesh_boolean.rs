@@ -14,6 +14,8 @@ use smallvec::SmallVec;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::wasm_bindgen;
 
+#[cfg(target_arch = "wasm32")]
+use super::sharp_edges::SharpEdges;
 use crate::ErrorStack;
 #[cfg(target_arch = "wasm32")]
 use crate::MeshHandle;
@@ -351,6 +353,15 @@ pub(crate) fn boolean_lanes(
   Ok((union, lanes))
 }
 
+/// The run each output triangle belongs to, indexed by `fkey_ix - 1` of the rebuilt mesh's faces.
+fn face_runs(out: &ManifoldOutput) -> Vec<u32> {
+  let mut runs = vec![u32::MAX; out.indices.len() / 3];
+  for (r, run) in out.runs.iter().enumerate() {
+    runs[run.start / 3..run.end / 3].fill(r as u32);
+  }
+  runs
+}
+
 /// Rebuilds a `LinkedMesh` from a Manifold output: xyz + one channel per layout entry, per-run
 /// fixups (direction channels rotate by the run's transform, backside and mirrored runs flip),
 /// then seam handling. Runs stand for operands: instances of one mesh share an original id but
@@ -484,10 +495,7 @@ pub fn manifold_output_to_mesh(
   // however shallowly the surfaces meet. Left to the auto-smooth threshold, the shallow stretches
   // of such a curve blend, and the borrowed normals smear along whatever long faces touch it.
   const MIN_CUT_CREASE: f32 = 0.05;
-  let mut orig_of_face = vec![u32::MAX; indices.len() / 3];
-  for (r, run) in out.runs.iter().enumerate() {
-    orig_of_face[run.start / 3..run.end / 3].fill(r as u32);
-  }
+  let orig_of_face = face_runs(out);
   let face_orig = |f: FaceKey| orig_of_face[fkey_ix(&f) as usize - 1];
   let cuts: Vec<EdgeKey> = mesh
     .edges
@@ -514,6 +522,9 @@ pub fn manifold_output_to_mesh(
   mesh
 }
 
+/// Output edges that are pieces of a sharp edge of either operand, or of one already in `sharp`,
+/// stay sharp if that operand still owns both sides. `sharp` collects the operands' so a fold's
+/// `handle_only` steps hand them on to the step that builds the mesh.
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn apply_mesh_boolean_op(
   a: &MeshHandle,
@@ -522,6 +533,7 @@ pub(crate) fn apply_mesh_boolean_op(
   handle_only: bool,
   split_seams: bool,
   tag: Option<&OperandTag>,
+  sharp: &mut SharpEdges,
 ) -> Result<MeshHandle, ErrorStack> {
   use std::cell::RefCell;
 
@@ -554,10 +566,20 @@ pub(crate) fn apply_mesh_boolean_op(
   );
 
   let out = decode_manifold_output(&encoded_output);
+  for m in [a, b] {
+    sharp.add(&m.mesh, &m.transform);
+  }
   let mesh = if handle_only {
     LinkedMesh::new(0, 0, None)
   } else {
-    manifold_output_to_mesh(&out, &union, split_seams)
+    let mut mesh = manifold_output_to_mesh(&out, &union, split_seams);
+    // Where the other operand took over one side, whether a crease is left is the cut rule's call.
+    let runs = face_runs(&out);
+    sharp.carry_where(&mut mesh, |e| {
+      let run = |f: &FaceKey| runs[fkey_ix(f) as usize - 1];
+      e.faces.windows(2).all(|w| run(&w[0]) == run(&w[1]))
+    });
+    mesh
   };
   Ok(MeshHandle {
     mesh: Rc::new(mesh),
@@ -593,7 +615,15 @@ pub(crate) fn eval_mesh_boolean(
         a: Some(0.),
         b: 1.,
       });
-      let out_mesh = apply_mesh_boolean_op(&*a, &*b, op, false, split_seams, tag.as_ref())?;
+      let out_mesh = apply_mesh_boolean_op(
+        &*a,
+        &*b,
+        op,
+        false,
+        split_seams,
+        tag.as_ref(),
+        &mut Default::default(),
+      )?;
       return Ok(Value::Mesh(Rc::new(out_mesh)));
     }
     1 => {
@@ -620,6 +650,7 @@ pub(crate) fn eval_mesh_boolean(
     })?
     .clone(true, true, true);
 
+  let mut sharp = SharpEdges::default();
   let mut meshes_iter = meshes_iter.enumerate().peekable();
   while let Some((i, res)) = meshes_iter.next() {
     let mesh = res
@@ -632,7 +663,15 @@ pub(crate) fn eval_mesh_boolean(
         a: (i == 0).then_some(0.),
         b: (i + 1) as f32,
       });
-      acc = apply_mesh_boolean_op(&acc, &mesh, op, handle_only, split_seams, tag.as_ref())?;
+      acc = apply_mesh_boolean_op(
+        &acc,
+        &mesh,
+        op,
+        handle_only,
+        split_seams,
+        tag.as_ref(),
+        &mut sharp,
+      )?;
     } else {
       return Err(ErrorStack::new(
         "Non-mesh value produced in sequence passed to boolean op",

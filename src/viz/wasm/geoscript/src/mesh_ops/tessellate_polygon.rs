@@ -1801,7 +1801,7 @@ pub fn tessellate_2d_paths_embedded_two_caps(
   let top_faces: FxHashSet<FaceKey> = mesh_top.faces.keys().collect();
   let mut mesh = mesh_top;
   for &fk in &top_faces {
-    mesh.faces[fk].vertices.swap(0, 2);
+    mesh.faces[fk].flip_winding();
   }
   let off_vkeys: Vec<VertexKey> = (0..off_uvs.len())
     .map(|j| {

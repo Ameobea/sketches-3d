@@ -356,20 +356,33 @@ fn cgal_result(src: &MeshHandle) -> Result<MeshHandle, ErrorStack> {
   )
 }
 
+#[cfg(target_arch = "wasm32")]
+fn carry_split_sharp_edges(src: &MeshHandle) -> impl FnOnce(&mut LinkedMesh<()>) + '_ {
+  |out| {
+    let mut sharp = super::sharp_edges::SharpEdges::default();
+    sharp.add(&src.mesh, &Mat4::identity());
+    sharp.carry(out)
+  }
+}
+
 /// Samples `src`'s attributes back onto remesher output `out` per face corner.
 #[cfg(target_arch = "wasm32")]
 fn with_corner_attrs(
   src: &MeshHandle,
   mut out: MeshHandle,
   sharp_angle_degrees: f32,
+  mark_sharp: impl FnOnce(&mut LinkedMesh<()>),
 ) -> Result<MeshHandle, ErrorStack> {
-  if !src.mesh.vertex_channels.is_empty() {
+  if src.mesh.vertex_channels.is_empty() {
+    mark_sharp(Rc::make_mut(&mut out.mesh));
+  } else {
     let raw = Rc::try_unwrap(out.mesh).ok().unwrap();
     out.mesh = Rc::new(super::attr_remesh::transfer_corner_attrs(
       src,
       raw,
       &out.transform,
       sharp_angle_degrees.to_radians(),
+      mark_sharp,
     ));
     out.manifold_handle = Rc::new(crate::ManifoldHandle::new_empty());
   }
@@ -434,7 +447,8 @@ fn simplify_manifold(mesh: &MeshHandle, tolerance: f32) -> Result<MeshHandle, Er
 
   let layout = mesh.manifold_handle.layout();
   let out = crate::mesh_ops::mesh_boolean::decode_manifold_output(&encoded_output);
-  let out_mesh = crate::mesh_ops::mesh_boolean::manifold_output_to_mesh(&out, &layout, false);
+  let mut out_mesh = crate::mesh_ops::mesh_boolean::manifold_output_to_mesh(&out, &layout, false);
+  super::sharp_edges::carry_sharp_chains(&mesh.mesh, &mut out_mesh);
   Ok(MeshHandle {
     mesh: Rc::new(out_mesh),
     transform: mesh.transform,
@@ -528,12 +542,15 @@ pub fn split_mesh_by_plane(
     plane_offset,
   );
 
+  let mut sharp = super::sharp_edges::SharpEdges::default();
+  sharp.add(&mesh.mesh, &mesh.transform);
   let half = |ix: usize| {
     let encoded = get_split_output(ix);
     let out = crate::mesh_ops::mesh_boolean::decode_manifold_output(&encoded);
     // With normals to keep, the cap stays unwelded from the surface it cuts: its vertices need
     // the cap's own.
     let mut m = crate::mesh_ops::mesh_boolean::manifold_output_to_mesh(&out, &layout, authored);
+    sharp.carry(&mut m);
     let mut manifold_handle = ManifoldHandle::with_layout(out.handle, layout.clone());
     if let Some(ch) = m.vertex_channels.remove(NORMALS) {
       // that handle's layout carries the normals lane, which this mesh no longer has
@@ -734,6 +751,7 @@ pub fn remesh_planar_patches(
     mesh,
     read_cgal_output_mesh(mesh.transform, mesh.material.clone())?,
     sharp_angle_degrees,
+    |out| super::sharp_edges::carry_sharp_chains(&mesh.mesh, out),
   )
 }
 
@@ -777,6 +795,7 @@ pub fn isotropic_remesh(
     mesh,
     read_cgal_output_mesh(mesh.transform, mesh.material.clone())?,
     shading_sharp_angle_degrees,
+    carry_split_sharp_edges(mesh),
   )
 }
 
@@ -817,7 +836,12 @@ pub fn delaunay_remesh(
   let mut out = read_cgal_output_mesh(mesh.transform, mesh.material.clone())?;
   // Delaunay remeshing sometimes flips components (only manifold ones can be re-oriented).
   Rc::make_mut(&mut out.mesh).orient_connected_components_outward();
-  with_corner_attrs(mesh, out, shading_sharp_angle_degrees)
+  with_corner_attrs(
+    mesh,
+    out,
+    shading_sharp_angle_degrees,
+    carry_split_sharp_edges(mesh),
+  )
 }
 
 #[cfg(not(target_arch = "wasm32"))]

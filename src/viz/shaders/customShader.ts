@@ -113,8 +113,9 @@ vec4 sampleStackLod0(sampler2DArray s, vec2 uv, float t) {
 // texture uses a NEAREST filter): hold the sample at its texel center and ramp to the neighbor across one
 // screen pixel at each texel edge. The ramp spans the whole texel as it nears 1px, so this fades into the
 // hardware's own trilinear/anisotropic result with no seam; the unwarped gradients passed to textureGrad
-// keep its LOD and taps. `hardEdges` (normal maps) fades the ramp out between 1px and 2px texels: a normal
-// blended across a texel edge sweeps through the specular highlight, which reads as a bright seam around each texel.
+// keep its LOD and taps. `hardEdges` (normal, roughness, metalness maps) fades the ramp out between 1px and
+// 2px texels: shading is non-linear in these, so a value blended across a texel edge can shade brighter than
+// either texel and reads as a bright seam.
 const SHARP_SAMPLER_GLSL = /* glsl */ `
 vec2 sharpUv(vec2 uv, vec2 res, vec2 dx, vec2 dy, float hardEdges) {
   vec2 t = uv * res;
@@ -951,13 +952,13 @@ export const buildCustomShaderArgs = (
   const sharp = sharpQuality && Object.values(slotTextures).some(linearMag);
   const gradArgs = (g?: SampleGrad) => (g ? `, ${g.res}, ${g.dx}, ${g.dy}` : '');
   const hardArg = (hard: boolean) => (hard ? ', 1.' : ', 0.');
-  const isNormalSlot = (sampler: string) => sampler.endsWith('ormalMap');
+  const hardEdgeSlot = (sampler: string) => /(ormalMap|roughnessMap|metalnessMap)$/.test(sampler);
   const sample2D = (
     sampler: string,
     uv: string,
     on = sharpSlot(sampler),
     grad?: SampleGrad,
-    hardEdges = isNormalSlot(sampler)
+    hardEdges = hardEdgeSlot(sampler)
   ) =>
     on
       ? `sampleSharp(${sampler}, ${uv}${gradArgs(grad)}${hardArg(hardEdges)})`
@@ -967,7 +968,7 @@ export const buildCustomShaderArgs = (
     uv: string,
     on = sharpSlot(sampler),
     grad?: SampleGrad,
-    hardEdges = isNormalSlot(sampler)
+    hardEdges = hardEdgeSlot(sampler)
   ) =>
     on
       ? `sampleStackSharp(${sampler}, ${uv}, _stackT${gradArgs(grad)}${hardArg(hardEdges)})`
@@ -1213,6 +1214,7 @@ export const buildCustomShaderArgs = (
   const needNormalMapMean = !!normalMap && meanConsumersActive;
   const needClearcoatNormalMapMean = !!clearcoatNormalMap && meanConsumersActive;
   const needEmissiveMapMean = !!emissiveMap && meanConsumersActive;
+  const needMetalnessMapMean = !!metalnessMap && meanConsumersActive;
   if (needMapMean) {
     uniforms.mapMeanColor = { value: getTextureMeanColor(map!) };
   }
@@ -1227,6 +1229,9 @@ export const buildCustomShaderArgs = (
   }
   if (needEmissiveMapMean) {
     uniforms.emissiveMapMeanColor = { value: getTextureMeanColor(emissiveMap!) };
+  }
+  if (needMetalnessMapMean) {
+    uniforms.metalnessMapMeanColor = { value: getTextureMeanColor(metalnessMap!) };
   }
 
   const triplanarPosSym = pom ? 'triplanarSamplePos' : 'vTriplanarPos';
@@ -1246,6 +1251,7 @@ export const buildCustomShaderArgs = (
   const minFeatureWidth = pom?.minFeatureWidth ?? 0;
   // Both 'generated' and 'tangent' resolve a marched UV (`_pomGenUv`) at the hit.
   const mapUvSym = pomGen || pomTangent ? '_pomGenUv' : 'vMapUv';
+  const roughnessUvSym = pomGen || pomTangent ? '_pomGenUv' : 'vRoughnessMapUv';
 
   const usesSceneCtx = !!(
     colorShader ||
@@ -1350,15 +1356,15 @@ export const buildCustomShaderArgs = (
     const inner = (() => {
       if (useTriplanarMapping && roughnessMap) {
         return /* glsl */ `
-          vec3 texelRoughness = ${triplanarFn('triplanarTexture', stackRoughnessMap)}(roughnessMap, ${triplanarPosSym}, vec2(uvTransform[0][0], uvTransform[1][1]), ${triplanarNormalSym}, roughnessMapMeanColor).xyz;
+          vec3 texelRoughness = ${triplanarFn('triplanarTextureHard', stackRoughnessMap)}(roughnessMap, ${triplanarPosSym}, vec2(uvTransform[0][0], uvTransform[1][1]), ${triplanarNormalSym}, roughnessMapMeanColor).xyz;
         `;
       }
 
       if (tileBreaking && roughnessMap)
-        return /* glsl */ `vec3 texelRoughness = ${buildTileBreakSampleExpr('roughnessMap', mapUvSym, tileBreaking)}.xyz;`;
+        return /* glsl */ `vec3 texelRoughness = ${buildTileBreakSampleExpr('roughnessMap', roughnessUvSym, tileBreaking)}.xyz;`;
       else
         return /* glsl */ `
-      vec4 texelRoughness = ${stackRoughnessMap ? sampleStk('roughnessMap', mapUvSym) : sample2D('roughnessMap', mapUvSym)};
+      vec4 texelRoughness = ${stackRoughnessMap ? sampleStk('roughnessMap', roughnessUvSym) : sample2D('roughnessMap', roughnessUvSym)};
       `;
     })();
 
@@ -1391,6 +1397,14 @@ export const buildCustomShaderArgs = (
         }
       #endif`;
   };
+
+  const STOCK_METALNESS_SAMPLE = 'texture2D( metalnessMap, vMetalnessMapUv )';
+  const metalnessUv = pomGen || pomTangent ? '_pomGenUv' : 'vMetalnessMapUv';
+  const metalnessSampleExpr = useTriplanarMapping
+    ? `triplanarTextureHard(metalnessMap, ${triplanarPosSym}, vec2(uvTransform[0][0], uvTransform[1][1]), ${triplanarNormalSym}, metalnessMapMeanColor)`
+    : tileBreaking
+      ? buildTileBreakSampleExpr('metalnessMap', metalnessUv, tileBreaking)
+      : sample2D('metalnessMap', metalnessUv);
 
   // Samples with the material's UV scheme (triplanar / tile-breaking / mesh UVs) rather than
   // the stock `emissivemap_fragment` chunk, which only knows `vEmissiveMapUv`.
@@ -1793,6 +1807,9 @@ ${vertexAttrAssigns}
   #if defined(USE_EMISSIVEMAP) && defined(USE_UV)
     vEmissiveMapUv = ( emissiveMapTransform * vec3( vUv, 1 ) ).xy;
   #endif
+  #if defined(USE_TRANSMISSIONMAP)
+    vTransmissionMapUv = vUv;
+  #endif
   #if defined(USE_CLEARCOAT_NORMALMAP)
     vClearcoatNormalMapUv = ( clearcoatNormalMapTransform * vec3( vUv, 1 ) ).xy;
   #endif
@@ -1995,6 +2012,7 @@ ${needRoughnessMapMean ? 'uniform vec4 roughnessMapMeanColor;' : ''}
 ${needNormalMapMean ? 'uniform vec4 normalMapMeanColor;' : ''}
 ${needClearcoatNormalMapMean ? 'uniform vec4 clearcoatNormalMapMeanColor;' : ''}
 ${needEmissiveMapMean ? 'uniform vec4 emissiveMapMeanColor;' : ''}
+${needMetalnessMapMean ? 'uniform vec4 metalnessMapMeanColor;' : ''}
 ${useTriplanarMapping ? 'varying vec3 vTriplanarPos;' : ''}
 ${useTriplanarMapping ? 'varying vec3 vTriplanarNormal;' : ''}
 ${pomTangent ? 'varying vec3 vWorldTangent;' : ''}
@@ -2191,9 +2209,6 @@ void main() {
   #if !defined(USE_UV)
     vec2 vUv = vec2(0.);
   #endif
-  #if !defined(USE_UV) || !defined(USE_MAP)
-    vec2 vMapUv = vec2(0.);
-  #endif
 
   ${
     hasCustomShaderSnippet
@@ -2211,12 +2226,12 @@ void main() {
   }`
       : ''
   }
-  ${usesSceneCtx ? 'SceneCtx ctx = SceneCtx(vMapUv, diffuseColor, distanceToCamera, aaWorldFootprint);' : ''}
+  ${usesSceneCtx ? 'SceneCtx ctx = SceneCtx(vUv, diffuseColor, distanceToCamera, aaWorldFootprint);' : ''}
   ${
     hasStacks
       ? `_stackT = clamp(${
           activeStackIndexShader
-            ? 'getStackIndex(vWorldPos, vObjectNormal, vMapUv, curTimeSeconds, ctx)'
+            ? 'getStackIndex(vWorldPos, vObjectNormal, vUv, curTimeSeconds, ctx)'
             : activeStackIndexAttr
               ? `v_${activeStackIndexAttr}`
               : 'stackIndex'
@@ -2238,7 +2253,7 @@ void main() {
 	#include <alphamap_fragment>
 	#include <alphatest_fragment>
   ${buildRoughnessMapFragment()}
-	${sharpSlot('metalnessMap') ? spliceChunk('metalnessmap_fragment', 'texture2D( metalnessMap, vMetalnessMapUv )', sample2D('metalnessMap', 'vMetalnessMapUv')) : '#include <metalnessmap_fragment>'}
+	${metalnessSampleExpr === STOCK_METALNESS_SAMPLE ? '#include <metalnessmap_fragment>' : spliceChunk('metalnessmap_fragment', STOCK_METALNESS_SAMPLE, metalnessSampleExpr)}
 	#include <normal_fragment_begin>
   ${buildNormalMapFragment()}
   ${

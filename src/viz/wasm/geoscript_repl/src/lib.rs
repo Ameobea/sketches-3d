@@ -96,6 +96,27 @@ impl Default for GeoscriptReplCtx {
   }
 }
 
+/// A join of meshes with and without authored normals carries a partial set, which recomputing
+/// wholesale would throw away: derives the missing ones on their own part instead. Declines if
+/// the two kinds of face share vertices.
+fn complete_partial_normals(mesh: &mut mesh::LinkedMesh<()>, sharp_angle_rads: f32) -> bool {
+  let authored = |v| mesh.shading_normals.contains_key(v);
+  let mixed = |[a, b, c]: [_; 3]| authored(a) != authored(b) || authored(b) != authored(c);
+  if mesh.shading_normals.is_empty() || mesh.faces.values().any(|f| mixed(f.vertices)) {
+    return false;
+  }
+  let mut parts = mesh.extract_face_partitions(2, |f| authored(mesh.faces[f].vertices[0]) as usize);
+  let (mut out, mut plain) = (parts.pop().unwrap(), parts.pop().unwrap());
+  if !plain.has_flag(mesh_flags::NO_WELD) {
+    plain.merge_vertices_by_distance(0.0001);
+  }
+  plain.mark_edge_sharpness(sharp_angle_rads);
+  plain.separate_vertices_and_compute_normals();
+  out.append(&plain, &Mat4::identity());
+  *mesh = out;
+  true
+}
+
 impl GeoscriptReplCtx {
   pub fn convert_rendered_meshes(&mut self) {
     self.output_meshes.clear();
@@ -111,8 +132,14 @@ impl GeoscriptReplCtx {
       // position-coincident verts that must stay distinct, so `rail_sweep`/`compute_uvs` set
       // `NO_WELD`. A complete-normal mesh also skips welding for back-compat (it never
       // re-welds an authored mesh).
-      let complete_normals =
-        !mesh.shading_normals.is_empty() && mesh.shading_normals.len() == mesh.vertices.len();
+      let sharp_angle = self
+        .geo_ctx
+        .sharp_angle_threshold_degrees
+        .borrow()
+        .to_radians();
+      let complete_normals = (!mesh.shading_normals.is_empty()
+        && mesh.shading_normals.len() == mesh.vertices.len())
+        || complete_partial_normals(&mut mesh, sharp_angle);
       let skip_weld = mesh.has_flag(mesh_flags::NO_WELD) || complete_normals;
 
       if !skip_weld {
@@ -122,13 +149,7 @@ impl GeoscriptReplCtx {
         }
       }
       let mut owned_mesh = if !complete_normals {
-        mesh.mark_edge_sharpness(
-          self
-            .geo_ctx
-            .sharp_angle_threshold_degrees
-            .borrow()
-            .to_radians(),
-        );
+        mesh.mark_edge_sharpness(sharp_angle);
         // `mesh` is a throwaway clone, so the consuming finalize's inconsistent topology never
         // escapes.
         mesh.separate_normals_and_finalize(true, false, false)

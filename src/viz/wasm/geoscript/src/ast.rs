@@ -1163,12 +1163,13 @@ fn parse_node(ctx: &EvalCtx, expr: Pair<Rule>) -> Result<Expr, ErrorStack> {
       let end_loc = end_source_loc(ctx, &expr);
       let mut inner = expr.into_inner();
       let args_list = inner.next().unwrap();
+      let mut param_defaults = Vec::new();
       let params = args_list
         .into_inner()
         .map(|p| {
           let mut inner = p.into_inner();
           let arg = inner.next().unwrap();
-          let ident = parse_destructure_pattern(ctx, arg)?;
+          let ident = parse_destructure_pattern(ctx, arg, &mut param_defaults)?;
           let (type_hint, default_val) = if let Some(next) = inner.next() {
             let mut type_hint = None;
             let mut default_val = None;
@@ -1224,16 +1225,7 @@ fn parse_node(ctx: &EvalCtx, expr: Pair<Rule>) -> Result<Expr, ErrorStack> {
 
       let body = match next.as_rule() {
         Rule::bracketed_closure_body => {
-          let stmts = next
-            .into_inner()
-            .filter_map(|stmt| match parse_statement(ctx, stmt) {
-              Ok(Some(stmt)) => Some(Ok(stmt)),
-              Ok(None) => None,
-              Err(err) => Some(Err(err)),
-            })
-            .collect::<Result<Vec<_>, ErrorStack>>()?;
-
-          ClosureBody(stmts)
+          ClosureBody(parse_statements(ctx, next.into_inner(), param_defaults)?)
         }
         _ => unreachable!("Unexpected closure body rule"),
       };
@@ -1502,15 +1494,7 @@ fn parse_block_expr(ctx: &EvalCtx, expr: Pair<Rule>) -> Result<Expr, ErrorStack>
     );
   }
 
-  let statements = expr
-    .into_inner()
-    .map(|stmt| parse_statement(ctx, stmt))
-    .filter_map(|res| match res {
-      Ok(Some(stmt)) => Some(Ok(stmt)),
-      Ok(None) => None,
-      Err(err) => Some(Err(err)),
-    })
-    .collect::<Result<Vec<_>, ErrorStack>>()?;
+  let statements = parse_statements(ctx, expr.into_inner(), Vec::new())?;
 
   Ok(Expr::Block {
     statements,
@@ -1738,9 +1722,46 @@ fn parse_assignment(ctx: &EvalCtx, assignment: Pair<Rule>) -> Result<Statement, 
   })
 }
 
+/// `name = name ?? default` per defaulted pattern leaf, in source order.
+type DestructureDefaults = Vec<Statement>;
+
+fn parse_destructure_default(
+  ctx: &EvalCtx,
+  pair: Pair<Rule>,
+  defaults: &mut DestructureDefaults,
+) -> Result<(Sym, DestructurePattern), ErrorStack> {
+  let mut inner = pair.into_inner();
+  let ident = inner.next().unwrap();
+  let (line, col) = ident.line_col();
+  let (name, loc) = (
+    ctx.interned_symbols.intern(ident.as_str()),
+    ctx.add_source_loc(line, col),
+  );
+  let default = parse_expr(ctx, inner.next().unwrap())?;
+  defaults.push(Statement::Assignment {
+    name,
+    name_loc: loc,
+    expr: Expr::BinOp {
+      op: BinOp::Nullish,
+      lhs: Box::new(Expr::Ident {
+        res: VarRes::Unresolved,
+        name,
+        loc,
+      }),
+      rhs: Box::new(default),
+      pre_resolved_def_ix: None,
+      loc,
+    },
+    type_hint: None,
+    slot: None,
+  });
+  Ok((name, DestructurePattern::Ident(name, loc)))
+}
+
 fn parse_destructure_pattern(
   ctx: &EvalCtx,
   pair: Pair<Rule>,
+  defaults: &mut DestructureDefaults,
 ) -> Result<DestructurePattern, ErrorStack> {
   let (line, col) = pair.line_col();
   match pair.as_rule() {
@@ -1748,8 +1769,9 @@ fn parse_destructure_pattern(
       ctx.interned_symbols.intern(pair.as_str()),
       ctx.add_source_loc(line, col),
     )),
-    Rule::array_destructure => parse_array_destructure(ctx, pair),
-    Rule::map_destructure => parse_map_destructure(ctx, pair),
+    Rule::destructure_default => parse_destructure_default(ctx, pair, defaults).map(|(_, pat)| pat),
+    Rule::array_destructure => parse_array_destructure(ctx, pair, defaults),
+    Rule::map_destructure => parse_map_destructure(ctx, pair, defaults),
     _ => Err(
       ErrorStack::new(format!(
         "Unexpected inner destructure pattern rule: {:?}",
@@ -1763,15 +1785,20 @@ fn parse_destructure_pattern(
 fn parse_array_destructure(
   ctx: &EvalCtx,
   lhs: Pair<Rule>,
+  defaults: &mut DestructureDefaults,
 ) -> Result<DestructurePattern, ErrorStack> {
   let elements = lhs
     .into_inner()
-    .map(|pat| parse_destructure_pattern(ctx, pat))
+    .map(|pat| parse_destructure_pattern(ctx, pat, defaults))
     .collect::<Result<Vec<_>, _>>()?;
   Ok(DestructurePattern::Array(elements))
 }
 
-fn parse_map_destructure(ctx: &EvalCtx, lhs: Pair<Rule>) -> Result<DestructurePattern, ErrorStack> {
+fn parse_map_destructure(
+  ctx: &EvalCtx,
+  lhs: Pair<Rule>,
+  defaults: &mut DestructureDefaults,
+) -> Result<DestructurePattern, ErrorStack> {
   let pat = lhs
     .into_inner()
     .map(|pair| {
@@ -1786,10 +1813,11 @@ fn parse_map_destructure(ctx: &EvalCtx, lhs: Pair<Rule>) -> Result<DestructurePa
           let pat = DestructurePattern::Ident(key, ctx.add_source_loc(line, col));
           Ok((key, pat))
         }
+        Rule::destructure_default => parse_destructure_default(ctx, inner, defaults),
         Rule::map_destructure_kv => {
           let mut inner = inner.into_inner();
           let lhs = inner.next().unwrap();
-          let rhs = parse_destructure_pattern(ctx, inner.next().unwrap())?;
+          let rhs = parse_destructure_pattern(ctx, inner.next().unwrap(), defaults)?;
           Ok((ctx.interned_symbols.intern(lhs.as_str()), rhs))
         }
         _ => unreachable!(
@@ -1802,18 +1830,11 @@ fn parse_map_destructure(ctx: &EvalCtx, lhs: Pair<Rule>) -> Result<DestructurePa
   Ok(DestructurePattern::Map(pat))
 }
 
-fn parse_destructure_lhs(ctx: &EvalCtx, lhs: Pair<Rule>) -> Result<DestructurePattern, ErrorStack> {
-  match lhs.as_rule() {
-    Rule::array_destructure => parse_array_destructure(ctx, lhs),
-    Rule::map_destructure => parse_map_destructure(ctx, lhs),
-    _ => unreachable!("Unexpected destructure pattern rule: {:?}", lhs.as_rule()),
-  }
-}
-
 fn parse_destructure_assignment(
   ctx: &EvalCtx,
   assignment: Pair<Rule>,
-) -> Result<Statement, ErrorStack> {
+  out: &mut Vec<Statement>,
+) -> Result<(), ErrorStack> {
   let (line, col) = assignment.line_col();
   if assignment.as_rule() != Rule::destructure_assignment {
     return Err(
@@ -1827,15 +1848,17 @@ fn parse_destructure_assignment(
   }
 
   let mut inner = assignment.into_inner();
-  let lhs = parse_destructure_lhs(ctx, inner.next().unwrap())?;
-
+  let mut defaults = Vec::new();
+  let lhs = parse_destructure_pattern(ctx, inner.next().unwrap(), &mut defaults)?;
   let rhs = parse_expr(ctx, inner.next().unwrap())?;
 
-  Ok(Statement::DestructureAssignment {
+  out.push(Statement::DestructureAssignment {
     lhs,
     rhs,
     slots: None,
-  })
+  });
+  out.extend(defaults);
+  Ok(())
 }
 
 fn parse_return_statement(ctx: &EvalCtx, return_stmt: Pair<Rule>) -> Result<Statement, ErrorStack> {
@@ -1936,7 +1959,15 @@ fn parse_import_statement(
 ) -> Result<TopLevelStatement, ErrorStack> {
   let mut inner = stmt.into_inner();
   let map_destructure_pair = inner.next().unwrap();
-  let bindings = parse_map_destructure(ctx, map_destructure_pair)?;
+  let (line, col) = map_destructure_pair.line_col();
+  let mut defaults = Vec::new();
+  let bindings = parse_map_destructure(ctx, map_destructure_pair, &mut defaults)?;
+  if !defaults.is_empty() {
+    return Err(
+      ErrorStack::new("default values are not supported in `import` bindings")
+        .with_loc(line as u32, col as u32),
+    );
+  }
 
   let string_pair = inner.next().unwrap();
   let module_name = parse_string_literal(string_pair);
@@ -1948,31 +1979,50 @@ fn parse_import_statement(
   })
 }
 
-pub(crate) fn parse_statement(
+/// Appends to `out`: a destructure with defaults lowers to several statements.
+fn parse_statement(
   ctx: &EvalCtx,
   stmt: Pair<Rule>,
-) -> Result<Option<Statement>, ErrorStack> {
-  match stmt.as_rule() {
-    Rule::assignment => parse_assignment(ctx, stmt).map(Some),
-    Rule::destructure_assignment => parse_destructure_assignment(ctx, stmt).map(Some),
-    Rule::expr => Ok(Some(Statement::Expr(parse_expr(ctx, stmt)?))),
-    Rule::return_statement => Ok(Some(parse_return_statement(ctx, stmt)?)),
-    Rule::break_statement => Ok(Some(parse_break_statement(ctx, stmt)?)),
-    Rule::EOI => Ok(None),
+  out: &mut Vec<Statement>,
+) -> Result<(), ErrorStack> {
+  out.push(match stmt.as_rule() {
+    Rule::assignment => parse_assignment(ctx, stmt)?,
+    Rule::destructure_assignment => return parse_destructure_assignment(ctx, stmt, out),
+    Rule::expr => Statement::Expr(parse_expr(ctx, stmt)?),
+    Rule::return_statement => parse_return_statement(ctx, stmt)?,
+    Rule::break_statement => parse_break_statement(ctx, stmt)?,
+    Rule::EOI => return Ok(()),
     _ => unreachable!("Unexpected statement rule: {:?}", stmt.as_rule()),
+  });
+  Ok(())
+}
+
+fn parse_statements<'a>(
+  ctx: &EvalCtx,
+  stmts: impl Iterator<Item = Pair<'a, Rule>>,
+  mut out: Vec<Statement>,
+) -> Result<Vec<Statement>, ErrorStack> {
+  for stmt in stmts {
+    parse_statement(ctx, stmt, &mut out)?;
   }
+  Ok(out)
 }
 
 pub(crate) fn parse_top_level_statement(
   ctx: &EvalCtx,
   stmt: Pair<Rule>,
-) -> Result<Option<TopLevelStatement>, ErrorStack> {
+  out: &mut Vec<TopLevelStatement>,
+) -> Result<(), ErrorStack> {
   match stmt.as_rule() {
-    Rule::export_statement => parse_export_statement(ctx, stmt).map(|s| Some(s)),
-    Rule::import_statement => parse_import_statement(ctx, stmt).map(|s| Some(s)),
-    Rule::EOI => Ok(None),
-    _ => parse_statement(ctx, stmt).map(|opt| opt.map(TopLevelStatement::Statement)),
+    Rule::export_statement => out.push(parse_export_statement(ctx, stmt)?),
+    Rule::import_statement => out.push(parse_import_statement(ctx, stmt)?),
+    _ => {
+      let mut stmts = Vec::new();
+      parse_statement(ctx, stmt, &mut stmts)?;
+      out.extend(stmts.into_iter().map(TopLevelStatement::Statement));
+    }
   }
+  Ok(())
 }
 
 #[derive(Clone, Debug)]

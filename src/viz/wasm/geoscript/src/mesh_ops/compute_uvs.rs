@@ -577,6 +577,7 @@ fn rebuild_split_mesh(
     out.vertex_channels.insert(attr.name.clone(), ch);
   }
   attach_uv_tangent(&mut out, &solved.uvs, Some(&solved.tangents), uv_scale);
+  super::sharp_edges::carry_sharp_chains(&src.mesh, &mut out);
   out.mark_edge_sharpness(sharp_threshold_rad);
   out.separate_vertices_and_compute_normals();
   out.flags |= mesh_flags::NO_WELD;

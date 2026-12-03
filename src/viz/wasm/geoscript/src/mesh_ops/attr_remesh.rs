@@ -8,6 +8,7 @@ use mesh::LinkedMesh;
 use smallvec::SmallVec;
 
 use super::mesh_ops::attr_budgets;
+use super::sharp_edges::bits;
 use crate::MeshHandle;
 
 pub(crate) struct RemeshInput {
@@ -29,9 +30,10 @@ fn plane_bary(p: &Vec3, [a, b, c]: &[Vec3; 3]) -> [f32; 3] {
 }
 
 /// Positions + indices with coincident vertices welded (the remesher would see attribute-seam
-/// duplicates as open boundaries). `affine = (attr_tol, dist_tol)` additionally grows face groups
-/// whose attributes all follow the seed face's affine function within `attr_budgets`, and features
-/// the edges between groups: retriangulating inside one group then loses nothing.
+/// duplicates as open boundaries), featuring attribute seams and sharp edges. `affine = (attr_tol,
+/// dist_tol)` additionally grows face groups whose attributes all follow the seed face's affine
+/// function within `attr_budgets`, and features the edges between groups: retriangulating inside
+/// one group then loses nothing.
 pub(crate) fn remesh_input(mesh: &LinkedMesh<()>, affine: Option<(f32, f32)>) -> RemeshInput {
   let mut ix_of = FxHashMap::default();
   let mut verts = Vec::with_capacity(mesh.vertices.len() * 3);
@@ -39,12 +41,10 @@ pub(crate) fn remesh_input(mesh: &LinkedMesh<()>, affine: Option<(f32, f32)>) ->
   for face in mesh.faces.values() {
     let ixs = face.vertices.map(|vk| {
       let p = mesh.vertices[vk].position;
-      *ix_of
-        .entry([p.x.to_bits(), p.y.to_bits(), p.z.to_bits()])
-        .or_insert_with(|| {
-          verts.extend_from_slice(p.as_slice());
-          (verts.len() / 3 - 1) as u32
-        })
+      *ix_of.entry(bits(p)).or_insert_with(|| {
+        verts.extend_from_slice(p.as_slice());
+        (verts.len() / 3 - 1) as u32
+      })
     });
     if ixs[0] != ixs[1] && ixs[1] != ixs[2] && ixs[2] != ixs[0] {
       tris.push((ixs, face.vertices));
@@ -103,6 +103,35 @@ pub(crate) fn remesh_input(mesh: &LinkedMesh<()>, affine: Option<(f32, f32)>) ->
     })
     .map(|(&e, _)| e)
     .collect();
+  // A flag is only worth constraining the remesher with where it marks an actual crease. Booleans
+  // leave some on flat ground and beside slivers, whose normals say nothing either way.
+  let scale = verts.iter().fold(0f32, |m, x| m.max(x.abs()));
+  let normal = |f| {
+    let [a, b, c] = mesh.faces[f].vertices.map(|vk| mesh.vertices[vk].position);
+    let n = (b - a).cross(&(c - a));
+    let longest = (b - a).norm().max((c - b).norm()).max((a - c).norm());
+    (n.norm() > 100. * f32::EPSILON * scale * longest).then(|| n.normalize())
+  };
+  let creased = |e: &&mesh::linked_mesh::Edge| match e.faces[..] {
+    [f0, f1] => normal(f0)
+      .zip(normal(f1))
+      .is_some_and(|(n0, n1)| n0.angle(&n1) > 0.01),
+    _ => true,
+  };
+  features.extend(
+    mesh
+      .edges
+      .values()
+      .filter(|e| e.sharp)
+      .filter(creased)
+      .filter_map(|e| {
+        let [a, b] = e
+          .vertices
+          .map(|vk| ix_of[&bits(mesh.vertices[vk].position)]);
+        let e = edge_key(a, b);
+        edges.contains_key(&e).then_some(e)
+      }),
+  );
 
   if let Some((attr_tol, dist_tol)) = affine {
     let budgets = attr_budgets(mesh, attr_tol, dist_tol);
@@ -205,12 +234,13 @@ pub(crate) fn remesh_input(mesh: &LinkedMesh<()>, affine: Option<(f32, f32)>) ->
 /// Rebuilds remesher output `out` (local space, placed by `transform`) carrying `src`'s channels.
 /// Each face corner is sampled just inside its own face, so a vertex sitting on a seam of `src`
 /// gets one value per side and is split into duplicates; everywhere else this matches plain
-/// nearest-point transfer.
+/// nearest-point transfer. `mark_sharp` runs on the rebuilt mesh before its normals are derived.
 pub(crate) fn transfer_corner_attrs(
   src: &MeshHandle,
   out: LinkedMesh<()>,
   transform: &Mat4,
   sharp_angle_rads: f32,
+  mark_sharp: impl FnOnce(&mut LinkedMesh<()>),
 ) -> LinkedMesh<()> {
   if src.mesh.vertex_channels.is_empty() || src.mesh.faces.is_empty() || out.faces.is_empty() {
     return out;
@@ -302,6 +332,7 @@ pub(crate) fn transfer_corner_attrs(
     }
     mesh.vertex_channels.insert(name.clone(), dst);
   }
+  mark_sharp(&mut mesh);
   if split {
     // Seam duplicates must not be re-welded at render time, which in turn needs normals that
     // stay smooth across them.
@@ -313,6 +344,7 @@ pub(crate) fn transfer_corner_attrs(
 
 #[cfg(test)]
 mod tests {
+  use super::super::sharp_edges::{carry_sharp_chains, SharpEdges};
   use super::*;
   use mesh::linked_mesh::{Arity, Channel};
 
@@ -374,7 +406,7 @@ mod tests {
       None,
       None,
     );
-    let out = transfer_corner_attrs(&src, out, &Mat4::identity(), 0.8);
+    let out = transfer_corner_attrs(&src, out, &Mat4::identity(), 0.8, |_| ());
     assert!(out.has_flag(mesh_flags::NO_WELD));
     assert_eq!(out.vertices.len(), 8);
     let uv = &out.vertex_channels["uv"];
@@ -386,5 +418,90 @@ mod tests {
         assert!((u - (x + island)).abs() < 1e-4, "u={u} x={x}");
       }
     }
+  }
+
+  fn grid(xs: &[f32], zs: &[f32]) -> LinkedMesh<()> {
+    let verts: Vec<Vec3> = xs
+      .iter()
+      .flat_map(|&x| zs.iter().map(move |&z| Vec3::new(x, 0., z)))
+      .collect();
+    let at = |i: usize, j: usize| (i * zs.len() + j) as u32;
+    let indices: Vec<u32> = (0..xs.len() - 1)
+      .flat_map(|i| (0..zs.len() - 1).map(move |j| (i, j)))
+      .flat_map(|(i, j)| {
+        let [a, b, c, d] = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)];
+        [a, c, b, a, d, c]
+      })
+      .collect();
+    LinkedMesh::from_indexed_vertices(&verts, &indices, None, None)
+  }
+
+  fn sharp_edges(mesh: &LinkedMesh<()>) -> Vec<[[f32; 2]; 2]> {
+    let mut out: Vec<_> = mesh
+      .edges
+      .values()
+      .filter(|e| e.sharp)
+      .map(|e| {
+        let mut ends = e.vertices.map(|vk| {
+          let p = mesh.vertices[vk].position;
+          [p.x, p.z]
+        });
+        ends.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        ends
+      })
+      .collect();
+    out.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    out
+  }
+
+  #[test]
+  fn sharp_edges_survive_splitting_and_vertex_removal() {
+    // the row just past the crease makes slivers whose far sides must not pass for it
+    let mut src = grid(&[0., 1., 2.], &[0., 1., 1.00001, 2.]);
+    for e in src.edges.values_mut() {
+      e.sharp = e
+        .vertices
+        .iter()
+        .all(|&vk| src.vertices[vk].position.z == 1.);
+    }
+
+    // only where the flag marks a crease does it constrain the remesher
+    let mut folded = grid(&[0., 1., 2.], &[0., 1., 2.]);
+    for fold in [0., 1.] {
+      let keys: Vec<_> = folded.vertices.keys().collect();
+      for vk in keys {
+        let p = &mut folded.vertices[vk].position;
+        p.y = fold * (p.z - 1.).max(0.);
+      }
+      for e in folded.edges.values_mut() {
+        e.sharp = e
+          .vertices
+          .iter()
+          .all(|&vk| folded.vertices[vk].position.z == 1.);
+      }
+      assert_eq!(
+        remesh_input(&folded, None).features.len(),
+        4 * fold as usize
+      );
+    }
+
+    let mut split = grid(&[0., 0.5, 1., 1.5, 2.], &[0., 0.5, 1., 1.00001, 2.]);
+    let mut sharp = SharpEdges::default();
+    sharp.add(&src, &Mat4::identity());
+    sharp.carry(&mut split);
+    let crease =
+      |xs: &[f32]| -> Vec<_> { xs.windows(2).map(|w| [[w[0], 1.], [w[1], 1.]]).collect() };
+    assert_eq!(sharp_edges(&split), crease(&[0., 0.5, 1., 1.5, 2.]));
+
+    let mut dropped = grid(&[0., 2.], &[0., 1., 2.]);
+    carry_sharp_chains(&src, &mut dropped);
+    assert_eq!(sharp_edges(&dropped), crease(&[0., 2.]));
+
+    // (1, 1) is still there, so the edge skipping over it is a chord rather than the crease
+    let p = |x: f32, z: f32| Vec3::new(x, 0., z);
+    let verts = [p(0., 1.), p(2., 1.), p(1., 0.), p(1., 1.), p(1., 2.)];
+    let mut chorded = LinkedMesh::from_indexed_vertices(&verts, &[0, 1, 2, 0, 4, 3], None, None);
+    carry_sharp_chains(&src, &mut chorded);
+    assert_eq!(sharp_edges(&chorded), crease(&[0., 1.]));
   }
 }

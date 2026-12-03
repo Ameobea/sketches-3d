@@ -5344,14 +5344,11 @@ fn finalize_program(
   let stmt_pairs: Vec<_> = program.into_inner().collect();
   check_adjacent_tight_array_literal(src, &stmt_pairs, preprocessed)?;
 
-  let statements = stmt_pairs
-    .into_iter()
-    .filter_map(|stmt| match parse_top_level_statement(ctx, stmt) {
-      Ok(Some(statement)) => Some(Ok(statement)),
-      Ok(None) => None,
-      Err(err) => Some(Err(err.wrap("Error parsing statement"))),
-    })
-    .collect::<Result<Vec<_>, ErrorStack>>()?;
+  let mut statements = Vec::new();
+  for stmt in stmt_pairs {
+    parse_top_level_statement(ctx, stmt, &mut statements)
+      .map_err(|err| err.wrap("Error parsing statement"))?;
+  }
 
   Ok(Program {
     statements,
@@ -5848,6 +5845,21 @@ const PARSER_PARITY_CASES: &[(&str, ParseOutcome)] = &[
   ("{ 1 }\n[1, 2, 3]", ParseOutcome::Ok(2)),
   ("x = { 1 }\n[1, 2, 3]", ParseOutcome::Ok(2)),
   ("[1,2,3]\n[4,5,6]", ParseOutcome::Ok(2)),
+  (
+    "f(|x| {\n  h = x ?? 2\n  [p, b] = g(h)\n})",
+    ParseOutcome::Ok(1),
+  ),
+  ("f(a\n[0])", ParseOutcome::Err("")),
+  // Destructure defaults (wrapped in a block: Pest lowers one statement to several)
+  (
+    "f = |[a, b = 1], {c = 2, d: e = 3 + 4}| a",
+    ParseOutcome::Ok(1),
+  ),
+  ("{ [a, b = 1] = x }", ParseOutcome::Ok(1)),
+  ("{ {a = 1, b: c = [2]} = m }", ParseOutcome::Ok(1)),
+  ("{ a = 1 }", ParseOutcome::Ok(1)),
+  ("{ a: int = 1 }", ParseOutcome::Ok(1)),
+  ("[a = 1]", ParseOutcome::Err("")),
   ("foo()", ParseOutcome::Ok(1)),
   ("foo ()", ParseOutcome::Err("")),
   // Shorthand closures (preprocessor wraps body in `{}`)
@@ -7274,6 +7286,37 @@ fn = |x: int = 10| {
 }"#;
 
   parse_and_eval_program(src).unwrap();
+}
+
+#[test]
+fn test_destructure_defaults() {
+  let src = r#"
+f = |{ps, n = 5}, [c, h = 3, [u, v = 7]]| ps + n + c + h + u + v
+a = f({ps: 1}, [10, nil, [100]])
+b = f({ps: 1, n: 2}, [10, 20, [100, 200]])
+[x, y = x + 1] = [4]
+{k: z = 9, w = 'd'} = {w: 'q'}
+folded = [[1], [2, 10]] | fold(0, |acc, [c, height = 3]| {
+  [lo, hi = c * height] = [c]
+  acc + lo + hi
+})
+"#;
+  let ctx = parse_and_eval_program(src).unwrap();
+  let int = |name| ctx.get_global(name).unwrap().as_int().unwrap();
+  assert_eq!(int("a"), 126);
+  assert_eq!(int("b"), 333);
+  assert_eq!((int("x"), int("y"), int("z")), (4, 5, 9));
+  assert_eq!(ctx.get_global("w").unwrap().as_str().unwrap(), "q");
+  assert_eq!(int("folded"), 1 + 3 + 2 + 20);
+
+  let err = parse_and_eval_program("a = 1\n[p, q = 1 + 'x'] = [0]").unwrap_err();
+  assert_eq!(err.loc, Some((2, 9)), "{err}");
+
+  let err = parse_and_eval_program("import {a = 1} from 'm'").unwrap_err();
+  assert!(
+    format!("{err}").contains("not supported in `import`"),
+    "{err}"
+  );
 }
 
 #[test]

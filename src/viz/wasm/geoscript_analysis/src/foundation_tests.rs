@@ -63,6 +63,21 @@ result = p(2.0)"#;
   assert!(hover.content.contains("fn(b: float)"), "{hover:?}");
 }
 
+#[test]
+fn destructure_defaults_resolve_to_the_pattern_ident() {
+  let ctx = AnalysisCtx::new();
+  let src = "f = |[c, height = 3]| c + height\n[a, b = 2] = [1]\nr = f([a]) + b";
+  let diagnostics = ctx.analyze(src, false, "").diagnostics;
+  assert!(diagnostics.is_empty(), "{diagnostics:?}");
+  for (line, needle, def_col) in [(1, "+ height", 10), (3, "+ b", 5)] {
+    let text = src.lines().nth(line as usize - 1).unwrap();
+    let col = text.find(needle).unwrap() as u32 + 3;
+    let def = ctx.goto_definition(src, line, col, false, "").unwrap();
+    let def_line = if line == 3 { 2 } else { 1 };
+    assert_eq!((def.start_line, def.start_col), (def_line, def_col));
+  }
+}
+
 fn assert_result(src: &str, expected: &str) {
   let ctx = AnalysisCtx::new();
   let diagnostics = ctx.analyze(src, false, "").diagnostics;

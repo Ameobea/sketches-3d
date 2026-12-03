@@ -2344,7 +2344,8 @@ fn convex_hull_impl(
         .collect::<Vec<_>>();
       let out_mesh = convex_hull_from_verts(&verts)
         .map_err(|err| err.wrap("Error in `convex_hull` function"))?;
-      let out_mesh = crate::mesh_ops::mesh_ops::with_transferred_attrs(mesh, out_mesh)?;
+      let mut out_mesh = crate::mesh_ops::mesh_ops::with_transferred_attrs(mesh, out_mesh)?;
+      out_mesh.material = mesh.material.clone();
       Ok(Value::Mesh(Rc::new(out_mesh)))
     }
     _ => unimplemented!(),

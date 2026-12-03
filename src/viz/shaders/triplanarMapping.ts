@@ -70,22 +70,26 @@ export const buildTriplanarDefsFragment = (
     const prelude = /* glsl */ `
     vec3 _dpdx = dFdx(pos), _dpdy = dFdy(pos);
     vec2 _res = ${resExpr};`;
-    return /* glsl */ `
-  vec4 triplanarTexture${suffix}(${samplerType} map, vec3 pos, vec2 uvScale, vec3 normal, vec4 meanColor) {
+    const plainFn = (hardEdges: boolean) => /* glsl */ `
+  vec4 triplanarTexture${hardEdges ? 'Hard' : ''}${suffix}(${samplerType} map, vec3 pos, vec2 uvScale, vec3 normal, vec4 meanColor) {
     vec3 weights = generateTriplanarWeights(normal);${prelude}
 
     vec4 outColor = vec4(0.);
     if (weights.x > 0.01) {
-      outColor += ${sampleAxis('yz')} * weights.x;
+      outColor += ${sampleAxis('yz', hardEdges)} * weights.x;
     }
     if (weights.y > 0.01) {
-      outColor += ${sampleAxis('zx')} * weights.y;
+      outColor += ${sampleAxis('zx', hardEdges)} * weights.y;
     }
     if (weights.z > 0.01) {
-      outColor += ${sampleAxis('xy')} * weights.z;
+      outColor += ${sampleAxis('xy', hardEdges)} * weights.z;
     }
     return outColor;
   }
+`;
+    return /* glsl */ `
+${plainFn(false)}
+${plainFn(true)}
 
   // World-space tangent-plane perturbation (UDN-style, cf.
   // https://bgolus.medium.com/normal-mapping-for-a-triplanar-shader-10bf39dca05a) from a

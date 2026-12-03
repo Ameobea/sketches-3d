@@ -23,6 +23,7 @@ mod profile_creases;
 mod query_tests;
 pub mod rail_sweep;
 pub mod refine;
+mod sharp_edges;
 pub mod slivers;
 pub mod split_field;
 pub mod stitch_contours;

@@ -936,9 +936,7 @@ impl Sequence for ApplyTransformsSeq {
         return Ok(val);
       }
       let mut new_mesh = (*mesh.mesh).clone();
-      for vtx in new_mesh.vertices.values_mut() {
-        vtx.position = (mesh.transform * vtx.position.push(1.)).xyz();
-      }
+      new_mesh.bake_transform(mesh.transform);
       Ok(Value::Mesh(Rc::new(MeshHandle {
         mesh: Rc::new(new_mesh),
         transform: Matrix4::identity(),
