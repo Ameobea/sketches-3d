@@ -637,6 +637,7 @@
       _fastScratch.multiply(localInScript);
       _fastScratch.decompose(obj.position, obj.quaternion, obj.scale);
     }
+    pipelineController?.invalidateShadowMap();
     // Reassign as a change token so `lastRun`-keyed effects (gizmo re-sync, ghosts)
     // re-fire; structure is frozen on this path so the contents are still accurate.
     // Skipped mid-drag; `onDragEnd`'s full run refreshes everything.

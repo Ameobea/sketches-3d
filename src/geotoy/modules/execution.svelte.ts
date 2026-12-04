@@ -250,6 +250,7 @@ export class GeoscriptExecution<T extends RunInput = RunInput> {
         materialOverride: input.materialOverride,
         renderMode: input.renderMode,
         allowRunMaterials: true,
+        shareGeometry: true,
         gizmoValues: input.gizmoValues,
         textureParams: input.textureParams,
         rootModuleName: input.rootModuleName,

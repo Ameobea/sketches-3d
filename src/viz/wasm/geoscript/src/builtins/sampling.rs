@@ -138,9 +138,9 @@ pub(crate) fn poisson_points_2d_impl(
     _ => unimplemented!(),
   };
 
-  Ok(Value::Sequence(Rc::new(EagerSeq {
-    inner: Rc::new(pts.into_iter().map(Value::Vec2).collect::<Vec<_>>()),
-  })))
+  Ok(Value::Sequence(Rc::new(EagerSeq::new(
+    pts.into_iter().map(Value::Vec2).collect::<Vec<_>>(),
+  ))))
 }
 
 #[cfg(test)]

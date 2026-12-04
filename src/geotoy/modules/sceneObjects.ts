@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 
 import { FallbackMat, HiddenMat } from 'src/geoscript/materials';
+import { releaseGeometry } from 'src/geoscript/runner/geoscriptRunner';
 import type { RenderedObject } from 'src/geoscript/runner/types';
 import type { Viz } from 'src/viz';
 
@@ -23,7 +24,7 @@ export const removeRenderedObject = (parent: THREE.Object3D, obj: RenderedObject
   ) {
     parent.remove(obj.userData.geotoyTarget);
   }
-  if (obj instanceof THREE.Mesh || obj instanceof THREE.Line) obj.geometry.dispose();
+  if (obj instanceof THREE.Mesh || obj instanceof THREE.Line) releaseGeometry(obj.geometry);
   else if (obj instanceof THREE.Light) obj.dispose();
 };
 

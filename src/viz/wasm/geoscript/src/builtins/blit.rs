@@ -573,23 +573,23 @@ pub(crate) fn blit_into(
     }
   };
 
-  // Filter reach in local units: one texel of the coarsest sampled level.
-  let eps = match filter {
-    BlitFilter::Nearest => 0.,
+  // Filter reach in local units, per axis: one texel of the coarsest sampled level.
+  let (eps_x, eps_y) = match filter {
+    BlitFilter::Nearest => (0., 0.),
     BlitFilter::Bilinear => {
       let coarse = view1.as_ref().unwrap_or(&view0);
-      1. / (coarse.w.min(coarse.h) as f32)
+      (1. / coarse.w as f32, 1. / coarse.h as f32)
     }
   };
 
   // Footprint AABB in base pixel space from the transformed local corners, expanded by the
   // filter reach (so a minified stamp's bilinear skirt isn't clipped) plus a pixel of slop.
-  let e = 0.5 + eps;
+  let (ex, ey) = (0.5 + eps_x, 0.5 + eps_y);
   let corners = [
-    fwd.apply(-e, -e),
-    fwd.apply(e, -e),
-    fwd.apply(-e, e),
-    fwd.apply(e, e),
+    fwd.apply(-ex, -ey),
+    fwd.apply(ex, -ey),
+    fwd.apply(-ex, ey),
+    fwd.apply(ex, ey),
   ];
   let (mut min_u, mut max_u, mut min_v, mut max_v) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
   for (u, v) in corners {
@@ -628,7 +628,7 @@ pub(crate) fn blit_into(
     for x in x0..=x1 {
       let u = (x as f32 + 0.5) / bw as f32;
       let (lx, ly) = inv.apply(u, v);
-      if lx < -0.5 - eps || lx > 0.5 + eps || ly < -0.5 - eps || ly > 0.5 + eps {
+      if lx < -ex || lx > ex || ly < -ey || ly > ey {
         continue;
       }
 

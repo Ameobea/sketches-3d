@@ -458,9 +458,7 @@ pub fn polyline_frames_impl(
     }
   };
 
-  Ok(Value::Sequence(Rc::new(EagerSeq {
-    inner: Rc::new(frames),
-  })))
+  Ok(Value::Sequence(Rc::new(EagerSeq::new(frames))))
 }
 
 #[cfg(test)]

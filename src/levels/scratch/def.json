@@ -1,0 +1,37 @@
+{
+  "$schema": "../schema.json",
+  "version": 1,
+  "environment": {
+    "kind": "gradient",
+    "skyColor": "#99caf2",
+    "horizonColor": "#dbd5b6",
+    "groundColor": "#585e48",
+    "intensity": 0.3,
+    "setBackground": true
+  },
+  "lights": [
+    {
+      "id": "sun",
+      "type": "directional",
+      "color": "#ffffff",
+      "intensity": 1.6,
+      "position": [70, 120, -45],
+      "target": [0, 0, 0],
+      "castShadow": true,
+      "shadow": {
+        "mapSize": { "low": 1024, "medium": 2048, "high": 4096 },
+        "near": 0.1,
+        "far": 300,
+        "left": -80,
+        "right": 80,
+        "top": 80,
+        "bottom": -80
+      }
+    },
+    { "id": "ambient", "type": "hemisphere", "skyColor": "#f0f0f4", "groundColor": "#8f8f8f", "intensity": 0.6 }
+  ],
+  "assets": {
+    "islands": { "type": "geotoyComposition", "compositionId": 200 }
+  },
+  "objects": [{ "id": "islands", "asset": "islands", "scale": [2.8,2.8,2.8] }]
+}

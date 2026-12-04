@@ -999,9 +999,7 @@ impl<'a> Compiler<'a> {
       AbsVal::U(uix) => self.uni_val(*uix).clone(),
       AbsVal::V(vv) if vv.mask => Value::Bool(false),
       AbsVal::V(vv) => phantom(vv.chans.len() as u8),
-      AbsVal::Seq(_) => Value::Sequence(Rc::new(EagerSeq {
-        inner: Rc::new(Vec::new()),
-      })),
+      AbsVal::Seq(_) => Value::Sequence(Rc::new(EagerSeq::new(Vec::new()))),
     }
   }
 

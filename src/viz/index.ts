@@ -79,6 +79,7 @@ export interface PostprocessingController {
   rescanTransparentMeshes(): void;
   /** Re-point every pass at a new scene camera (e.g. perspective↔orthographic swap). */
   setCamera?(camera: THREE.PerspectiveCamera | THREE.OrthographicCamera): void;
+  invalidateShadowMap?(): void;
 }
 
 export interface FpPlayerStateGetters {

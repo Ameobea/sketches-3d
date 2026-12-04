@@ -60,6 +60,9 @@ export class PostprocessingPipelineController implements PostprocessingControlle
   private readonly renderFrameCb: (timeDiffSeconds: number) => void;
   private readonly viz: Viz;
   private pomRescanCb: (() => void) | null = null;
+  /** Re-bakes shadow maps on the next frame; for pipelines built with `autoUpdateShadowMap: false`
+   *  whose casters or lights change after the initial bake. */
+  public invalidateShadowMap: () => void = () => {};
 
   constructor(
     viz: Viz,
@@ -589,6 +592,10 @@ export const configureDefaultPostprocessingPipeline = ({
   }
 
   let didRenderShadowMap = false;
+  let shadowMapDirty = false;
+  const shadowBakeCamera = new THREE.OrthographicCamera(-1e-3, 1e-3, 1e-3, -1e-3, 0, 1e-3);
+  shadowBakeCamera.position.set(0, 1e7, 0);
+  const shadowBakeTarget = new THREE.WebGLRenderTarget(1, 1);
   let didShadowContactSetup = false;
   let didComputeCsmCasterBounds = false;
   let sceneGeomReady = false;
@@ -652,6 +659,21 @@ export const configureDefaultPostprocessingPipeline = ({
       viz.renderer.shadowMap.autoUpdate = false;
     }
 
+    if (shadowMapDirty && viz.renderer.shadowMap.enabled) {
+      shadowMapDirty = false;
+      // three only renders shadow maps as part of a scene render and filters casters by that
+      // render's camera layers, so bake through a camera that sees every caster layer but whose
+      // frustum contains nothing: off-layer-0 casters land in the maps without a color draw.
+      shadowBakeCamera.layers.mask = viz.camera.layers.mask;
+      if (inlineEmissivePass) shadowBakeCamera.layers.enable(INLINE_EMISSIVE_LAYER);
+      if (transparentPass) shadowBakeCamera.layers.enable(TRANSPARENT_PASS_LAYER);
+      const prevTarget = viz.renderer.getRenderTarget();
+      viz.renderer.shadowMap.needsUpdate = true;
+      viz.renderer.setRenderTarget(shadowBakeTarget);
+      viz.renderer.render(viz.scene, shadowBakeCamera);
+      viz.renderer.setRenderTarget(prevTarget);
+    }
+
     if (csm) {
       if (!didComputeCsmCasterBounds && sceneGeomReady) {
         didComputeCsmCasterBounds = true;
@@ -681,6 +703,10 @@ export const configureDefaultPostprocessingPipeline = ({
     particlePass
   );
   controller.csm = csm;
+  controller.invalidateShadowMap = () => {
+    shadowMapDirty = true;
+    viz.invalidate();
+  };
   if (pomRescanCb) {
     controller.setPomRescanCb(pomRescanCb);
   }

@@ -147,6 +147,7 @@ export class MeshScene implements Mode {
         const inSolo = !soloAllowed || soloAllowed.has(sourceNodeId);
         obj.visible = inSolo && !ancestorHidden(sourceNodeId);
       }
+      deps.pipelineController?.invalidateShadowMap();
     });
 
     // Texture metadata is a build dependency: fetch when the referenced id set changes
@@ -204,6 +205,7 @@ export class MeshScene implements Mode {
         }
       }
       schedulePomRescan(deps.viz);
+      deps.pipelineController?.invalidateShadowMap();
     });
   }
 
@@ -247,6 +249,7 @@ export class MeshScene implements Mode {
     // node of every tab visited (and every `clear local changes`, which re-ids the trees).
     this.handleScanCache.clear();
     this.controlScanCache.clear();
+    this.deps.pipelineController?.invalidateShadowMap();
   };
 
   consume(result: RunResult, tree: TreeDef, moduleNameToNodeId: Record<string, string>) {
@@ -344,6 +347,7 @@ export class MeshScene implements Mode {
 
     // Fresh CustomShaderMaterials need scene.environment re-pushed after populate.
     this.applyEnv();
+    this.deps.pipelineController?.invalidateShadowMap();
   }
 
   private resetDepthPrepass() {

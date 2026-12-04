@@ -4092,13 +4092,17 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
   where
     FaceData: Clone,
   {
-    let other: Cow<LinkedMesh<FaceData>> = if *xform == Mat4::identity() {
+    // A pure translation only moves positions, so it's applied on the fly without a baked copy.
+    let translation = (xform.fixed_view::<3, 3>(0, 0) == Matrix3::identity())
+      .then(|| xform.fixed_view::<3, 1>(0, 3).into_owned());
+    let other: Cow<LinkedMesh<FaceData>> = if translation.is_some() {
       Cow::Borrowed(other)
     } else {
       let mut baked = other.clone();
       baked.bake_transform(*xform);
       Cow::Owned(baked)
     };
+    let offset = translation.unwrap_or_else(Vec3::zeros);
 
     let zero = [0f32; 4];
     for (name, ch) in &other.vertex_channels {
@@ -4117,7 +4121,7 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
         *remap.entry(vk).or_insert_with(|| {
           let nk = self
             .vertices
-            .insert(Vertex::new(other.vertices[vk].position));
+            .insert(Vertex::new(other.vertices[vk].position + offset));
           if let Some(n) = other.shading_normals.get(vk) {
             self.shading_normals.insert(nk, *n);
           }

@@ -55,7 +55,10 @@ fn maybe_init() {
 }
 
 pub struct OutputMesh {
-  pub mesh: OwnedIndexedMesh,
+  /// Shared by every render of the same source mesh; `geom_id` names it to the host.
+  pub mesh: Rc<OwnedIndexedMesh>,
+  pub geom_id: u32,
+  pub transform: Mat4,
   /// Parallel to `mesh.attrs`: well-known or named in `render(attrs=)`.
   pub listed_attrs: Vec<bool>,
   pub material: Option<String>,
@@ -122,21 +125,19 @@ impl GeoscriptReplCtx {
     self.output_meshes.clear();
     self.output_materials.clear();
 
-    for rendered in self.geo_ctx.rendered_meshes.inner.borrow_mut().drain(..) {
-      let mesh_handle = rendered.mesh;
-      let mut mesh = (*mesh_handle.mesh).clone();
-
-      // Weld and normal-recompute are decided independently. A complete set of shading normals
-      // means the mesh authored its own — skip the auto-smooth recompute. Welding can't be
-      // inferred from normals: a mesh with attribute seams (UV cuts, duplicated rings) has
-      // position-coincident verts that must stay distinct, so `rail_sweep`/`compute_uvs` set
-      // `NO_WELD`. A complete-normal mesh also skips welding for back-compat (it never
-      // re-welds an authored mesh).
-      let sharp_angle = self
-        .geo_ctx
-        .sharp_angle_threshold_degrees
-        .borrow()
-        .to_radians();
+    let sharp_angle = self
+      .geo_ctx
+      .sharp_angle_threshold_degrees
+      .borrow()
+      .to_radians();
+    // Weld and normal-recompute are decided independently. A complete set of shading normals
+    // means the mesh authored its own — skip the auto-smooth recompute. Welding can't be
+    // inferred from normals: a mesh with attribute seams (UV cuts, duplicated rings) has
+    // position-coincident verts that must stay distinct, so `rail_sweep`/`compute_uvs` set
+    // `NO_WELD`. A complete-normal mesh also skips welding for back-compat (it never
+    // re-welds an authored mesh).
+    let finalize = |src: &mesh::LinkedMesh<()>| {
+      let mut mesh = src.clone();
       let complete_normals = (!mesh.shading_normals.is_empty()
         && mesh.shading_normals.len() == mesh.vertices.len())
         || complete_partial_normals(&mut mesh, sharp_angle);
@@ -148,15 +149,27 @@ impl GeoscriptReplCtx {
           ::log::info!("Merged {merged_count} vertices in mesh");
         }
       }
-      let mut owned_mesh = if !complete_normals {
+      if !complete_normals {
         mesh.mark_edge_sharpness(sharp_angle);
         // `mesh` is a throwaway clone, so the consuming finalize's inconsistent topology never
         // escapes.
         mesh.separate_normals_and_finalize(true, false, false)
       } else {
         mesh.to_raw_indexed(true, false, false)
-      };
-      owned_mesh.transform = Some(mesh_handle.transform);
+      }
+    };
+
+    let rendered_meshes = std::mem::take(&mut *self.geo_ctx.rendered_meshes.inner.borrow_mut());
+    // Keyed by source-mesh address; `rendered_meshes` keeps every source alive for the loop.
+    let mut finalized: FxHashMap<*const mesh::LinkedMesh<()>, (Rc<OwnedIndexedMesh>, u32)> =
+      FxHashMap::default();
+    for rendered in &rendered_meshes {
+      let mesh_handle = &rendered.mesh;
+      let next_id = finalized.len() as u32;
+      let (owned_mesh, geom_id) = finalized
+        .entry(Rc::as_ptr(&mesh_handle.mesh))
+        .or_insert_with(|| (Rc::new(finalize(&mesh_handle.mesh)), next_id))
+        .clone();
       // Every attr stays on the output; the host fetches the listed ones plus whatever the
       // mesh's material declares.
       let listed_attrs = owned_mesh
@@ -169,6 +182,8 @@ impl GeoscriptReplCtx {
         .collect();
       self.output_meshes.push(OutputMesh {
         mesh: owned_mesh,
+        geom_id,
+        transform: mesh_handle.transform,
         listed_attrs,
         material: mesh_handle
           .material
@@ -184,7 +199,7 @@ impl GeoscriptReplCtx {
             }
             mat.id().into_owned()
           }),
-        source_module: rendered.source_module,
+        source_module: rendered.source_module.clone(),
         mesh_id: rendered.mesh_id,
       });
     }
@@ -726,7 +741,16 @@ pub fn geoscript_repl_get_rendered_mesh_transform(
 ) -> Vec<f32> {
   let ctx = unsafe { &*ctx };
   let mesh = &ctx.output_meshes[mesh_ix];
-  mesh.mesh.transform.unwrap().as_slice().to_owned()
+  mesh.transform.as_slice().to_owned()
+}
+
+#[wasm_bindgen]
+pub fn geoscript_repl_get_rendered_mesh_geom_id(
+  ctx: *const GeoscriptReplCtx,
+  mesh_ix: usize,
+) -> u32 {
+  let ctx = unsafe { &*ctx };
+  ctx.output_meshes[mesh_ix].geom_id
 }
 
 #[wasm_bindgen]

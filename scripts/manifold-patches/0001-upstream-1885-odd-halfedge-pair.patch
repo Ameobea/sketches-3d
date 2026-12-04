@@ -1,0 +1,47 @@
+From 721f19641dc6eb6cb7c1626cdbf0910f98b50805 Mon Sep 17 00:00:00 2001
+From: Bram Cohen <bramcohen@users.noreply.github.com>
+Date: Sun, 11 Oct 2026 22:21:20 -0700
+Subject: [PATCH] Don't leave a halfedge pair uninitialized when the count is
+ odd (#1885)
+
+CreateHalfedges pairs the sorted halfedges two by two into a halfedge
+array allocated with resize_nofill. With an odd number of halfedges (an
+odd triangle count, e.g. after the constructor drops degenerate
+triangles from the input), the last one is never written: its pair index
+is whatever was in memory, and IsManifold() follows it. Usually that
+lands somewhere harmless and the mesh is rejected as NotManifold, but
+now and then it reads unmapped memory and crashes (seen as a bus error
+under AddressSanitizer on a 112-triangle input that loses 5 degenerate
+triangles).
+
+Give the leftover halfedge no pair, which IsManifold() already rejects.
+
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/impl.cpp | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/src/impl.cpp b/src/impl.cpp
+index cc467214..fd59814c 100644
+--- a/src/impl.cpp
++++ b/src/impl.cpp
+@@ -473,6 +473,16 @@ void Manifold::Impl::CreateHalfedges(const Vec<ivec3>& triProp,
+ 
+   halfedge_.clear(true);
+   halfedge_.resize_nofill(numHalfedge);
++  // With an odd number of halfedges (e.g. after degenerate triangles were
++  // dropped from the input) the pairing below leaves the last sorted one
++  // unset. Give it no pair, so IsManifold() rejects the mesh instead of
++  // following an uninitialized pair index.
++  if (numHalfedge % 2 != 0) {
++    const int leftover = ids[numHalfedge - 1];
++    halfedge_.SetStart(leftover, halfedge[leftover].startVert);
++    halfedge_.SetProp(leftover, halfedge[leftover].propVert);
++    halfedge_.SetPair(leftover, -1);
++  }
+   for_each_n(policy, countAt(0), numEdge,
+              [this, &halfedge, &ids, &removed, numEdge](int i) {
+                const int pair0 = ids[i];
+-- 
+2.55.0
+

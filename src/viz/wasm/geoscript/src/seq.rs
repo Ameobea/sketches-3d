@@ -1,5 +1,11 @@
 use crate::ValueMap;
-use std::{cell::RefCell, collections::VecDeque, fmt::Debug, iter::Enumerate, rc::Rc};
+use std::{
+  cell::{RefCell, UnsafeCell},
+  collections::VecDeque,
+  fmt::Debug,
+  iter::Enumerate,
+  rc::Rc,
+};
 
 use mesh::{linked_mesh::Vec3, LinkedMesh};
 use nalgebra::{Matrix3, Matrix4};
@@ -252,9 +258,120 @@ impl Sequence for FlattenSeq {
   }
 }
 
+/// Append-only storage shared between array values: a view sees the first `len` elements of
+/// its store.  Appending to the view that ends at the store's tip writes into spare capacity
+/// in place, which makes accumulating with `[*acc, x]` amortized O(1); any other append
+/// copies.  Elements below a view's `len` are never moved or mutated while the store is
+/// shared, so slices handed out by `Deref` stay valid across appends through other views.
+pub(crate) struct SeqBuf {
+  store: Rc<UnsafeCell<Vec<Value>>>,
+  len: usize,
+}
+
+impl SeqBuf {
+  #[cfg(test)]
+  pub fn with_capacity(cap: usize) -> Self {
+    Vec::with_capacity(cap).into()
+  }
+
+  pub fn store_addr(&self) -> usize {
+    Rc::as_ptr(&self.store) as usize
+  }
+
+  pub fn capacity(&self) -> usize {
+    unsafe { (*self.store.get()).capacity() }
+  }
+
+  /// False only if `val` provably holds no view of `store`; appending such a view in place
+  /// would form an `Rc` cycle and leak the store.
+  fn may_hold(val: &Value, store: &Rc<UnsafeCell<Vec<Value>>>, budget: &mut u32) -> bool {
+    if *budget == 0 {
+      return true;
+    }
+    *budget -= 1;
+    match val {
+      Value::Sequence(seq) => match crate::seq_as_eager(&**seq) {
+        Some(eager) => {
+          Rc::ptr_eq(&eager.inner.store, store)
+            || eager.inner.iter().any(|v| Self::may_hold(v, store, budget))
+        }
+        None => true,
+      },
+      Value::Map(map) => map.values().any(|v| Self::may_hold(v, store, budget)),
+      Value::Callable(_) | Value::Path(_) => true,
+      _ => false,
+    }
+  }
+
+  pub fn push(&mut self, val: Value) {
+    if let Some(store) = Rc::get_mut(&mut self.store) {
+      let vec = store.get_mut();
+      vec.truncate(self.len);
+      vec.push(val);
+      self.len += 1;
+      return;
+    }
+
+    // SAFETY: single-threaded, and no `&Vec` outlives a `SeqBuf` method call.  Pushing within
+    // capacity never reallocates, and the slot written is past every live view's `len`.
+    let vec = unsafe { &mut *self.store.get() };
+    if vec.len() == self.len
+      && vec.len() < vec.capacity()
+      && !Self::may_hold(&val, &self.store, &mut 64)
+    {
+      vec.push(val);
+      self.len += 1;
+      return;
+    }
+
+    let mut grown = Vec::with_capacity(((self.len + 1) * 2).max(4));
+    grown.extend_from_slice(self);
+    grown.push(val);
+    *self = grown.into();
+  }
+}
+
+impl From<Vec<Value>> for SeqBuf {
+  fn from(vec: Vec<Value>) -> Self {
+    Self {
+      len: vec.len(),
+      store: Rc::new(UnsafeCell::new(vec)),
+    }
+  }
+}
+
+impl Clone for SeqBuf {
+  fn clone(&self) -> Self {
+    Self {
+      store: Rc::clone(&self.store),
+      len: self.len,
+    }
+  }
+}
+
+impl std::ops::Deref for SeqBuf {
+  type Target = [Value];
+
+  fn deref(&self) -> &[Value] {
+    unsafe { std::slice::from_raw_parts((*self.store.get()).as_ptr(), self.len) }
+  }
+}
+
+impl Debug for SeqBuf {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    (**self).fmt(f)
+  }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct EagerSeq {
-  pub inner: Rc<Vec<Value>>,
+  pub inner: SeqBuf,
+}
+
+impl EagerSeq {
+  pub fn new(vec: Vec<Value>) -> Self {
+    Self { inner: vec.into() }
+  }
 }
 
 impl Sequence for EagerSeq {
@@ -271,7 +388,7 @@ impl Sequence for EagerSeq {
     _ctx: &'a EvalCtx,
   ) -> Box<dyn Iterator<Item = Result<Value, ErrorStack>> + 'a> {
     // clone elements lazily so short-circuiting consumers don't pay for the whole vec
-    let inner = Rc::clone(&self.inner);
+    let inner = self.inner.clone();
     Box::new((0..inner.len()).map(move |i| Ok(inner[i].clone())))
   }
 }
@@ -526,9 +643,10 @@ impl<const MODE: MapIterMode> Iterator for MapIter<MODE> {
     Some(Ok(match MODE {
       MapIterMode::Keys => Value::String(key.clone()),
       MapIterMode::Values => val.clone(),
-      MapIterMode::Entries => Value::Sequence(Rc::new(EagerSeq {
-        inner: Rc::new(vec![Value::String(key.clone()), val.clone()]),
-      })),
+      MapIterMode::Entries => Value::Sequence(Rc::new(EagerSeq::new(vec![
+        Value::String(key.clone()),
+        val.clone(),
+      ]))),
     }))
   }
 
@@ -763,8 +881,10 @@ pub(crate) struct ChainSeq {
 /// materialized runs; a lazy splat is chained as-is without being consumed, so the result is
 /// an `EagerSeq` unless a lazy seq was splatted, in which case it's a `ChainSeq` of the runs
 /// and lazy segments.
-#[derive(Default)]
 pub(crate) struct ArrayLitBuilder {
+  /// Set when the literal leads with an eager splat: its store is shared so the elements that
+  /// follow can append in place.
+  base: Option<SeqBuf>,
   run: Vec<Value>,
   segments: Vec<Rc<dyn Sequence>>,
 }
@@ -772,13 +892,17 @@ pub(crate) struct ArrayLitBuilder {
 impl ArrayLitBuilder {
   pub fn with_capacity(cap: usize) -> Self {
     Self {
+      base: None,
       run: Vec::with_capacity(cap),
       segments: Vec::new(),
     }
   }
 
   pub fn push(&mut self, val: Value) {
-    self.run.push(val);
+    match &mut self.base {
+      Some(base) => base.push(val),
+      None => self.run.push(val),
+    }
   }
 
   pub fn push_splat(&mut self, val: Value) -> Result<(), ErrorStack> {
@@ -789,7 +913,11 @@ impl ArrayLitBuilder {
       )));
     };
     match crate::seq_as_eager(&*seq) {
-      Some(eager) => self.run.extend(eager.inner.iter().cloned()),
+      Some(eager) => match &mut self.base {
+        Some(base) => eager.inner.iter().for_each(|v| base.push(v.clone())),
+        None if self.run.is_empty() => self.base = Some(eager.inner.clone()),
+        None => self.run.extend(eager.inner.iter().cloned()),
+      },
       None => {
         self.flush_run();
         self.segments.push(seq);
@@ -798,19 +926,24 @@ impl ArrayLitBuilder {
     Ok(())
   }
 
+  fn take_run(&mut self) -> SeqBuf {
+    self
+      .base
+      .take()
+      .unwrap_or_else(|| std::mem::take(&mut self.run).into())
+  }
+
   fn flush_run(&mut self) {
-    if !self.run.is_empty() {
-      let run = std::mem::take(&mut self.run);
-      self.segments.push(Rc::new(EagerSeq {
-        inner: Rc::new(run),
-      }));
+    let run = self.take_run();
+    if !run.is_empty() {
+      self.segments.push(Rc::new(EagerSeq { inner: run }));
     }
   }
 
   pub fn finish(mut self) -> Value {
     if self.segments.is_empty() {
       return Value::Sequence(Rc::new(EagerSeq {
-        inner: Rc::new(self.run),
+        inner: self.take_run(),
       }));
     }
     self.flush_run();

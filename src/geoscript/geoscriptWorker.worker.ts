@@ -180,19 +180,19 @@ const emptyPayload = (error: string, wasmTrap: boolean): WorkerRunPayload => ({
 
 const ATTR_ARITY = { float: 1, vec2: 2, vec3: 3, vec4: 4 };
 
+type MeshGeom = Pick<RenderedMeshPayload, 'verts' | 'indices' | 'normals' | 'attrs'>;
+
 /** `wanted` = attrs the mesh's material declares, by material id. Throws when the mesh lacks one. */
 const extractMesh = (
   ctxPtr: number,
   i: number,
   buffers: Transferable[],
-  wanted: (material: string) => Record<string, VertexAttrType>
+  wanted: (material: string) => Record<string, VertexAttrType>,
+  geoms: Map<string, MeshGeom>
 ): RenderedMeshPayload => {
   const material = Geoscript.geoscript_repl_get_rendered_mesh_material(ctxPtr, i);
   const want = wanted(material);
-  const verts = Geoscript.geoscript_repl_get_rendered_mesh_vertices(ctxPtr, i);
-  const indices = Geoscript.geoscript_repl_get_rendered_mesh_indices(ctxPtr, i);
-  const normals = Geoscript.geoscript_repl_get_rendered_mesh_normals(ctxPtr, i);
-  const attrs: RenderedMeshPayload['attrs'] = [];
+  const exported: { ix: number; name: string; itemSize: number }[] = [];
   const attrCount = Geoscript.geoscript_repl_get_rendered_mesh_attr_count(ctxPtr, i);
   const availableAttrs: Record<string, number> = {};
   for (let a = 0; a < attrCount; a += 1) {
@@ -200,8 +200,7 @@ const extractMesh = (
     const itemSize = Geoscript.geoscript_repl_get_rendered_mesh_attr_arity(ctxPtr, i, a);
     availableAttrs[name] = itemSize;
     if (name in want || Geoscript.geoscript_repl_get_rendered_mesh_attr_listed(ctxPtr, i, a)) {
-      const data = Geoscript.geoscript_repl_get_rendered_mesh_attr_data(ctxPtr, i, a);
-      attrs.push({ name, itemSize, data });
+      exported.push({ ix: a, name, itemSize });
     }
   }
   for (const [name, type] of Object.entries(want)) {
@@ -217,19 +216,33 @@ const extractMesh = (
         : `Material \`${material}\` declares vertex attribute \`${name}\` as ${type}, but the mesh rendered with it${where ? ` in \`${where}\`` : ''} has ${have} component${have === 1 ? '' : 's'} per vertex`
     );
   }
-  buffers.push(
-    verts.buffer as ArrayBuffer,
-    indices.buffer as ArrayBuffer,
-    ...attrs.map(a => a.data.buffer as ArrayBuffer)
-  );
-  if (normals) {
-    buffers.push(normals.buffer as ArrayBuffer);
+  const geomId = Geoscript.geoscript_repl_get_rendered_mesh_geom_id(ctxPtr, i);
+  const geomKey = `${geomId}:${exported.map(a => a.ix).join(',')}`;
+  let geom = geoms.get(geomKey);
+  if (!geom) {
+    geom = {
+      verts: Geoscript.geoscript_repl_get_rendered_mesh_vertices(ctxPtr, i),
+      indices: Geoscript.geoscript_repl_get_rendered_mesh_indices(ctxPtr, i),
+      normals: Geoscript.geoscript_repl_get_rendered_mesh_normals(ctxPtr, i),
+      attrs: exported.map(({ ix, name, itemSize }) => ({
+        name,
+        itemSize,
+        data: Geoscript.geoscript_repl_get_rendered_mesh_attr_data(ctxPtr, i, ix),
+      })),
+    };
+    geoms.set(geomKey, geom);
+    buffers.push(
+      geom.verts.buffer as ArrayBuffer,
+      geom.indices.buffer as ArrayBuffer,
+      ...geom.attrs.map(a => a.data.buffer as ArrayBuffer)
+    );
+    if (geom.normals) {
+      buffers.push(geom.normals.buffer as ArrayBuffer);
+    }
   }
   return {
-    verts,
-    indices,
-    normals,
-    attrs,
+    geomKey,
+    ...geom,
     availableAttrs,
     transform: Geoscript.geoscript_repl_get_rendered_mesh_transform(ctxPtr, i),
     material,
@@ -408,9 +421,10 @@ const runAttempt = (
   };
   const meshes: RenderedMeshPayload[] = [];
   const meshCount = Geoscript.geoscript_repl_get_rendered_mesh_count(ctxPtr);
+  const geoms = new Map<string, MeshGeom>();
   try {
     for (let i = 0; i < meshCount; i += 1) {
-      meshes.push(extractMesh(ctxPtr, i, buffers, wantedAttrs));
+      meshes.push(extractMesh(ctxPtr, i, buffers, wantedAttrs, geoms));
     }
   } catch (err) {
     return { payload: emptyPayload((err as Error).message, false), buffers: [] };

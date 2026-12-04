@@ -329,9 +329,7 @@ pub(crate) fn attr_impl(
     .keys()
     .map(|k| attr_value(ch, k))
     .collect();
-  Ok(Value::Sequence(Rc::new(EagerSeq {
-    inner: Rc::new(vals),
-  })))
+  Ok(Value::Sequence(Rc::new(EagerSeq::new(vals))))
 }
 
 pub(crate) fn attrs_impl(
@@ -346,9 +344,7 @@ pub(crate) fn attrs_impl(
     .into_iter()
     .map(|n| Value::String(n.clone()))
     .collect();
-  Ok(Value::Sequence(Rc::new(EagerSeq {
-    inner: Rc::new(vals),
-  })))
+  Ok(Value::Sequence(Rc::new(EagerSeq::new(vals))))
 }
 
 pub(crate) fn drop_attr_impl(
@@ -381,11 +377,7 @@ pub(crate) fn faces_impl(
     .enumerate()
     .map(|(i, k)| (k, i as i64))
     .collect();
-  let seq = |vals: Vec<Value>| {
-    Value::Sequence(Rc::new(EagerSeq {
-      inner: Rc::new(vals),
-    }))
-  };
+  let seq = |vals: Vec<Value>| Value::Sequence(Rc::new(EagerSeq::new(vals)));
   let faces = mesh
     .mesh
     .faces
@@ -852,7 +844,7 @@ pub(crate) fn split_by_field_impl(
   };
   let outside = wrap(parts.pop().unwrap());
   let inside = wrap(parts.pop().unwrap());
-  Ok(Value::Sequence(Rc::new(EagerSeq {
-    inner: Rc::new(vec![inside, outside]),
-  })))
+  Ok(Value::Sequence(Rc::new(EagerSeq::new(vec![
+    inside, outside,
+  ]))))
 }

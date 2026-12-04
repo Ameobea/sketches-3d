@@ -1,11 +1,13 @@
-var Module = (() => {
-  var _scriptName = import.meta.url;
-  
-  return (
-async function(moduleArg = {}) {
-  var moduleRtn;
+// This code implements the `-sMODULARIZE` settings by taking the generated
+// JS program code (INNER_JS_CODE) and wrapping it in a factory function.
 
+// When targeting node and ES6 we use `await import ..` in the generated code
+// so the outer function needs to be marked as async.
+async function Module(moduleArg = {}) {
+  var Module = moduleArg;
 // include: shell.js
+// include: minimum_runtime_check.js
+// end include: minimum_runtime_check.js
 // The Module object: Our interface to the outside world. We import
 // and export values on it. There are various ways Module can be used:
 // 1. Not defined. We create it here
@@ -19,37 +21,27 @@ async function(moduleArg = {}) {
 // after the generated code, you will need to define   var Module = {};
 // before the code. Then that object will be used in the code, and you
 // can continue to use Module afterwards as well.
-var Module = moduleArg;
-
-// Set up the promise that indicates the Module is initialized
-var readyPromiseResolve, readyPromiseReject;
-
-var readyPromise = new Promise((resolve, reject) => {
-  readyPromiseResolve = resolve;
-  readyPromiseReject = reject;
-});
-
 // Determine the runtime environment we are in. You can customize this by
 // setting the ENVIRONMENT setting at compile time (see settings.js).
 // Attempt to auto-detect the environment
-var ENVIRONMENT_IS_WEB = typeof window == "object";
+var ENVIRONMENT_IS_WEB = !!globalThis.window;
 
-var ENVIRONMENT_IS_WORKER = typeof WorkerGlobalScope != "undefined";
+var ENVIRONMENT_IS_WORKER = !!globalThis.WorkerGlobalScope;
 
 // N.b. Electron.js environment is simultaneously a NODE-environment, but
 // also a web environment.
-var ENVIRONMENT_IS_NODE = typeof process == "object" && typeof process.versions == "object" && typeof process.versions.node == "string" && process.type != "renderer";
+var ENVIRONMENT_IS_NODE = globalThis.process?.versions?.node && globalThis.process?.type != "renderer";
 
 if (ENVIRONMENT_IS_NODE) {
   // When building an ES module `require` is not normally available.
   // We need to use `createRequire()` to construct the require()` function.
-  const {createRequire} = await import("module");
+  const {createRequire} = await ((import("node:module")));
   /** @suppress{duplicate} */ var require = createRequire(import.meta.url);
 }
 
 // --pre-jses are emitted after the Module integration code, so that they can
 // refer to Module (if they choose; they can also define Module)
-// include: /Users/casey/dream/src/viz/wasm/manifold-build/source/bindings/wasm/bindings.js
+// include: /home/casey/dream/src/viz/wasm/manifold-build/source/bindings/wasm/bindings.js
 // Copyright 2022 The Manifold Authors.
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -69,7 +61,7 @@ Module.setup = function() {
   // https://github.com/oneapi-src/oneTBB/blob/master/WASM_Support.md#limitations
   Module.initTBB();
   // conversion utilities
-  function toVec(vec, list, f = (x => x)) {
+  function toVec(vec, list, f = x => x) {
     if (list) {
       for (let x of list) {
         vec.push_back(f(x));
@@ -77,13 +69,13 @@ Module.setup = function() {
     }
     return vec;
   }
-  function fromVec(vec, f = (x => x)) {
+  function fromVec(vec, f = x => x) {
     const result = [];
     const size = vec.size();
     for (let i = 0; i < size; i++) result.push(f(vec.get(i)));
     return result;
   }
-  function vec2polygons(vec, f = (x => x)) {
+  function vec2polygons(vec, f = x => x) {
     const result = [];
     const nPoly = vec.size();
     for (let i = 0; i < nPoly; i++) {
@@ -342,12 +334,12 @@ Module.setup = function() {
   };
   Module.Manifold.prototype.rayCast = function(origin, endpoint) {
     const vec = this._RayCast(vararg2vec3([ origin ]), vararg2vec3([ endpoint ]));
-    const result = fromVec(vec, hit => ({
+    const result = fromVec(vec, hit => (({
       faceID: hit.faceID,
       distance: hit.distance,
       position: [ "x", "y", "z" ].map(f => hit.position[f]),
       normal: [ "x", "y", "z" ].map(f => hit.normal[f])
-    }));
+    })));
     vec.delete();
     return result;
   };
@@ -758,23 +750,16 @@ Module.setup = function() {
   };
 };
 
-// end include: /Users/casey/dream/src/viz/wasm/manifold-build/source/bindings/wasm/bindings.js
-// Sometimes an existing Module object exists with properties
-// meant to overwrite the default module functionality. Here
-// we collect those properties and reapply _after_ we configure
-// the current environment's defaults to avoid having to be so
-// defensive during initialization.
-var moduleOverrides = {
-  ...Module
-};
-
-var arguments_ = [];
+// end include: /home/casey/dream/src/viz/wasm/manifold-build/source/bindings/wasm/bindings.js
+var programArgs = [];
 
 var thisProgram = "./this.program";
 
 var quit_ = (status, toThrow) => {
   throw toThrow;
 };
+
+var _scriptName = import.meta.url;
 
 // `/` should be present at the end if `scriptDirectory` is not empty
 var scriptDirectory = "";
@@ -792,13 +777,9 @@ var readAsync, readBinary;
 if (ENVIRONMENT_IS_NODE) {
   // These modules will usually be used on Node.js. Load them eagerly to avoid
   // the complexity of lazy-loading.
-  var fs = require("fs");
-  var nodePath = require("path");
-  // EXPORT_ES6 + ENVIRONMENT_IS_NODE always requires use of import.meta.url,
-  // since there's no way getting the current absolute path of the module when
-  // support for that is not available.
-  if (!import.meta.url.startsWith("data:")) {
-    scriptDirectory = nodePath.dirname(require("url").fileURLToPath(import.meta.url)) + "/";
+  var fs = require("node:fs");
+  if (_scriptName.startsWith("file:")) {
+    scriptDirectory = require("node:path").dirname(require("node:url").fileURLToPath(_scriptName)) + "/";
   }
   // include: node_shell_read.js
   readBinary = filename => {
@@ -814,11 +795,10 @@ if (ENVIRONMENT_IS_NODE) {
     return ret;
   };
   // end include: node_shell_read.js
-  if (!Module["thisProgram"] && process.argv.length > 1) {
+  if (process.argv.length > 1) {
     thisProgram = process.argv[1].replace(/\\/g, "/");
   }
-  arguments_ = process.argv.slice(2);
-  // MODULARIZE will export the module in the proper place outside, we don't need to export here
+  programArgs = process.argv.slice(2);
   quit_ = (status, toThrow) => {
     process.exitCode = status;
     throw toThrow;
@@ -827,29 +807,9 @@ if (ENVIRONMENT_IS_NODE) {
 // Node.js workers are detected as a combination of ENVIRONMENT_IS_WORKER and
 // ENVIRONMENT_IS_NODE.
 if (ENVIRONMENT_IS_WEB || ENVIRONMENT_IS_WORKER) {
-  if (ENVIRONMENT_IS_WORKER) {
-    // Check worker, not web, since window could be polyfilled
-    scriptDirectory = self.location.href;
-  } else if (typeof document != "undefined" && document.currentScript) {
-    // web
-    scriptDirectory = document.currentScript.src;
-  }
-  // When MODULARIZE, this JS may be executed later, after document.currentScript
-  // is gone, so we saved it, and we use it here instead of any other info.
-  if (_scriptName) {
-    scriptDirectory = _scriptName;
-  }
-  // blob urls look like blob:http://site.com/etc/etc and we cannot infer anything from them.
-  // otherwise, slice off the final part of the url to find the script directory.
-  // if scriptDirectory does not contain a slash, lastIndexOf will return -1,
-  // and scriptDirectory will correctly be replaced with an empty string.
-  // If scriptDirectory contains a query (starting with ?) or a fragment (starting with #),
-  // they are removed because they could contain a slash.
-  if (scriptDirectory.startsWith("blob:")) {
-    scriptDirectory = "";
-  } else {
-    scriptDirectory = scriptDirectory.slice(0, scriptDirectory.replace(/[?#].*/, "").lastIndexOf("/") + 1);
-  }
+  try {
+    scriptDirectory = new URL(".", _scriptName).href;
+  } catch {}
   {
     // include: web_or_worker_shell_read.js
     if (ENVIRONMENT_IS_WORKER) {
@@ -894,26 +854,10 @@ if (ENVIRONMENT_IS_WEB || ENVIRONMENT_IS_WORKER) {
   }
 } else {}
 
-var out = Module["print"] || console.log.bind(console);
+var out = console.log.bind(console);
 
-var err = Module["printErr"] || console.error.bind(console);
+var err = console.error.bind(console);
 
-// Merge back in the overrides
-Object.assign(Module, moduleOverrides);
-
-// Free the object hierarchy contained in the overrides, this lets the GC
-// reclaim data used.
-moduleOverrides = null;
-
-// Emit code to handle expected values on the Module object. This applies Module.x
-// to the proper local x. This has two benefits: first, we only emit it if it is
-// expected to arrive, and second, by using a local everywhere else that can be
-// minified.
-if (Module["arguments"]) arguments_ = Module["arguments"];
-
-if (Module["thisProgram"]) thisProgram = Module["thisProgram"];
-
-// perform assertions in shell.js after we set up out() and err(), as otherwise if an assertion fails it cannot print the message
 // end include: shell.js
 // include: preamble.js
 // === Preamble library stuff ===
@@ -924,11 +868,9 @@ if (Module["thisProgram"]) thisProgram = Module["thisProgram"];
 // You can also build docs locally as HTML or other formats in site/
 // An online HTML version (which may be of a different version of Emscripten)
 //    is up at http://kripken.github.io/emscripten-site/docs/api_reference/preamble.js.html
-var wasmBinary = Module["wasmBinary"];
+var wasmBinary;
 
 // Wasm globals
-var wasmMemory;
-
 //========================================
 // Runtime essentials
 //========================================
@@ -936,98 +878,76 @@ var wasmMemory;
 // set in exit() and abort()
 var ABORT = false;
 
-// Memory management
-var /** @type {!Int8Array} */ HEAP8, /** @type {!Uint8Array} */ HEAPU8, /** @type {!Int16Array} */ HEAP16, /** @type {!Uint16Array} */ HEAPU16, /** @type {!Int32Array} */ HEAP32, /** @type {!Uint32Array} */ HEAPU32, /** @type {!Float32Array} */ HEAPF32, /* BigInt64Array type is not correctly defined in closure
-/** not-@type {!BigInt64Array} */ HEAP64, /* BigUint64Array type is not correctly defined in closure
-/** not-t@type {!BigUint64Array} */ HEAPU64, /** @type {!Float64Array} */ HEAPF64;
-
-var runtimeInitialized = false;
-
 /**
  * Indicates whether filename is delivered via file protocol (as opposed to http/https)
  * @noinline
  */ var isFileURI = filename => filename.startsWith("file://");
 
-// include: runtime_shared.js
-// include: runtime_stack_check.js
-// end include: runtime_stack_check.js
+// include: runtime_common.js
 // include: runtime_exceptions.js
 // end include: runtime_exceptions.js
 // include: runtime_debug.js
 // end include: runtime_debug.js
-// include: memoryprofiler.js
-// end include: memoryprofiler.js
-function updateMemoryViews() {
-  var b = wasmMemory.buffer;
-  Module["HEAP8"] = HEAP8 = new Int8Array(b);
-  Module["HEAP16"] = HEAP16 = new Int16Array(b);
-  Module["HEAPU8"] = HEAPU8 = new Uint8Array(b);
-  Module["HEAPU16"] = HEAPU16 = new Uint16Array(b);
-  Module["HEAP32"] = HEAP32 = new Int32Array(b);
-  Module["HEAPU32"] = HEAPU32 = new Uint32Array(b);
-  Module["HEAPF32"] = HEAPF32 = new Float32Array(b);
-  Module["HEAPF64"] = HEAPF64 = new Float64Array(b);
-  Module["HEAP64"] = HEAP64 = new BigInt64Array(b);
-  Module["HEAPU64"] = HEAPU64 = new BigUint64Array(b);
+// Memory management
+var runtimeInitialized = false;
+
+// When ALLOW_MEMORY_GROWTH is enabled, the conversion from Wasm
+// memory to ArrayBuffer requires some additional logic.
+function getMemoryBuffer() {
+  return wasmMemory.buffer;
 }
 
-// end include: runtime_shared.js
+function updateMemoryViews() {
+  // If we already have a heap that is resizeable/growable buffer we don't
+  // need to do anything in updateMemoryViews.
+  if (HEAP8?.buffer?.resizable) return;
+  var b = getMemoryBuffer();
+  HEAP8 = new Int8Array(b);
+  HEAP16 = new Int16Array(b);
+  HEAPU8 = new Uint8Array(b);
+  HEAPU16 = new Uint16Array(b);
+  HEAP32 = new Int32Array(b);
+  HEAPU32 = new Uint32Array(b);
+  HEAPF32 = new Float32Array(b);
+  HEAPF64 = new Float64Array(b);
+  HEAP64 = new BigInt64Array(b);
+  HEAPU64 = new BigUint64Array(b);
+}
+
+// include: memoryprofiler.js
+// end include: memoryprofiler.js
+// end include: runtime_common.js
 function preRun() {
-  if (Module["preRun"]) {
-    if (typeof Module["preRun"] == "function") Module["preRun"] = [ Module["preRun"] ];
-    while (Module["preRun"].length) {
-      addOnPreRun(Module["preRun"].shift());
-    }
+  var preRun = Module["preRun"];
+  if (preRun) {
+    if (typeof preRun === "function") preRun = [ preRun ];
+    onPreRuns.push(...preRun);
   }
+  // Begin ATPRERUNS hooks
   callRuntimeCallbacks(onPreRuns);
 }
 
 function initRuntime() {
   runtimeInitialized = true;
+  // No ATINITS hooks
   wasmExports["J"]();
 }
 
 function postRun() {
-  if (Module["postRun"]) {
-    if (typeof Module["postRun"] == "function") Module["postRun"] = [ Module["postRun"] ];
-    while (Module["postRun"].length) {
-      addOnPostRun(Module["postRun"].shift());
-    }
+  var postRun = Module["postRun"];
+  if (postRun) {
+    if (typeof postRun === "function") postRun = [ postRun ];
+    onPostRuns.push(...postRun);
   }
+  // Begin ATPOSTRUNS hooks
   callRuntimeCallbacks(onPostRuns);
 }
 
-// A counter of dependencies for calling run(). If we need to
-// do asynchronous work before running, increment this and
-// decrement it. Incrementing must happen in a place like
-// Module.preRun (used by emcc to add file preloading).
-// Note that you can add dependencies in preRun, even though
-// it happens right before run - run will be postponed until
-// the dependencies are met.
-var runDependencies = 0;
-
-var dependenciesFulfilled = null;
-
-function addRunDependency(id) {
-  runDependencies++;
-  Module["monitorRunDependencies"]?.(runDependencies);
-}
-
-function removeRunDependency(id) {
-  runDependencies--;
-  Module["monitorRunDependencies"]?.(runDependencies);
-  if (runDependencies == 0) {
-    if (dependenciesFulfilled) {
-      var callback = dependenciesFulfilled;
-      dependenciesFulfilled = null;
-      callback();
-    }
-  }
-}
-
-/** @param {string|number=} what */ function abort(what) {
+/**
+ * @param {string|number=} what
+ */ function abort(what) {
   Module["onAbort"]?.(what);
-  what = "Aborted(" + what + ")";
+  what = `Aborted(${what})`;
   // TODO(sbc): Should we remove printing and leave it up to whoever
   // catches the exception?
   err(what);
@@ -1041,10 +961,6 @@ function removeRunDependency(id) {
   // a trap or not based on a hidden field within the object. So at the moment
   // we don't have a way of throwing a wasm trap from JS. TODO Make a JS API that
   // allows this in the wasm spec.
-  // Suppress closure compiler warning here. Closure compiler's builtin extern
-  // definition for WebAssembly.RuntimeError claims it takes no arguments even
-  // though it can.
-  // TODO(https://github.com/google/closure-compiler/pull/3913): Remove if/when upstream closure gets fixed.
   // See above, in the meantime, we resort to wasm code for trapping.
   // In case abort() is called before the module is initialized, wasmExports
   // and its exported '__trap' function is not available, in which case we throw
@@ -1056,12 +972,7 @@ function removeRunDependency(id) {
   if (runtimeInitialized) {
     ___trap();
   }
-  /** @suppress {checkTypes} */ var e = new WebAssembly.RuntimeError(what);
-  readyPromiseReject(e);
-  // Throw the error whether or not MODULARIZE is set because abort is used
-  // in code paths apart from instantiation where an exception is expected
-  // to be thrown when abort is called.
-  throw e;
+  throw new WebAssembly.RuntimeError(what);
 }
 
 var wasmBinaryFile;
@@ -1075,12 +986,11 @@ function findWasmBinary() {
 }
 
 function getBinarySync(file) {
-  if (file == wasmBinaryFile && wasmBinary) {
-    return new Uint8Array(wasmBinary);
-  }
   if (readBinary) {
     return readBinary(file);
   }
+  // Throwing a plain string here, even though it not normally advisable since
+  // this gets turning into an `abort` in instantiateArrayBuffer.
   throw "both async and sync fetching of the wasm failed";
 }
 
@@ -1089,8 +999,8 @@ async function getWasmBinary(binaryFile) {
   if (!wasmBinary) {
     // Fetch the binary using readAsync
     try {
-      var response = await readAsync(binaryFile);
-      return new Uint8Array(response);
+      // Await so a rejection is caught and falls back to getBinarySync.
+      return await readAsync(binaryFile);
     } catch {}
   }
   // Otherwise, getBinarySync should be able to get it synchronously
@@ -1109,7 +1019,7 @@ async function instantiateArrayBuffer(binaryFile, imports) {
 }
 
 async function instantiateAsync(binary, binaryFile, imports) {
-  if (!binary && typeof WebAssembly.instantiateStreaming == "function" && !isFileURI(binaryFile) && !ENVIRONMENT_IS_NODE) {
+  if (!binary && !isFileURI(binaryFile) && !ENVIRONMENT_IS_NODE) {
     try {
       var response = fetch(binaryFile, {
         credentials: "same-origin"
@@ -1128,9 +1038,10 @@ async function instantiateAsync(binary, binaryFile, imports) {
 
 function getWasmImports() {
   // prepare imports
-  return {
+  var imports = {
     "a": wasmImports
   };
+  return imports;
 }
 
 // Create the wasm instance.
@@ -1139,17 +1050,13 @@ async function createWasm() {
   // Load the wasm module and create an instance of using native support in the JS engine.
   // handle a generated wasm instance, receiving its exports and
   // performing other necessary setup
-  /** @param {WebAssembly.Module=} module*/ function receiveInstance(instance, module) {
+  function receiveInstance(instance) {
     wasmExports = instance.exports;
     wasmExports = applySignatureConversions(wasmExports);
-    wasmMemory = wasmExports["I"];
+    assignWasmExports(wasmExports);
     updateMemoryViews();
-    wasmTable = wasmExports["L"];
-    removeRunDependency("wasm-instantiate");
     return wasmExports;
   }
-  // wait for the pthread pool (if any)
-  addRunDependency("wasm-instantiate");
   // Prefer streaming instantiation if available.
   function receiveInstantiationResult(result) {
     // 'result' is a ResultObject object which has both the module and instance.
@@ -1165,24 +1072,16 @@ async function createWasm() {
   // performing.
   // Also pthreads and wasm workers initialize the wasm instance through this
   // path.
-  if (Module["instantiateWasm"]) {
-    return new Promise((resolve, reject) => {
-      Module["instantiateWasm"](info, (mod, inst) => {
-        receiveInstance(mod, inst);
-        resolve(mod.exports);
-      });
+  var instantiateWasm = Module["instantiateWasm"];
+  if (instantiateWasm) {
+    return new Promise(resolve => {
+      instantiateWasm(info, inst => resolve(receiveInstance(inst)));
     });
   }
   wasmBinaryFile ??= findWasmBinary();
-  try {
-    var result = await instantiateAsync(wasmBinary, wasmBinaryFile, info);
-    var exports = receiveInstantiationResult(result);
-    return exports;
-  } catch (e) {
-    // If instantiation fails, reject the module ready promise.
-    readyPromiseReject(e);
-    return Promise.reject(e);
-  }
+  var result = await instantiateAsync(wasmBinary, wasmBinaryFile, info);
+  var exports = receiveInstantiationResult(result);
+  return exports;
 }
 
 // end include: preamble.js
@@ -1195,6 +1094,8 @@ class ExitStatus {
   }
 }
 
+/** @type {!Int8Array} */ var HEAP8;
+
 var callRuntimeCallbacks = callbacks => {
   while (callbacks.length > 0) {
     // Pass the module as the first argument.
@@ -1204,96 +1105,17 @@ var callRuntimeCallbacks = callbacks => {
 
 var onPostRuns = [];
 
-var addOnPostRun = cb => onPostRuns.unshift(cb);
-
 var onPreRuns = [];
 
-var addOnPreRun = cb => onPreRuns.unshift(cb);
-
-/**
-     * @param {number} ptr
-     * @param {string} type
-     */ function getValue(ptr, type = "i8") {
-  if (type.endsWith("*")) type = "*";
-  switch (type) {
-   case "i1":
-    return HEAP8[ptr >>> 0];
-
-   case "i8":
-    return HEAP8[ptr >>> 0];
-
-   case "i16":
-    return HEAP16[((ptr) >>> 1) >>> 0];
-
-   case "i32":
-    return HEAP32[((ptr) >>> 2) >>> 0];
-
-   case "i64":
-    return HEAP64[((ptr) >>> 3)];
-
-   case "float":
-    return HEAPF32[((ptr) >>> 2) >>> 0];
-
-   case "double":
-    return HEAPF64[((ptr) >>> 3) >>> 0];
-
-   case "*":
-    return HEAPU32[((ptr) >>> 2) >>> 0];
-
-   default:
-    abort(`invalid type for getValue: ${type}`);
-  }
-}
-
-var noExitRuntime = Module["noExitRuntime"] || true;
-
-/**
-     * @param {number} ptr
-     * @param {number} value
-     * @param {string} type
-     */ function setValue(ptr, value, type = "i8") {
-  if (type.endsWith("*")) type = "*";
-  switch (type) {
-   case "i1":
-    HEAP8[ptr >>> 0] = value;
-    break;
-
-   case "i8":
-    HEAP8[ptr >>> 0] = value;
-    break;
-
-   case "i16":
-    HEAP16[((ptr) >>> 1) >>> 0] = value;
-    break;
-
-   case "i32":
-    HEAP32[((ptr) >>> 2) >>> 0] = value;
-    break;
-
-   case "i64":
-    HEAP64[((ptr) >>> 3)] = BigInt(value);
-    break;
-
-   case "float":
-    HEAPF32[((ptr) >>> 2) >>> 0] = value;
-    break;
-
-   case "double":
-    HEAPF64[((ptr) >>> 3) >>> 0] = value;
-    break;
-
-   case "*":
-    HEAPU32[((ptr) >>> 2) >>> 0] = value;
-    break;
-
-   default:
-    abort(`invalid type for setValue: ${type}`);
-  }
-}
+var noExitRuntime = true;
 
 var __abort_js = () => abort("");
 
-var structRegistrations = {};
+/** @type {!Uint32Array} */ var HEAPU32;
+
+/** @suppress {globalThis} */ function readPointer(pointer) {
+  return this.fromWireType(HEAPU32[((pointer) >>> 2) >>> 0]);
+}
 
 var runDestructors = destructors => {
   while (destructors.length) {
@@ -1303,22 +1125,58 @@ var runDestructors = destructors => {
   }
 };
 
-/** @suppress {globalThis} */ function readPointer(pointer) {
-  return this["fromWireType"](HEAPU32[((pointer) >>> 2) >>> 0]);
-}
+var stackAlloc = sz => __emscripten_stack_alloc(sz);
+
+var structRegistrations = {};
 
 var awaitingDependencies = {};
 
 var registeredTypes = {};
 
+class BindingError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "BindingError";
+  }
+}
+
+var throwBindingError = message => {
+  throw new BindingError(message);
+};
+
 var typeDependencies = {};
 
-var InternalError = Module["InternalError"] = class InternalError extends Error {
+/** @param {Object=} options */ function sharedRegisterType(typeID, registeredInstance, options = {}) {
+  var name = registeredInstance.name;
+  if (!typeID) {
+    throwBindingError(`type "${name}" must have a positive integer typeid pointer`);
+  }
+  if (registeredTypes[typeID]) {
+    if (options.ignoreDuplicateRegistrations) {
+      return;
+    } else {
+      throwBindingError(`Cannot register type '${name}' twice`);
+    }
+  }
+  registeredTypes[typeID] = registeredInstance;
+  delete typeDependencies[typeID];
+  if (awaitingDependencies[typeID]) {
+    var callbacks = awaitingDependencies[typeID];
+    delete awaitingDependencies[typeID];
+    callbacks.forEach(cb => cb());
+  }
+}
+
+/** @param {Object=} options */ function registerType(typeID, registeredInstance, options = {}) {
+  return sharedRegisterType(typeID, registeredInstance, options);
+}
+
+class InternalError extends Error {
   constructor(message) {
     super(message);
     this.name = "InternalError";
   }
-};
+}
 
 var throwInternalError = message => {
   throw new InternalError(message);
@@ -1338,15 +1196,12 @@ var whenDependentTypesAreResolved = (myTypes, dependentTypes, getTypeConverters)
   var typeConverters = new Array(dependentTypes.length);
   var unregisteredTypes = [];
   var registered = 0;
-  dependentTypes.forEach((dt, i) => {
-    if (registeredTypes.hasOwnProperty(dt)) {
+  for (let [i, dt] of dependentTypes.entries()) {
+    if (registeredTypes[dt]) {
       typeConverters[i] = registeredTypes[dt];
     } else {
       unregisteredTypes.push(dt);
-      if (!awaitingDependencies.hasOwnProperty(dt)) {
-        awaitingDependencies[dt] = [];
-      }
-      awaitingDependencies[dt].push(() => {
+      (awaitingDependencies[dt] ??= []).push(() => {
         typeConverters[i] = registeredTypes[dt];
         ++registered;
         if (registered === unregisteredTypes.length) {
@@ -1354,50 +1209,55 @@ var whenDependentTypesAreResolved = (myTypes, dependentTypes, getTypeConverters)
         }
       });
     }
-  });
+  }
   if (0 === unregisteredTypes.length) {
     onComplete(typeConverters);
   }
 };
 
-var INT53_MAX = 9007199254740992;
+/** @type {!Uint8Array} */ var HEAPU8;
 
-var INT53_MIN = -9007199254740992;
+var zeroMemory = (ptr, size) => HEAPU8.fill(0, ptr, ptr + size);
 
-var bigintToI53Checked = num => (num < INT53_MIN || num > INT53_MAX) ? NaN : Number(num);
-
-var __embind_finalize_value_object = function(structType) {
-  structType >>>= 0;
-  var reg = structRegistrations[structType];
-  delete structRegistrations[structType];
+function __embind_finalize_value_object(structTypeID) {
+  structTypeID >>>= 0;
+  var reg = structRegistrations[structTypeID];
+  delete structRegistrations[structTypeID];
   var rawConstructor = reg.rawConstructor;
   var rawDestructor = reg.rawDestructor;
+  var valueSize = reg.valueSize;
+  var isTrivial = reg.isTrivial;
   var fieldRecords = reg.fields;
-  var fieldTypes = fieldRecords.map(field => field.getterReturnType).concat(fieldRecords.map(field => field.setterArgumentType));
-  whenDependentTypesAreResolved([ structType ], fieldTypes, fieldTypes => {
+  var fieldTypeIDs = fieldRecords.map(field => field.getterReturnTypeID).concat(fieldRecords.map(field => field.setterArgumentTypeID));
+  whenDependentTypesAreResolved([ structTypeID ], fieldTypeIDs, fieldTypes => {
     var fields = {};
-    fieldRecords.forEach((field, i) => {
-      var fieldName = field.fieldName;
-      var getterReturnType = fieldTypes[i];
-      var optional = fieldTypes[i].optional;
-      var getter = field.getter;
-      var getterContext = field.getterContext;
-      var setterArgumentType = fieldTypes[i + fieldRecords.length];
-      var setter = field.setter;
-      var setterContext = field.setterContext;
-      fields[fieldName] = {
-        read: ptr => getterReturnType["fromWireType"](getter(getterContext, ptr)),
-        write: (ptr, o) => {
+    for (var [i, field] of fieldRecords.entries()) {
+      const getterReturnType = fieldTypes[i];
+      const getter = field.getter;
+      const getterContext = field.getterContext;
+      const setterArgumentType = fieldTypes[i + fieldRecords.length];
+      const setter = field.setter;
+      const setterContext = field.setterContext;
+      var write;
+      if (!setterArgumentType.usesDestructor && !setterArgumentType.argStackAlloc) {
+        // See the matching element-write logic in _embind_finalize_value_array.
+        write = (ptr, o) => setter(setterContext, ptr, setterArgumentType.toWireType(null, o));
+      } else {
+        write = (ptr, o) => {
           var destructors = [];
-          setter(setterContext, ptr, setterArgumentType["toWireType"](destructors, o));
+          setter(setterContext, ptr, setterArgumentType.toWireType(destructors, o));
           runDestructors(destructors);
-        },
-        optional
+        };
+      }
+      fields[field.fieldName] = {
+        read: ptr => getterReturnType.fromWireType(getter(getterContext, ptr)),
+        write,
+        optional: getterReturnType.optional
       };
-    });
+    }
     return [ {
       name: reg.name,
-      "fromWireType": ptr => {
+      fromWireType: ptr => {
         var rv = {};
         for (var i in fields) {
           rv[i] = fields[i].read(ptr);
@@ -1405,7 +1265,7 @@ var __embind_finalize_value_object = function(structType) {
         rawDestructor(ptr);
         return rv;
       },
-      "toWireType": (destructors, o) => {
+      toWireType: (destructors, o) => {
         // todo: Here we have an opportunity for -O3 level "unsafe" optimizations:
         // assume all fields are present without checking.
         for (var fieldName in fields) {
@@ -1413,88 +1273,65 @@ var __embind_finalize_value_object = function(structType) {
             throw new TypeError(`Missing field: "${fieldName}"`);
           }
         }
-        var ptr = rawConstructor();
+        var ptr;
+        if (isTrivial && !destructors) {
+          // See the matching branch in _embind_finalize_value_array: the
+          // invoker manages a stack frame, so the temporary lives on the
+          // wasm stack with no allocation and no destructor bookkeeping;
+          // zero-filled to match the heap path's value-initialization.
+          ptr = stackAlloc(valueSize);
+          zeroMemory(ptr, valueSize);
+        } else {
+          ptr = rawConstructor();
+          if (destructors) {
+            destructors.push(rawDestructor, ptr);
+          }
+        }
         for (fieldName in fields) {
           fields[fieldName].write(ptr, o[fieldName]);
         }
-        if (destructors !== null) {
-          destructors.push(rawDestructor, ptr);
-        }
         return ptr;
       },
-      argPackAdvance: GenericWireTypeSize,
-      "readValueFromPointer": readPointer,
-      destructorFunction: rawDestructor
+      readValueFromPointer: readPointer,
+      usesDestructor: !isTrivial,
+      argStackAlloc: isTrivial
     } ];
   });
-};
+}
 
-var embindRepr = v => {
-  if (v === null) {
-    return "null";
-  }
-  var t = typeof v;
-  if (t === "object" || t === "array" || t === "function") {
-    return v.toString();
-  } else {
-    return "" + v;
-  }
-};
+var AsciiToString_cache = {};
 
-var embind_init_charCodes = () => {
-  var codes = new Array(256);
-  for (var i = 0; i < 256; ++i) {
-    codes[i] = String.fromCharCode(i);
-  }
-  embind_charCodes = codes;
-};
-
-var embind_charCodes;
-
-var readLatin1String = ptr => {
-  var ret = "";
-  var c = ptr;
-  while (HEAPU8[c >>> 0]) {
-    ret += embind_charCodes[HEAPU8[c++ >>> 0]];
-  }
-  return ret;
-};
-
-var BindingError = Module["BindingError"] = class BindingError extends Error {
-  constructor(message) {
-    super(message);
-    this.name = "BindingError";
-  }
-};
-
-var throwBindingError = message => {
-  throw new BindingError(message);
-};
-
-/** @param {Object=} options */ function sharedRegisterType(rawType, registeredInstance, options = {}) {
-  var name = registeredInstance.name;
-  if (!rawType) {
-    throwBindingError(`type "${name}" must have a positive integer typeid pointer`);
-  }
-  if (registeredTypes.hasOwnProperty(rawType)) {
-    if (options.ignoreDuplicateRegistrations) {
-      return;
-    } else {
-      throwBindingError(`Cannot register type '${name}' twice`);
+var AsciiToString = ptr => {
+  ptr >>>= 0;
+  var origPtr = ptr;
+  var useCache = ptr >= 1024 && ptr < 25125;
+  if (useCache) {
+    var rtn = AsciiToString_cache[origPtr];
+    if (rtn != null) {
+      return rtn;
     }
   }
-  registeredTypes[rawType] = registeredInstance;
-  delete typeDependencies[rawType];
-  if (awaitingDependencies.hasOwnProperty(rawType)) {
-    var callbacks = awaitingDependencies[rawType];
-    delete awaitingDependencies[rawType];
-    callbacks.forEach(cb => cb());
+  var str = "";
+  while (1) {
+    var ch = HEAPU8[ptr++ >>> 0];
+    if (!ch) break;
+    str += String.fromCharCode(ch);
   }
-}
+  if (useCache) {
+    AsciiToString_cache[origPtr] = str;
+  }
+  return str;
+};
 
-/** @param {Object=} options */ function registerType(rawType, registeredInstance, options = {}) {
-  return sharedRegisterType(rawType, registeredInstance, options);
-}
+/** @type {!Int16Array} */ var HEAP16;
+
+/** @type {!Int32Array} */ var HEAP32;
+
+/** not-@type {!BigInt64Array} */ var HEAP64;
+
+/** @type {!Uint16Array} */ var HEAPU16;
+
+/** not-@type {!BigUint64Array} */ var HEAPU64;
 
 var integerReadValueFromPointer = (name, width, signed) => {
   // integers are quite common, so generate very specialized functions
@@ -1509,81 +1346,58 @@ var integerReadValueFromPointer = (name, width, signed) => {
     return signed ? pointer => HEAP32[((pointer) >>> 2) >>> 0] : pointer => HEAPU32[((pointer) >>> 2) >>> 0];
 
    case 8:
-    return signed ? pointer => HEAP64[((pointer) >>> 3)] : pointer => HEAPU64[((pointer) >>> 3)];
+    return signed ? pointer => HEAP64[((pointer) >>> 3) >>> 0] : pointer => HEAPU64[((pointer) >>> 3) >>> 0];
 
    default:
     throw new TypeError(`invalid integer width (${width}): ${name}`);
   }
 };
 
-/** @suppress {globalThis} */ function __embind_register_bigint(primitiveType, name, size, minRange, maxRange) {
-  primitiveType >>>= 0;
+/** @suppress {globalThis} */ function __embind_register_bigint(typeID, name, size, minRange, maxRange) {
+  typeID >>>= 0;
   name >>>= 0;
   size >>>= 0;
-  name = readLatin1String(name);
-  var isUnsignedType = (name.indexOf("u") != -1);
-  // maxRange comes through as -1 for uint64_t (see issue 13902). Work around that temporarily
+  name = AsciiToString(name);
+  const isUnsignedType = minRange === 0n;
+  let fromWireType = value => value;
   if (isUnsignedType) {
-    maxRange = (1n << 64n) - 1n;
+    // uint64 get converted to int64 in ABI, fix them up like we do for 32-bit integers.
+    const bitSize = size * 8;
+    fromWireType = value => BigInt.asUintN(bitSize, value);
+    maxRange = fromWireType(maxRange);
   }
-  registerType(primitiveType, {
+  registerType(typeID, {
     name,
-    "fromWireType": value => value,
-    "toWireType": function(destructors, value) {
-      if (typeof value != "bigint" && typeof value != "number") {
-        throw new TypeError(`Cannot convert "${embindRepr(value)}" to ${this.name}`);
-      }
-      if (typeof value == "number") {
+    fromWireType,
+    toWireType: (destructors, value) => {
+      if (typeof value === "number") {
         value = BigInt(value);
       }
       return value;
     },
-    argPackAdvance: GenericWireTypeSize,
-    "readValueFromPointer": integerReadValueFromPointer(name, size, !isUnsignedType),
-    destructorFunction: null
+    readValueFromPointer: integerReadValueFromPointer(name, size, !isUnsignedType)
   });
 }
 
-var GenericWireTypeSize = 8;
-
-/** @suppress {globalThis} */ function __embind_register_bool(rawType, name, trueValue, falseValue) {
-  rawType >>>= 0;
+/** @suppress {globalThis} */ function __embind_register_bool(typeID, name, trueValue, falseValue) {
+  typeID >>>= 0;
   name >>>= 0;
-  name = readLatin1String(name);
-  registerType(rawType, {
+  name = AsciiToString(name);
+  registerType(typeID, {
     name,
-    "fromWireType": function(wt) {
+    fromWireType: function(wt) {
       // ambiguous emscripten ABI: sometimes return values are
       // true or false, and sometimes integers (0 or 1)
       return !!wt;
     },
-    "toWireType": function(destructors, o) {
+    toWireType: function(destructors, o) {
       return o ? trueValue : falseValue;
     },
-    argPackAdvance: GenericWireTypeSize,
-    "readValueFromPointer": function(pointer) {
-      return this["fromWireType"](HEAPU8[pointer >>> 0]);
-    },
-    destructorFunction: null
+    readValueFromPointer: function(pointer) {
+      return this.fromWireType(HEAPU8[pointer >>> 0]);
+    }
   });
 }
-
-var shallowCopyInternalPointer = o => ({
-  count: o.count,
-  deleteScheduled: o.deleteScheduled,
-  preservePointerOnDelete: o.preservePointerOnDelete,
-  ptr: o.ptr,
-  ptrType: o.ptrType,
-  smartPtr: o.smartPtr,
-  smartPtrType: o.smartPtrType
-});
-
-var throwInstanceAlreadyDeleted = obj => {
-  function getInstanceTypeName(handle) {
-    return handle.$$.ptrType.registeredClass.name;
-  }
-  throwBindingError(getInstanceTypeName(obj) + " instance already deleted");
-};
 
 var finalizationRegistry = false;
 
@@ -1605,130 +1419,8 @@ var releaseClassHandle = $$ => {
   }
 };
 
-var downcastPointer = (ptr, ptrClass, desiredClass) => {
-  if (ptrClass === desiredClass) {
-    return ptr;
-  }
-  if (undefined === desiredClass.baseClass) {
-    return null;
-  }
-  var rv = downcastPointer(ptr, ptrClass, desiredClass.baseClass);
-  if (rv === null) {
-    return null;
-  }
-  return desiredClass.downcast(rv);
-};
-
-var registeredPointers = {};
-
-var registeredInstances = {};
-
-var getBasestPointer = (class_, ptr) => {
-  if (ptr === undefined) {
-    throwBindingError("ptr should not be undefined");
-  }
-  while (class_.baseClass) {
-    ptr = class_.upcast(ptr);
-    class_ = class_.baseClass;
-  }
-  return ptr;
-};
-
-var getInheritedInstance = (class_, ptr) => {
-  ptr = getBasestPointer(class_, ptr);
-  return registeredInstances[ptr];
-};
-
-var makeClassHandle = (prototype, record) => {
-  if (!record.ptrType || !record.ptr) {
-    throwInternalError("makeClassHandle requires ptr and ptrType");
-  }
-  var hasSmartPtrType = !!record.smartPtrType;
-  var hasSmartPtr = !!record.smartPtr;
-  if (hasSmartPtrType !== hasSmartPtr) {
-    throwInternalError("Both smartPtrType and smartPtr must be specified");
-  }
-  record.count = {
-    value: 1
-  };
-  return attachFinalizer(Object.create(prototype, {
-    $$: {
-      value: record,
-      writable: true
-    }
-  }));
-};
-
-/** @suppress {globalThis} */ function RegisteredPointer_fromWireType(ptr) {
-  // ptr is a raw pointer (or a raw smartpointer)
-  // rawPointer is a maybe-null raw pointer
-  var rawPointer = this.getPointee(ptr);
-  if (!rawPointer) {
-    this.destructor(ptr);
-    return null;
-  }
-  var registeredInstance = getInheritedInstance(this.registeredClass, rawPointer);
-  if (undefined !== registeredInstance) {
-    // JS object has been neutered, time to repopulate it
-    if (0 === registeredInstance.$$.count.value) {
-      registeredInstance.$$.ptr = rawPointer;
-      registeredInstance.$$.smartPtr = ptr;
-      return registeredInstance["clone"]();
-    } else {
-      // else, just increment reference count on existing object
-      // it already has a reference to the smart pointer
-      var rv = registeredInstance["clone"]();
-      this.destructor(ptr);
-      return rv;
-    }
-  }
-  function makeDefaultHandle() {
-    if (this.isSmartPointer) {
-      return makeClassHandle(this.registeredClass.instancePrototype, {
-        ptrType: this.pointeeType,
-        ptr: rawPointer,
-        smartPtrType: this,
-        smartPtr: ptr
-      });
-    } else {
-      return makeClassHandle(this.registeredClass.instancePrototype, {
-        ptrType: this,
-        ptr
-      });
-    }
-  }
-  var actualType = this.registeredClass.getActualType(rawPointer);
-  var registeredPointerRecord = registeredPointers[actualType];
-  if (!registeredPointerRecord) {
-    return makeDefaultHandle.call(this);
-  }
-  var toType;
-  if (this.isConst) {
-    toType = registeredPointerRecord.constPointerType;
-  } else {
-    toType = registeredPointerRecord.pointerType;
-  }
-  var dp = downcastPointer(rawPointer, this.registeredClass, toType.registeredClass);
-  if (dp === null) {
-    return makeDefaultHandle.call(this);
-  }
-  if (this.isSmartPointer) {
-    return makeClassHandle(toType.registeredClass.instancePrototype, {
-      ptrType: toType,
-      ptr: dp,
-      smartPtrType: this,
-      smartPtr: ptr
-    });
-  } else {
-    return makeClassHandle(toType.registeredClass.instancePrototype, {
-      ptrType: toType,
-      ptr: dp
-    });
-  }
-}
-
 var attachFinalizer = handle => {
-  if ("undefined" === typeof FinalizationRegistry) {
+  if (!globalThis.FinalizationRegistry) {
     attachFinalizer = handle => handle;
     return handle;
   }
@@ -1755,6 +1447,8 @@ var attachFinalizer = handle => {
   return attachFinalizer(handle);
 };
 
+var delayFunction;
+
 var deletionQueue = [];
 
 var flushPendingDeletes = () => {
@@ -1765,7 +1459,22 @@ var flushPendingDeletes = () => {
   }
 };
 
-var delayFunction;
+var shallowCopyInternalPointer = o => (({
+  count: o.count,
+  deleteScheduled: o.deleteScheduled,
+  preservePointerOnDelete: o.preservePointerOnDelete,
+  ptr: o.ptr,
+  ptrType: o.ptrType,
+  smartPtr: o.smartPtr,
+  smartPtrType: o.smartPtrType
+}));
+
+var throwInstanceAlreadyDeleted = obj => {
+  function getInstanceTypeName(handle) {
+    return handle.$$.ptrType.registeredClass.name;
+  }
+  throwBindingError(getInstanceTypeName(obj) + " instance already deleted");
+};
 
 var init_ClassHandle = () => {
   let proto = ClassHandle.prototype;
@@ -1851,59 +1560,6 @@ var init_ClassHandle = () => {
 
 /** @constructor */ function ClassHandle() {}
 
-var createNamedFunction = (name, func) => Object.defineProperty(func, "name", {
-  value: name
-});
-
-var ensureOverloadTable = (proto, methodName, humanName) => {
-  if (undefined === proto[methodName].overloadTable) {
-    var prevFunc = proto[methodName];
-    // Inject an overload resolver function that routes to the appropriate overload based on the number of arguments.
-    proto[methodName] = function(...args) {
-      // TODO This check can be removed in -O3 level "unsafe" optimizations.
-      if (!proto[methodName].overloadTable.hasOwnProperty(args.length)) {
-        throwBindingError(`Function '${humanName}' called with an invalid number of arguments (${args.length}) - expects one of (${proto[methodName].overloadTable})!`);
-      }
-      return proto[methodName].overloadTable[args.length].apply(this, args);
-    };
-    // Move the previous function into the overload table.
-    proto[methodName].overloadTable = [];
-    proto[methodName].overloadTable[prevFunc.argCount] = prevFunc;
-  }
-};
-
-/** @param {number=} numArguments */ var exposePublicSymbol = (name, value, numArguments) => {
-  if (Module.hasOwnProperty(name)) {
-    if (undefined === numArguments || (undefined !== Module[name].overloadTable && undefined !== Module[name].overloadTable[numArguments])) {
-      throwBindingError(`Cannot register public name '${name}' twice`);
-    }
-    // We are exposing a function with the same name as an existing function. Create an overload table and a function selector
-    // that routes between the two.
-    ensureOverloadTable(Module, name, name);
-    if (Module[name].overloadTable.hasOwnProperty(numArguments)) {
-      throwBindingError(`Cannot register multiple overloads of a function with the same number of arguments (${numArguments})!`);
-    }
-    // Add the new function into the overload table.
-    Module[name].overloadTable[numArguments] = value;
-  } else {
-    Module[name] = value;
-    Module[name].argCount = numArguments;
-  }
-};
-
-var char_0 = 48;
-
-var char_9 = 57;
-
-var makeLegalFunctionName = name => {
-  name = name.replace(/[^a-zA-Z0-9_]/g, "$");
-  var f = name.charCodeAt(0);
-  if (f >= char_0 && f <= char_9) {
-    return `_${name}`;
-  }
-  return name;
-};
-
 /** @constructor */ function RegisteredClass(name, constructor, instancePrototype, rawDestructor, baseClass, getActualType, upcast, downcast) {
   this.name = name;
   this.constructor = constructor;
@@ -1915,6 +1571,18 @@ var makeLegalFunctionName = name => {
   this.downcast = downcast;
   this.pureVirtualFunctions = [];
 }
+
+var embindRepr = v => {
+  if (v === null) {
+    return "null";
+  }
+  var t = typeof v;
+  if (t === "object" || t === "array" || t === "function") {
+    return v.toString();
+  } else {
+    return "" + v;
+  }
+};
 
 var upcastPointer = (ptr, ptrClass, desiredClass) => {
   while (ptrClass !== desiredClass) {
@@ -1944,6 +1612,42 @@ var upcastPointer = (ptr, ptrClass, desiredClass) => {
   var ptr = upcastPointer(handle.$$.ptr, handleClass, this.registeredClass);
   return ptr;
 }
+
+var emval_freelist = [];
+
+var emval_handles = [ 0, 1, , 1, null, 1, true, 1, false, 1 ];
+
+var Emval = {
+  toValue: handle => {
+    if (!handle) {
+      throwBindingError(`Cannot use deleted val. handle = ${handle}`);
+    }
+    return emval_handles[handle];
+  },
+  toHandle: value => {
+    switch (value) {
+     case undefined:
+      return 2;
+
+     case null:
+      return 4;
+
+     case true:
+      return 6;
+
+     case false:
+      return 8;
+
+     default:
+      {
+        const handle = emval_freelist.pop() || emval_handles.length;
+        emval_handles[handle] = value;
+        emval_handles[handle + 1] = 1;
+        return handle;
+      }
+    }
+  }
+};
 
 /** @suppress {globalThis} */ function genericPointerToWireType(destructors, handle) {
   var ptr;
@@ -1981,7 +1685,6 @@ var upcastPointer = (ptr, ptrClass, desiredClass) => {
     }
     switch (this.sharingPolicy) {
      case 0:
-      // NONE
       // no upcasting
       if (handle.$$.smartPtrType === this) {
         ptr = handle.$$.smartPtr;
@@ -1991,12 +1694,10 @@ var upcastPointer = (ptr, ptrClass, desiredClass) => {
       break;
 
      case 1:
-      // INTRUSIVE
       ptr = handle.$$.smartPtr;
       break;
 
      case 2:
-      // BY_EMVAL
       if (handle.$$.smartPtrType === this) {
         ptr = handle.$$.smartPtr;
       } else {
@@ -2009,11 +1710,149 @@ var upcastPointer = (ptr, ptrClass, desiredClass) => {
       break;
 
      default:
-      throwBindingError("Unsupporting sharing policy");
+      throwBindingError("Unsupported sharing policy");
     }
   }
   return ptr;
 }
+
+var downcastPointer = (ptr, ptrClass, desiredClass) => {
+  if (ptrClass === desiredClass) {
+    return ptr;
+  }
+  if (undefined === desiredClass.baseClass) {
+    return null;
+  }
+  var rv = downcastPointer(ptr, ptrClass, desiredClass.baseClass);
+  if (rv === null) {
+    return null;
+  }
+  return desiredClass.downcast(rv);
+};
+
+var getBasestPointer = (class_, ptr) => {
+  if (ptr === undefined) {
+    throwBindingError("ptr should not be undefined");
+  }
+  while (class_.baseClass) {
+    ptr = class_.upcast(ptr);
+    class_ = class_.baseClass;
+  }
+  return ptr;
+};
+
+var registeredInstances = new Map;
+
+var getInheritedInstance = (class_, ptr) => {
+  ptr = getBasestPointer(class_, ptr);
+  return registeredInstances.get(ptr);
+};
+
+var makeClassHandle = (prototype, record) => {
+  if (!record.ptrType || !record.ptr) {
+    throwInternalError("makeClassHandle requires ptr and ptrType");
+  }
+  var hasSmartPtrType = !!record.smartPtrType;
+  var hasSmartPtr = !!record.smartPtr;
+  if (hasSmartPtrType !== hasSmartPtr) {
+    throwInternalError("Both smartPtrType and smartPtr must be specified");
+  }
+  record.count = {
+    value: 1
+  };
+  return attachFinalizer(Object.create(prototype, {
+    $$: {
+      value: record,
+      writable: true
+    }
+  }));
+};
+
+var registeredPointers = {};
+
+/** @suppress {globalThis} */ function RegisteredPointer_fromWireType(ptr) {
+  // ptr is a raw pointer (or a raw smartpointer)
+  // rawPointer is a maybe-null raw pointer
+  var rawPointer = this.getPointee(ptr);
+  if (!rawPointer) {
+    this.destructor(ptr);
+    return null;
+  }
+  var registeredInstance = getInheritedInstance(this.registeredClass, rawPointer);
+  if (undefined !== registeredInstance) {
+    // JS object has been neutered, time to repopulate it
+    if (0 === registeredInstance.$$.count.value) {
+      registeredInstance.$$.ptr = rawPointer;
+      registeredInstance.$$.smartPtr = ptr;
+      return registeredInstance["clone"]();
+    } else {
+      // else, just increment reference count on existing object
+      // it already has a reference to the smart pointer
+      var rv = registeredInstance["clone"]();
+      this.destructor(ptr);
+      return rv;
+    }
+  }
+  function makeDefaultHandle() {
+    if (this.isSmartPointer) {
+      return makeClassHandle(this.registeredClass.instancePrototype, {
+        ptrType: this.pointeeType,
+        ptr: rawPointer,
+        smartPtrType: this,
+        smartPtr: ptr
+      });
+    } else {
+      return makeClassHandle(this.registeredClass.instancePrototype, {
+        ptrType: this,
+        ptr
+      });
+    }
+  }
+  var actualType = this.registeredClass.getActualType(rawPointer);
+  var registeredPointerRecord = registeredPointers[actualType];
+  if (!registeredPointerRecord) {
+    return makeDefaultHandle.call(this);
+  }
+  var toType;
+  if (this.isConst) {
+    toType = registeredPointerRecord.constPointerType;
+  } else {
+    toType = registeredPointerRecord.pointerType;
+  }
+  var dp = downcastPointer(rawPointer, this.registeredClass, toType.registeredClass);
+  if (dp === null) {
+    return makeDefaultHandle.call(this);
+  }
+  if (this.isSmartPointer) {
+    return makeClassHandle(toType.registeredClass.instancePrototype, {
+      ptrType: toType,
+      ptr: dp,
+      smartPtrType: this,
+      smartPtr: ptr
+    });
+  } else {
+    return makeClassHandle(toType.registeredClass.instancePrototype, {
+      ptrType: toType,
+      ptr: dp
+    });
+  }
+}
+
+var init_RegisteredPointer = () => {
+  Object.assign(RegisteredPointer.prototype, {
+    getPointee(ptr) {
+      if (this.rawGetPointee) {
+        ptr = this.rawGetPointee(ptr);
+      }
+      return ptr;
+    },
+    destructor(ptr) {
+      this.rawDestructor?.(ptr);
+    },
+    readValueFromPointer: readPointer,
+    fromWireType: RegisteredPointer_fromWireType
+  });
+};
 
 /** @suppress {globalThis} */ function nonConstNoSmartPtrRawPointerToWireType(destructors, handle) {
   if (handle === null) {
@@ -2036,31 +1875,14 @@ var upcastPointer = (ptr, ptrClass, desiredClass) => {
   return ptr;
 }
 
-var init_RegisteredPointer = () => {
-  Object.assign(RegisteredPointer.prototype, {
-    getPointee(ptr) {
-      if (this.rawGetPointee) {
-        ptr = this.rawGetPointee(ptr);
-      }
-      return ptr;
-    },
-    destructor(ptr) {
-      this.rawDestructor?.(ptr);
-    },
-    argPackAdvance: GenericWireTypeSize,
-    "readValueFromPointer": readPointer,
-    "fromWireType": RegisteredPointer_fromWireType
-  });
-};
-
 /** @constructor
-      @param {*=} pointeeType,
-      @param {*=} sharingPolicy,
-      @param {*=} rawGetPointee,
-      @param {*=} rawConstructor,
-      @param {*=} rawShare,
-      @param {*=} rawDestructor,
-       */ function RegisteredPointer(name, registeredClass, isReference, isConst, // smart pointer properties
+    @param {*=} pointeeType,
+    @param {*=} sharingPolicy,
+    @param {*=} rawGetPointee,
+    @param {*=} rawConstructor,
+    @param {*=} rawShare,
+    @param {*=} rawDestructor,
+     */ function RegisteredPointer(name, registeredClass, isReference, isConst, // smart pointer properties
 isSmartPointer, pointeeType, sharingPolicy, rawGetPointee, rawConstructor, rawShare, rawDestructor) {
   this.name = name;
   this.registeredClass = registeredClass;
@@ -2076,19 +1898,112 @@ isSmartPointer, pointeeType, sharingPolicy, rawGetPointee, rawConstructor, rawSh
   this.rawDestructor = rawDestructor;
   if (!isSmartPointer && registeredClass.baseClass === undefined) {
     if (isConst) {
-      this["toWireType"] = constNoSmartPtrRawPointerToWireType;
-      this.destructorFunction = null;
+      this.toWireType = constNoSmartPtrRawPointerToWireType;
     } else {
-      this["toWireType"] = nonConstNoSmartPtrRawPointerToWireType;
-      this.destructorFunction = null;
+      this.toWireType = nonConstNoSmartPtrRawPointerToWireType;
     }
   } else {
-    this["toWireType"] = genericPointerToWireType;
+    this.toWireType = genericPointerToWireType;
+    if (isSmartPointer) {
+      this.usesDestructor = true;
+    }
   }
 }
 
+var createNamedFunction = (name, func) => Object.defineProperty(func, "name", {
+  value: name
+});
+
+var wasmTableMirror = [];
+
+var getWasmTableEntry = funcPtr => {
+  var func = wasmTableMirror[funcPtr];
+  if (!func) {
+    /** @suppress {checkTypes} */ wasmTableMirror[funcPtr] = func = wasmTable.get(funcPtr);
+  }
+  return func;
+};
+
+var dynCall = (sig, ptr, args = [], promising = false) => {
+  var func = getWasmTableEntry(ptr);
+  var rtn = func(...args);
+  function convert(rtn) {
+    return sig[0] == "p" ? rtn >>> 0 : rtn;
+  }
+  return convert(rtn);
+};
+
+var getDynCaller = (sig, ptr, promising = false) => (...args) => dynCall(sig, ptr, args, promising);
+
+var embind__requireFunction = (signature, rawFunction, isAsync = false) => {
+  signature = AsciiToString(signature);
+  function makeDynCaller() {
+    if (signature.includes("p")) {
+      return getDynCaller(signature, rawFunction, isAsync);
+    }
+    var rtn = getWasmTableEntry(rawFunction);
+    return rtn;
+  }
+  var fp = makeDynCaller();
+  if (typeof fp !== "function") {
+    throwBindingError(`unknown function pointer with signature ${signature}: ${rawFunction}`);
+  }
+  return fp;
+};
+
+var ensureOverloadTable = (proto, methodName, humanName) => {
+  if (undefined === proto[methodName].overloadTable) {
+    var prevFunc = proto[methodName];
+    // Inject an overload resolver function that routes to the appropriate overload based on the number of arguments.
+    proto[methodName] = function(...args) {
+      // TODO This check can be removed in -O3 level "unsafe" optimizations.
+      if (!proto[methodName].overloadTable[args.length]) {
+        throwBindingError(`Function '${humanName}' called with an invalid number of arguments (${args.length}) - expects one of (${proto[methodName].overloadTable})!`);
+      }
+      return proto[methodName].overloadTable[args.length].apply(this, args);
+    };
+    // Move the previous function into the overload table.
+    proto[methodName].overloadTable = [];
+    proto[methodName].overloadTable[prevFunc.argCount] = prevFunc;
+  }
+};
+
+/** @type {function(?, ?): boolean} */ var hasOwn = Object.hasOwn;
+
+/** @param {number=} numArguments */ var exposePublicSymbol = (name, value, numArguments) => {
+  if (hasOwn(Module, name)) {
+    if (undefined === numArguments || (undefined !== Module[name].overloadTable && undefined !== Module[name].overloadTable[numArguments])) {
+      throwBindingError(`Cannot register public name '${name}' twice`);
+    }
+    // We are exposing a function with the same name as an existing function. Create an overload table and a function selector
+    // that routes between the two.
+    ensureOverloadTable(Module, name, name);
+    if (Module[name].overloadTable[numArguments]) {
+      throwBindingError(`Cannot register multiple overloads of a function with the same number of arguments (${numArguments})!`);
+    }
+    // Add the new function into the overload table.
+    Module[name].overloadTable[numArguments] = value;
+  } else {
+    Module[name] = value;
+    Module[name].argCount = numArguments;
+  }
+};
+
+const char_0 = 48;
+
+const char_9 = 57;
+
+var makeLegalFunctionName = name => {
+  name = name.replace(/[^a-zA-Z0-9_]/g, "$");
+  var f = name.charCodeAt(0);
+  if (f >= char_0 && f <= char_9) {
+    return `_${name}`;
+  }
+  return name;
+};
+
 /** @param {number=} numArguments */ var replacePublicSymbol = (name, value, numArguments) => {
-  if (!Module.hasOwnProperty(name)) {
+  if (!hasOwn(Module, name)) {
     throwInternalError("Replacing nonexistent public symbol");
   }
   // If there's an overload table for this symbol, replace the symbol in the overload table instead.
@@ -2100,66 +2015,11 @@ isSmartPointer, pointeeType, sharingPolicy, rawGetPointee, rawConstructor, rawSh
   }
 };
 
-var wasmTableMirror = [];
+class UnboundTypeError extends Error {}
 
-/** @type {WebAssembly.Table} */ var wasmTable;
-
-var getWasmTableEntry = funcPtr => {
-  var func = wasmTableMirror[funcPtr];
-  if (!func) {
-    /** @suppress {checkTypes} */ wasmTableMirror[funcPtr] = func = wasmTable.get(funcPtr);
-  }
-  return func;
-};
-
-var dynCall = (sig, ptr, args = []) => {
-  var rtn = getWasmTableEntry(ptr)(...args);
-  return sig[0] == "p" ? rtn >>> 0 : rtn;
-};
-
-var getDynCaller = (sig, ptr) => (...args) => dynCall(sig, ptr, args);
-
-var embind__requireFunction = (signature, rawFunction) => {
-  signature = readLatin1String(signature);
-  function makeDynCaller() {
-    if (signature.includes("p")) {
-      return getDynCaller(signature, rawFunction);
-    }
-    return getWasmTableEntry(rawFunction);
-  }
-  var fp = makeDynCaller();
-  if (typeof fp != "function") {
-    throwBindingError(`unknown function pointer with signature ${signature}: ${rawFunction}`);
-  }
-  return fp;
-};
-
-var extendError = (baseErrorType, errorName) => {
-  var errorClass = createNamedFunction(errorName, function(message) {
-    this.name = errorName;
-    this.message = message;
-    var stack = (new Error(message)).stack;
-    if (stack !== undefined) {
-      this.stack = this.toString() + "\n" + stack.replace(/^Error(:[^\n]*)?\n/, "");
-    }
-  });
-  errorClass.prototype = Object.create(baseErrorType.prototype);
-  errorClass.prototype.constructor = errorClass;
-  errorClass.prototype.toString = function() {
-    if (this.message === undefined) {
-      return this.name;
-    } else {
-      return `${this.name}: ${this.message}`;
-    }
-  };
-  return errorClass;
-};
-
-var UnboundTypeError = Module["UnboundTypeError"] = extendError(Error, "UnboundTypeError");
-
-var getTypeName = type => {
-  var ptr = ___getTypeName(type);
-  var rv = readLatin1String(ptr);
+var getTypeName = typeID => {
+  var ptr = ___getTypeName(typeID);
+  var rv = AsciiToString(ptr);
   _free(ptr);
   return rv;
 };
@@ -2185,11 +2045,11 @@ var throwUnboundTypeError = (message, types) => {
   throw new UnboundTypeError(`${message}: ` + unboundTypes.map(getTypeName).join([ ", " ]));
 };
 
-function __embind_register_class(rawType, rawPointerType, rawConstPointerType, baseClassRawType, getActualTypeSignature, getActualType, upcastSignature, upcast, downcastSignature, downcast, name, destructorSignature, rawDestructor) {
-  rawType >>>= 0;
-  rawPointerType >>>= 0;
-  rawConstPointerType >>>= 0;
-  baseClassRawType >>>= 0;
+function __embind_register_class(typeID, pointerTypeID, constPointerTypeID, baseClassTypeID, getActualTypeSignature, getActualType, upcastSignature, upcast, downcastSignature, downcast, name, destructorSignature, rawDestructor) {
+  typeID >>>= 0;
+  pointerTypeID >>>= 0;
+  constPointerTypeID >>>= 0;
+  baseClassTypeID >>>= 0;
   getActualTypeSignature >>>= 0;
   getActualType >>>= 0;
   upcastSignature >>>= 0;
@@ -2199,21 +2059,21 @@ function __embind_register_class(rawType, rawPointerType, rawConstPointerType, b
   name >>>= 0;
   destructorSignature >>>= 0;
   rawDestructor >>>= 0;
-  name = readLatin1String(name);
+  name = AsciiToString(name);
   getActualType = embind__requireFunction(getActualTypeSignature, getActualType);
   upcast &&= embind__requireFunction(upcastSignature, upcast);
   downcast &&= embind__requireFunction(downcastSignature, downcast);
   rawDestructor = embind__requireFunction(destructorSignature, rawDestructor);
   var legalFunctionName = makeLegalFunctionName(name);
   exposePublicSymbol(legalFunctionName, function() {
-    // this code cannot run if baseClassRawType is zero
-    throwUnboundTypeError(`Cannot construct ${name} due to unbound types`, [ baseClassRawType ]);
+    // this code cannot run if baseClassTypeID is zero
+    throwUnboundTypeError(`Cannot construct ${name} due to unbound types`, [ baseClassTypeID ]);
   });
-  whenDependentTypesAreResolved([ rawType, rawPointerType, rawConstPointerType ], baseClassRawType ? [ baseClassRawType ] : [], base => {
+  whenDependentTypesAreResolved([ typeID, pointerTypeID, constPointerTypeID ], baseClassTypeID ? [ baseClassTypeID ] : [], base => {
     base = base[0];
     var baseClass;
     var basePrototype;
-    if (baseClassRawType) {
+    if (baseClassTypeID) {
       baseClass = base.registeredClass;
       basePrototype = baseClass.instancePrototype;
     } else {
@@ -2221,10 +2081,10 @@ function __embind_register_class(rawType, rawPointerType, rawConstPointerType, b
     }
     var constructor = createNamedFunction(name, function(...args) {
       if (Object.getPrototypeOf(this) !== instancePrototype) {
-        throw new BindingError("Use 'new' to construct " + name);
+        throw new BindingError(`Use 'new' to construct ${name}`);
       }
       if (undefined === registeredClass.constructor_body) {
-        throw new BindingError(name + " has no accessible constructor");
+        throw new BindingError(`${name} has no accessible constructor`);
       }
       var body = registeredClass.constructor_body[args.length];
       if (undefined === body) {
@@ -2247,7 +2107,7 @@ function __embind_register_class(rawType, rawPointerType, rawConstPointerType, b
     var referenceConverter = new RegisteredPointer(name, registeredClass, true, false, false);
     var pointerConverter = new RegisteredPointer(name + "*", registeredClass, false, false, false);
     var constPointerConverter = new RegisteredPointer(name + " const*", registeredClass, false, true, false);
-    registeredPointers[rawType] = {
+    registeredPointers[typeID] = {
       pointerType: pointerConverter,
       constPointerType: constPointerConverter
     };
@@ -2256,92 +2116,475 @@ function __embind_register_class(rawType, rawPointerType, rawConstPointerType, b
   });
 }
 
-var heap32VectorToArray = (count, firstElement) => {
-  var array = [];
-  for (var i = 0; i < count; i++) {
-    // TODO(https://github.com/emscripten-core/emscripten/issues/17310):
-    // Find a way to hoist the `>> 2` or `>> 3` out of this loop.
-    array.push(HEAPU32[(((firstElement) + (i * 4)) >>> 2) >>> 0]);
-  }
-  return array;
-};
-
-function usesDestructorStack(argTypes) {
-  // Skip return value at index 0 - it's not deleted here.
+function argsUseStackAlloc(argTypes) {
+  // Skip return value at index 0 - only arguments stack-allocate.
   for (var i = 1; i < argTypes.length; ++i) {
-    // The type does not define a destructor function - must use dynamic stack
-    if (argTypes[i] !== null && argTypes[i].destructorFunction === undefined) {
+    if (argTypes[i] !== null && argTypes[i].argStackAlloc) {
       return true;
     }
   }
   return false;
 }
 
-function newFunc(constructor, argumentList) {
-  if (!(constructor instanceof Function)) {
-    throw new TypeError(`new_ called with constructor type ${typeof (constructor)} which is not a function`);
-  }
-  /*
-       * Previously, the following line was just:
-       *   function dummy() {};
-       * Unfortunately, Chrome was preserving 'dummy' as the object's name, even
-       * though at creation, the 'dummy' has the correct constructor name.  Thus,
-       * objects created with IMVU.new would show up in the debugger as 'dummy',
-       * which isn't very helpful.  Using IMVU.createNamedFunction addresses the
-       * issue.  Doubly-unfortunately, there's no way to write a test for this
-       * behavior.  -NRD 2013.02.22
-       */ var dummy = createNamedFunction(constructor.name || "unknownFunctionName", function() {});
-  dummy.prototype = constructor.prototype;
-  var obj = new dummy;
-  var r = constructor.apply(obj, argumentList);
-  return (r instanceof Object) ? r : obj;
-}
+var stackRestore = val => __emscripten_stack_restore(val);
 
-function createJsInvoker(argTypes, isClassMethodFunc, returns, isAsync) {
-  var needsDestructorStack = usesDestructorStack(argTypes);
-  var argCount = argTypes.length - 2;
-  var argsList = [];
-  var argsListWired = [ "fn" ];
-  if (isClassMethodFunc) {
-    argsListWired.push("thisWired");
+var stackSave = () => _emscripten_stack_get_current();
+
+var invokerFunctions = {
+  "fffd1": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, toArg0Wire) {
+    return function(arg0) {
+      var destructors = [];
+      var arg0Wired = toArg0Wire(destructors, arg0);
+      invoker(fn, arg0Wired);
+      runDestructors(destructors);
+    };
+  },
+  "fffd2": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, toArg0Wire, toArg1Wire) {
+    return function(arg0, arg1) {
+      var destructors = [];
+      var arg0Wired = toArg0Wire(destructors, arg0);
+      var arg1Wired = toArg1Wire(destructors, arg1);
+      invoker(fn, arg0Wired, arg1Wired);
+      runDestructors(destructors);
+    };
+  },
+  "fffn0": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire) {
+    return function() {
+      invoker(fn);
+    };
+  },
+  "fffn1": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, toArg0Wire) {
+    return function(arg0) {
+      var arg0Wired = toArg0Wire(null, arg0);
+      invoker(fn, arg0Wired);
+    };
+  },
+  "fffn2": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, toArg0Wire, toArg1Wire) {
+    return function(arg0, arg1) {
+      var arg0Wired = toArg0Wire(null, arg0);
+      var arg1Wired = toArg1Wire(null, arg1);
+      invoker(fn, arg0Wired, arg1Wired);
+    };
+  },
+  "fffs1": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, stackSave, stackRestore, toArg0Wire) {
+    return function(arg0) {
+      var sp = stackSave();
+      var arg0Wired = toArg0Wire(null, arg0);
+      invoker(fn, arg0Wired);
+      stackRestore(sp);
+    };
+  },
+  "fffs2": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, stackSave, stackRestore, toArg0Wire, toArg1Wire) {
+    return function(arg0, arg1) {
+      var sp = stackSave();
+      var arg0Wired = toArg0Wire(null, arg0);
+      var arg1Wired = toArg1Wire(null, arg1);
+      invoker(fn, arg0Wired, arg1Wired);
+      stackRestore(sp);
+    };
+  },
+  "ftfd1": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, toArg0Wire) {
+    return function(arg0) {
+      var destructors = [];
+      var arg0Wired = toArg0Wire(destructors, arg0);
+      var rv = invoker(fn, arg0Wired);
+      runDestructors(destructors);
+      var ret = fromRetWire(rv);
+      return ret;
+    };
+  },
+  "ftfd2": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, toArg0Wire, toArg1Wire) {
+    return function(arg0, arg1) {
+      var destructors = [];
+      var arg0Wired = toArg0Wire(destructors, arg0);
+      var arg1Wired = toArg1Wire(destructors, arg1);
+      var rv = invoker(fn, arg0Wired, arg1Wired);
+      runDestructors(destructors);
+      var ret = fromRetWire(rv);
+      return ret;
+    };
+  },
+  "ftfd3": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, toArg0Wire, toArg1Wire, toArg2Wire) {
+    return function(arg0, arg1, arg2) {
+      var destructors = [];
+      var arg0Wired = toArg0Wire(destructors, arg0);
+      var arg1Wired = toArg1Wire(destructors, arg1);
+      var arg2Wired = toArg2Wire(destructors, arg2);
+      var rv = invoker(fn, arg0Wired, arg1Wired, arg2Wired);
+      runDestructors(destructors);
+      var ret = fromRetWire(rv);
+      return ret;
+    };
+  },
+  "ftfd5": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, toArg0Wire, toArg1Wire, toArg2Wire, toArg3Wire, toArg4Wire) {
+    return function(arg0, arg1, arg2, arg3, arg4) {
+      var destructors = [];
+      var arg0Wired = toArg0Wire(destructors, arg0);
+      var arg1Wired = toArg1Wire(destructors, arg1);
+      var arg2Wired = toArg2Wire(destructors, arg2);
+      var arg3Wired = toArg3Wire(destructors, arg3);
+      var arg4Wired = toArg4Wire(destructors, arg4);
+      var rv = invoker(fn, arg0Wired, arg1Wired, arg2Wired, arg3Wired, arg4Wired);
+      runDestructors(destructors);
+      var ret = fromRetWire(rv);
+      return ret;
+    };
+  },
+  "ftfn0": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire) {
+    return function() {
+      var rv = invoker(fn);
+      var ret = fromRetWire(rv);
+      return ret;
+    };
+  },
+  "ftfn1": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, toArg0Wire) {
+    return function(arg0) {
+      var arg0Wired = toArg0Wire(null, arg0);
+      var rv = invoker(fn, arg0Wired);
+      var ret = fromRetWire(rv);
+      return ret;
+    };
+  },
+  "ftfn2": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, toArg0Wire, toArg1Wire) {
+    return function(arg0, arg1) {
+      var arg0Wired = toArg0Wire(null, arg0);
+      var arg1Wired = toArg1Wire(null, arg1);
+      var rv = invoker(fn, arg0Wired, arg1Wired);
+      var ret = fromRetWire(rv);
+      return ret;
+    };
+  },
+  "ftfn3": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, toArg0Wire, toArg1Wire, toArg2Wire) {
+    return function(arg0, arg1, arg2) {
+      var arg0Wired = toArg0Wire(null, arg0);
+      var arg1Wired = toArg1Wire(null, arg1);
+      var arg2Wired = toArg2Wire(null, arg2);
+      var rv = invoker(fn, arg0Wired, arg1Wired, arg2Wired);
+      var ret = fromRetWire(rv);
+      return ret;
+    };
+  },
+  "ftfn5": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, toArg0Wire, toArg1Wire, toArg2Wire, toArg3Wire, toArg4Wire) {
+    return function(arg0, arg1, arg2, arg3, arg4) {
+      var arg0Wired = toArg0Wire(null, arg0);
+      var arg1Wired = toArg1Wire(null, arg1);
+      var arg2Wired = toArg2Wire(null, arg2);
+      var arg3Wired = toArg3Wire(null, arg3);
+      var arg4Wired = toArg4Wire(null, arg4);
+      var rv = invoker(fn, arg0Wired, arg1Wired, arg2Wired, arg3Wired, arg4Wired);
+      var ret = fromRetWire(rv);
+      return ret;
+    };
+  },
+  "ftfs1": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, stackSave, stackRestore, toArg0Wire) {
+    return function(arg0) {
+      var sp = stackSave();
+      var arg0Wired = toArg0Wire(null, arg0);
+      var rv = invoker(fn, arg0Wired);
+      stackRestore(sp);
+      var ret = fromRetWire(rv);
+      return ret;
+    };
+  },
+  "ftfs2": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, stackSave, stackRestore, toArg0Wire, toArg1Wire) {
+    return function(arg0, arg1) {
+      var sp = stackSave();
+      var arg0Wired = toArg0Wire(null, arg0);
+      var arg1Wired = toArg1Wire(null, arg1);
+      var rv = invoker(fn, arg0Wired, arg1Wired);
+      stackRestore(sp);
+      var ret = fromRetWire(rv);
+      return ret;
+    };
+  },
+  "ftfs3": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, stackSave, stackRestore, toArg0Wire, toArg1Wire, toArg2Wire) {
+    return function(arg0, arg1, arg2) {
+      var sp = stackSave();
+      var arg0Wired = toArg0Wire(null, arg0);
+      var arg1Wired = toArg1Wire(null, arg1);
+      var arg2Wired = toArg2Wire(null, arg2);
+      var rv = invoker(fn, arg0Wired, arg1Wired, arg2Wired);
+      stackRestore(sp);
+      var ret = fromRetWire(rv);
+      return ret;
+    };
+  },
+  "ftfs5": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, stackSave, stackRestore, toArg0Wire, toArg1Wire, toArg2Wire, toArg3Wire, toArg4Wire) {
+    return function(arg0, arg1, arg2, arg3, arg4) {
+      var sp = stackSave();
+      var arg0Wired = toArg0Wire(null, arg0);
+      var arg1Wired = toArg1Wire(null, arg1);
+      var arg2Wired = toArg2Wire(null, arg2);
+      var arg3Wired = toArg3Wire(null, arg3);
+      var arg4Wired = toArg4Wire(null, arg4);
+      var rv = invoker(fn, arg0Wired, arg1Wired, arg2Wired, arg3Wired, arg4Wired);
+      stackRestore(sp);
+      var ret = fromRetWire(rv);
+      return ret;
+    };
+  },
+  "tffd1": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, toArg0Wire) {
+    return function(arg0) {
+      var destructors = [];
+      var thisWired = toClassParamWire(destructors, this);
+      var arg0Wired = toArg0Wire(destructors, arg0);
+      invoker(fn, thisWired, arg0Wired);
+      runDestructors(destructors);
+    };
+  },
+  "tffd2": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, toArg0Wire, toArg1Wire) {
+    return function(arg0, arg1) {
+      var destructors = [];
+      var thisWired = toClassParamWire(destructors, this);
+      var arg0Wired = toArg0Wire(destructors, arg0);
+      var arg1Wired = toArg1Wire(destructors, arg1);
+      invoker(fn, thisWired, arg0Wired, arg1Wired);
+      runDestructors(destructors);
+    };
+  },
+  "tffn0": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire) {
+    return function() {
+      var thisWired = toClassParamWire(null, this);
+      invoker(fn, thisWired);
+    };
+  },
+  "tffn1": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, toArg0Wire) {
+    return function(arg0) {
+      var thisWired = toClassParamWire(null, this);
+      var arg0Wired = toArg0Wire(null, arg0);
+      invoker(fn, thisWired, arg0Wired);
+    };
+  },
+  "tffn2": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, toArg0Wire, toArg1Wire) {
+    return function(arg0, arg1) {
+      var thisWired = toClassParamWire(null, this);
+      var arg0Wired = toArg0Wire(null, arg0);
+      var arg1Wired = toArg1Wire(null, arg1);
+      invoker(fn, thisWired, arg0Wired, arg1Wired);
+    };
+  },
+  "tffs1": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, stackSave, stackRestore, toArg0Wire) {
+    return function(arg0) {
+      var sp = stackSave();
+      var thisWired = toClassParamWire(null, this);
+      var arg0Wired = toArg0Wire(null, arg0);
+      invoker(fn, thisWired, arg0Wired);
+      stackRestore(sp);
+    };
+  },
+  "tffs2": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, stackSave, stackRestore, toArg0Wire, toArg1Wire) {
+    return function(arg0, arg1) {
+      var sp = stackSave();
+      var thisWired = toClassParamWire(null, this);
+      var arg0Wired = toArg0Wire(null, arg0);
+      var arg1Wired = toArg1Wire(null, arg1);
+      invoker(fn, thisWired, arg0Wired, arg1Wired);
+      stackRestore(sp);
+    };
+  },
+  "ttfd1": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, toArg0Wire) {
+    return function(arg0) {
+      var destructors = [];
+      var thisWired = toClassParamWire(destructors, this);
+      var arg0Wired = toArg0Wire(destructors, arg0);
+      var rv = invoker(fn, thisWired, arg0Wired);
+      runDestructors(destructors);
+      var ret = fromRetWire(rv);
+      return ret;
+    };
+  },
+  "ttfd2": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, toArg0Wire, toArg1Wire) {
+    return function(arg0, arg1) {
+      var destructors = [];
+      var thisWired = toClassParamWire(destructors, this);
+      var arg0Wired = toArg0Wire(destructors, arg0);
+      var arg1Wired = toArg1Wire(destructors, arg1);
+      var rv = invoker(fn, thisWired, arg0Wired, arg1Wired);
+      runDestructors(destructors);
+      var ret = fromRetWire(rv);
+      return ret;
+    };
+  },
+  "ttfd3": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, toArg0Wire, toArg1Wire, toArg2Wire) {
+    return function(arg0, arg1, arg2) {
+      var destructors = [];
+      var thisWired = toClassParamWire(destructors, this);
+      var arg0Wired = toArg0Wire(destructors, arg0);
+      var arg1Wired = toArg1Wire(destructors, arg1);
+      var arg2Wired = toArg2Wire(destructors, arg2);
+      var rv = invoker(fn, thisWired, arg0Wired, arg1Wired, arg2Wired);
+      runDestructors(destructors);
+      var ret = fromRetWire(rv);
+      return ret;
+    };
+  },
+  "ttfd4": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, toArg0Wire, toArg1Wire, toArg2Wire, toArg3Wire) {
+    return function(arg0, arg1, arg2, arg3) {
+      var destructors = [];
+      var thisWired = toClassParamWire(destructors, this);
+      var arg0Wired = toArg0Wire(destructors, arg0);
+      var arg1Wired = toArg1Wire(destructors, arg1);
+      var arg2Wired = toArg2Wire(destructors, arg2);
+      var arg3Wired = toArg3Wire(destructors, arg3);
+      var rv = invoker(fn, thisWired, arg0Wired, arg1Wired, arg2Wired, arg3Wired);
+      runDestructors(destructors);
+      var ret = fromRetWire(rv);
+      return ret;
+    };
+  },
+  "ttfd5": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, toArg0Wire, toArg1Wire, toArg2Wire, toArg3Wire, toArg4Wire) {
+    return function(arg0, arg1, arg2, arg3, arg4) {
+      var destructors = [];
+      var thisWired = toClassParamWire(destructors, this);
+      var arg0Wired = toArg0Wire(destructors, arg0);
+      var arg1Wired = toArg1Wire(destructors, arg1);
+      var arg2Wired = toArg2Wire(destructors, arg2);
+      var arg3Wired = toArg3Wire(destructors, arg3);
+      var arg4Wired = toArg4Wire(destructors, arg4);
+      var rv = invoker(fn, thisWired, arg0Wired, arg1Wired, arg2Wired, arg3Wired, arg4Wired);
+      runDestructors(destructors);
+      var ret = fromRetWire(rv);
+      return ret;
+    };
+  },
+  "ttfn0": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire) {
+    return function() {
+      var thisWired = toClassParamWire(null, this);
+      var rv = invoker(fn, thisWired);
+      var ret = fromRetWire(rv);
+      return ret;
+    };
+  },
+  "ttfn1": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, toArg0Wire) {
+    return function(arg0) {
+      var thisWired = toClassParamWire(null, this);
+      var arg0Wired = toArg0Wire(null, arg0);
+      var rv = invoker(fn, thisWired, arg0Wired);
+      var ret = fromRetWire(rv);
+      return ret;
+    };
+  },
+  "ttfn2": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, toArg0Wire, toArg1Wire) {
+    return function(arg0, arg1) {
+      var thisWired = toClassParamWire(null, this);
+      var arg0Wired = toArg0Wire(null, arg0);
+      var arg1Wired = toArg1Wire(null, arg1);
+      var rv = invoker(fn, thisWired, arg0Wired, arg1Wired);
+      var ret = fromRetWire(rv);
+      return ret;
+    };
+  },
+  "ttfn3": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, toArg0Wire, toArg1Wire, toArg2Wire) {
+    return function(arg0, arg1, arg2) {
+      var thisWired = toClassParamWire(null, this);
+      var arg0Wired = toArg0Wire(null, arg0);
+      var arg1Wired = toArg1Wire(null, arg1);
+      var arg2Wired = toArg2Wire(null, arg2);
+      var rv = invoker(fn, thisWired, arg0Wired, arg1Wired, arg2Wired);
+      var ret = fromRetWire(rv);
+      return ret;
+    };
+  },
+  "ttfn4": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, toArg0Wire, toArg1Wire, toArg2Wire, toArg3Wire) {
+    return function(arg0, arg1, arg2, arg3) {
+      var thisWired = toClassParamWire(null, this);
+      var arg0Wired = toArg0Wire(null, arg0);
+      var arg1Wired = toArg1Wire(null, arg1);
+      var arg2Wired = toArg2Wire(null, arg2);
+      var arg3Wired = toArg3Wire(null, arg3);
+      var rv = invoker(fn, thisWired, arg0Wired, arg1Wired, arg2Wired, arg3Wired);
+      var ret = fromRetWire(rv);
+      return ret;
+    };
+  },
+  "ttfn5": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, toArg0Wire, toArg1Wire, toArg2Wire, toArg3Wire, toArg4Wire) {
+    return function(arg0, arg1, arg2, arg3, arg4) {
+      var thisWired = toClassParamWire(null, this);
+      var arg0Wired = toArg0Wire(null, arg0);
+      var arg1Wired = toArg1Wire(null, arg1);
+      var arg2Wired = toArg2Wire(null, arg2);
+      var arg3Wired = toArg3Wire(null, arg3);
+      var arg4Wired = toArg4Wire(null, arg4);
+      var rv = invoker(fn, thisWired, arg0Wired, arg1Wired, arg2Wired, arg3Wired, arg4Wired);
+      var ret = fromRetWire(rv);
+      return ret;
+    };
+  },
+  "ttfs1": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, stackSave, stackRestore, toArg0Wire) {
+    return function(arg0) {
+      var sp = stackSave();
+      var thisWired = toClassParamWire(null, this);
+      var arg0Wired = toArg0Wire(null, arg0);
+      var rv = invoker(fn, thisWired, arg0Wired);
+      stackRestore(sp);
+      var ret = fromRetWire(rv);
+      return ret;
+    };
+  },
+  "ttfs2": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, stackSave, stackRestore, toArg0Wire, toArg1Wire) {
+    return function(arg0, arg1) {
+      var sp = stackSave();
+      var thisWired = toClassParamWire(null, this);
+      var arg0Wired = toArg0Wire(null, arg0);
+      var arg1Wired = toArg1Wire(null, arg1);
+      var rv = invoker(fn, thisWired, arg0Wired, arg1Wired);
+      stackRestore(sp);
+      var ret = fromRetWire(rv);
+      return ret;
+    };
+  },
+  "ttfs3": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, stackSave, stackRestore, toArg0Wire, toArg1Wire, toArg2Wire) {
+    return function(arg0, arg1, arg2) {
+      var sp = stackSave();
+      var thisWired = toClassParamWire(null, this);
+      var arg0Wired = toArg0Wire(null, arg0);
+      var arg1Wired = toArg1Wire(null, arg1);
+      var arg2Wired = toArg2Wire(null, arg2);
+      var rv = invoker(fn, thisWired, arg0Wired, arg1Wired, arg2Wired);
+      stackRestore(sp);
+      var ret = fromRetWire(rv);
+      return ret;
+    };
+  },
+  "ttfs4": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, stackSave, stackRestore, toArg0Wire, toArg1Wire, toArg2Wire, toArg3Wire) {
+    return function(arg0, arg1, arg2, arg3) {
+      var sp = stackSave();
+      var thisWired = toClassParamWire(null, this);
+      var arg0Wired = toArg0Wire(null, arg0);
+      var arg1Wired = toArg1Wire(null, arg1);
+      var arg2Wired = toArg2Wire(null, arg2);
+      var arg3Wired = toArg3Wire(null, arg3);
+      var rv = invoker(fn, thisWired, arg0Wired, arg1Wired, arg2Wired, arg3Wired);
+      stackRestore(sp);
+      var ret = fromRetWire(rv);
+      return ret;
+    };
+  },
+  "ttfs5": function anonymous(humanName, throwBindingError, invoker, fn, runDestructors, fromRetWire, toClassParamWire, stackSave, stackRestore, toArg0Wire, toArg1Wire, toArg2Wire, toArg3Wire, toArg4Wire) {
+    return function(arg0, arg1, arg2, arg3, arg4) {
+      var sp = stackSave();
+      var thisWired = toClassParamWire(null, this);
+      var arg0Wired = toArg0Wire(null, arg0);
+      var arg1Wired = toArg1Wire(null, arg1);
+      var arg2Wired = toArg2Wire(null, arg2);
+      var arg3Wired = toArg3Wire(null, arg3);
+      var arg4Wired = toArg4Wire(null, arg4);
+      var rv = invoker(fn, thisWired, arg0Wired, arg1Wired, arg2Wired, arg3Wired, arg4Wired);
+      stackRestore(sp);
+      var ret = fromRetWire(rv);
+      return ret;
+    };
   }
-  for (var i = 0; i < argCount; ++i) {
-    argsList.push(`arg${i}`);
-    argsListWired.push(`arg${i}Wired`);
-  }
-  argsList = argsList.join(",");
-  argsListWired = argsListWired.join(",");
-  var invokerFnBody = `return function (${argsList}) {\n`;
-  if (needsDestructorStack) {
-    invokerFnBody += "var destructors = [];\n";
-  }
-  var dtorStack = needsDestructorStack ? "destructors" : "null";
-  var args1 = [ "humanName", "throwBindingError", "invoker", "fn", "runDestructors", "retType", "classParam" ];
-  if (isClassMethodFunc) {
-    invokerFnBody += `var thisWired = classParam['toWireType'](${dtorStack}, this);\n`;
-  }
-  for (var i = 0; i < argCount; ++i) {
-    invokerFnBody += `var arg${i}Wired = argType${i}['toWireType'](${dtorStack}, arg${i});\n`;
-    args1.push(`argType${i}`);
-  }
-  invokerFnBody += (returns || isAsync ? "var rv = " : "") + `invoker(${argsListWired});\n`;
-  if (needsDestructorStack) {
-    invokerFnBody += "runDestructors(destructors);\n";
-  } else {
-    for (var i = isClassMethodFunc ? 1 : 2; i < argTypes.length; ++i) {
-      // Skip return value at index 0 - it's not deleted here. Also skip class type if not a method.
-      var paramName = (i === 1 ? "thisWired" : ("arg" + (i - 2) + "Wired"));
-      if (argTypes[i].destructorFunction !== null) {
-        invokerFnBody += `${paramName}_dtor(${paramName});\n`;
-        args1.push(`${paramName}_dtor`);
-      }
+};
+
+function usesDestructorStack(argTypes) {
+  // Skip return value at index 0 - it's not deleted here.
+  for (var i = 1; i < argTypes.length; ++i) {
+    if (argTypes[i]?.usesDestructor) {
+      return true;
     }
   }
-  if (returns) {
-    invokerFnBody += "var ret = retType['fromWireType'](rv);\n" + "return ret;\n";
-  } else {}
-  invokerFnBody += "}\n";
-  return [ args1, invokerFnBody ];
+  return false;
 }
 
 function craftInvokerFunction(humanName, argTypes, classType, cppInvokerFunc, cppTargetFunc, /** boolean= */ isAsync) {
@@ -2356,47 +2599,64 @@ function craftInvokerFunction(humanName, argTypes, classType, cppInvokerFunc, cp
   // isAsync: Optional. If true, returns an async function. Async bindings are only supported with JSPI.
   var argCount = argTypes.length;
   if (argCount < 2) {
-    throwBindingError("argTypes array size mismatch! Must at least get return value and 'this' types!");
+    throwBindingError("argTypes array size mismatch! Must at least get return value and receiver (this) types!");
   }
   var isClassMethodFunc = (argTypes[1] !== null && classType !== null);
   // Free functions with signature "void function()" do not need an invoker that marshalls between wire types.
   // TODO: This omits argument count check - enable only at -O3 or similar.
-  //    if (ENABLE_UNSAFE_OPTS && argCount == 2 && argTypes[0].name == "void" && !isClassMethodFunc) {
+  //    if (ENABLE_UNSAFE_OPTS && argCount == 2 && argTypes[0].name == 'void' && !isClassMethodFunc) {
   //       return FUNCTION_TABLE[fn];
   //    }
   // Determine if we need to use a dynamic stack to store the destructors for the function parameters.
-  // TODO: Remove this completely once all function invokers are being dynamically generated.
   var needsDestructorStack = usesDestructorStack(argTypes);
-  var returns = (argTypes[0].name !== "void");
-  // Builld the arguments that will be passed into the closure around the invoker
+  // Stack-allocating trivial value types get a stackSave/stackRestore
+  // bracket around the call; see createJsInvoker for the async carve-outs.
+  var argsNeedStack = argsUseStackAlloc(argTypes);
+  var useStackFrame = argsNeedStack && !isAsync && !needsDestructorStack;
+  if (argsNeedStack && !useStackFrame) {
+    needsDestructorStack = true;
+  }
+  var returns = !argTypes[0].isVoid;
+  var expectedArgCount = argCount - 2;
+  // Build the arguments that will be passed into the closure around the invoker
   // function.
-  var closureArgs = [ humanName, throwBindingError, cppInvokerFunc, cppTargetFunc, runDestructors, argTypes[0], argTypes[1] ];
-  for (var i = 0; i < argCount - 2; ++i) {
-    closureArgs.push(argTypes[i + 2]);
+  var retType = argTypes[0];
+  var instType = argTypes[1];
+  var closureArgs = [ humanName, throwBindingError, cppInvokerFunc, cppTargetFunc, runDestructors, retType.fromWireType.bind(retType), instType?.toWireType.bind(instType) ];
+  if (useStackFrame) {
+    // Must mirror the `args1.push('stackSave', 'stackRestore')` in createJsInvoker.
+    closureArgs.push(stackSave, stackRestore);
   }
-  if (!needsDestructorStack) {
-    for (var i = isClassMethodFunc ? 1 : 2; i < argTypes.length; ++i) {
-      // Skip return value at index 0 - it's not deleted here. Also skip class type if not a method.
-      if (argTypes[i].destructorFunction !== null) {
-        closureArgs.push(argTypes[i].destructorFunction);
-      }
-    }
+  for (var i = 2; i < argCount; ++i) {
+    var argType = argTypes[i];
+    closureArgs.push(argType.toWireType.bind(argType));
   }
-  let [args, invokerFnBody] = createJsInvoker(argTypes, isClassMethodFunc, returns, isAsync);
-  args.push(invokerFnBody);
-  var invokerFn = newFunc(Function, args)(...closureArgs);
+  var cleanupMode = useStackFrame ? "s" : (needsDestructorStack ? "d" : "n");
+  var signature = `${isClassMethodFunc ? "t" : "f"}${returns ? "t" : "f"}${isAsync ? "t" : "f"}${cleanupMode}${expectedArgCount}`;
+  var invokerFactory = invokerFunctions[signature];
+  var invokerFn = invokerFactory(...closureArgs);
   return createNamedFunction(humanName, invokerFn);
 }
 
-var __embind_register_class_constructor = function(rawClassType, argCount, rawArgTypesAddr, invokerSignature, invoker, rawConstructor) {
-  rawClassType >>>= 0;
+var heap32VectorToArray = (count, firstElement) => {
+  var array = [];
+  for (var i = 0; i < count; i++) {
+    // TODO(https://github.com/emscripten-core/emscripten/issues/17310):
+    // Find a way to hoist the `>> 2` or `>> 3` out of this loop.
+    array.push(HEAPU32[(((firstElement) + (i * 4)) >>> 2) >>> 0]);
+  }
+  return array;
+};
+
+function __embind_register_class_constructor(classTypeID, argCount, rawArgTypesAddr, invokerSignature, invoker, rawConstructor) {
+  classTypeID >>>= 0;
   rawArgTypesAddr >>>= 0;
   invokerSignature >>>= 0;
   invoker >>>= 0;
   rawConstructor >>>= 0;
-  var rawArgTypes = heap32VectorToArray(argCount, rawArgTypesAddr);
+  var argTypeIDs = heap32VectorToArray(argCount, rawArgTypesAddr);
   invoker = embind__requireFunction(invokerSignature, invoker);
-  whenDependentTypesAreResolved([], [ rawClassType ], classType => {
+  whenDependentTypesAreResolved([], [ classTypeID ], classType => {
     classType = classType[0];
     var humanName = `constructor ${classType.name}`;
     if (undefined === classType.registeredClass.constructor_body) {
@@ -2406,9 +2666,9 @@ var __embind_register_class_constructor = function(rawClassType, argCount, rawAr
       throw new BindingError(`Cannot register multiple constructors with identical number of parameters (${argCount - 1}) for class '${classType.name}'! Overload resolution is currently only performed using the parameter count, not actual type info!`);
     }
     classType.registeredClass.constructor_body[argCount - 1] = () => {
-      throwUnboundTypeError(`Cannot construct ${classType.name} due to unbound types`, rawArgTypes);
+      throwUnboundTypeError(`Cannot construct ${classType.name} due to unbound types`, argTypeIDs);
     };
-    whenDependentTypesAreResolved([], rawArgTypes, argTypes => {
+    whenDependentTypesAreResolved([], argTypeIDs, argTypes => {
       // Insert empty slot for context type (argTypes[1]).
       argTypes.splice(1, 0, null);
       classType.registeredClass.constructor_body[argCount - 1] = craftInvokerFunction(humanName, argTypes, null, invoker, rawConstructor);
@@ -2416,7 +2676,7 @@ var __embind_register_class_constructor = function(rawClassType, argCount, rawAr
     });
     return [];
   });
-};
+}
 
 var getFunctionName = signature => {
   signature = signature.trim();
@@ -2425,19 +2685,19 @@ var getFunctionName = signature => {
   return signature.slice(0, argsIndex);
 };
 
-var __embind_register_class_function = function(rawClassType, methodName, argCount, rawArgTypesAddr, // [ReturnType, ThisType, Args...]
+function __embind_register_class_function(classTypeID, methodName, argCount, rawArgTypesAddr, // [ReturnType, ThisType, Args...]
 invokerSignature, rawInvoker, context, isPureVirtual, isAsync, isNonnullReturn) {
-  rawClassType >>>= 0;
+  classTypeID >>>= 0;
   methodName >>>= 0;
   rawArgTypesAddr >>>= 0;
   invokerSignature >>>= 0;
   rawInvoker >>>= 0;
   context >>>= 0;
-  var rawArgTypes = heap32VectorToArray(argCount, rawArgTypesAddr);
-  methodName = readLatin1String(methodName);
+  var argTypeIDs = heap32VectorToArray(argCount, rawArgTypesAddr);
+  methodName = AsciiToString(methodName);
   methodName = getFunctionName(methodName);
-  rawInvoker = embind__requireFunction(invokerSignature, rawInvoker);
-  whenDependentTypesAreResolved([], [ rawClassType ], classType => {
+  rawInvoker = embind__requireFunction(invokerSignature, rawInvoker, isAsync);
+  whenDependentTypesAreResolved([], [ classTypeID ], classType => {
     classType = classType[0];
     var humanName = `${classType.name}.${methodName}`;
     if (methodName.startsWith("@@")) {
@@ -2447,7 +2707,7 @@ invokerSignature, rawInvoker, context, isPureVirtual, isAsync, isNonnullReturn) 
       classType.registeredClass.pureVirtualFunctions.push(methodName);
     }
     function unboundTypesHandler() {
-      throwUnboundTypeError(`Cannot call ${humanName} due to unbound types`, rawArgTypes);
+      throwUnboundTypeError(`Cannot call ${humanName} due to unbound types`, argTypeIDs);
     }
     var proto = classType.registeredClass.instancePrototype;
     var method = proto[methodName];
@@ -2463,7 +2723,7 @@ invokerSignature, rawInvoker, context, isPureVirtual, isAsync, isNonnullReturn) 
       ensureOverloadTable(proto, methodName, humanName);
       proto[methodName].overloadTable[argCount - 2] = unboundTypesHandler;
     }
-    whenDependentTypesAreResolved([], rawArgTypes, argTypes => {
+    whenDependentTypesAreResolved([], argTypeIDs, argTypes => {
       var memberFunction = craftInvokerFunction(humanName, argTypes, classType, rawInvoker, context, isAsync);
       // Replace the initial unbound-handler-stub function with the
       // appropriate member function, now that all types are resolved. If
@@ -2480,99 +2740,65 @@ invokerSignature, rawInvoker, context, isPureVirtual, isAsync, isNonnullReturn) 
     });
     return [];
   });
-};
+}
 
-var emval_freelist = [];
+const EMVAL_LAST_RESERVED_HANDLE = 9;
 
-var emval_handles = [];
+var emval_exception_decrefs = [];
 
 function __emval_decref(handle) {
   handle >>>= 0;
-  if (handle > 9 && 0 === --emval_handles[handle + 1]) {
+  if (handle > EMVAL_LAST_RESERVED_HANDLE && 0 === --emval_handles[handle + 1]) {
+    var value = emval_handles[handle];
     emval_handles[handle] = undefined;
+    // In case the value is a C++ exception, decrement the refcount, so the
+    // memory can be freed correctly
+    var destructor = emval_exception_decrefs[handle];
+    if (destructor) {
+      emval_exception_decrefs[handle] = undefined;
+      destructor(value);
+    }
     emval_freelist.push(handle);
   }
 }
 
-var count_emval_handles = () => emval_handles.length / 2 - 5 - emval_freelist.length;
-
-var init_emval = () => {
-  // reserve 0 and some special values. These never get de-allocated.
-  emval_handles.push(0, 1, undefined, 1, null, 1, true, 1, false, 1);
-  Module["count_emval_handles"] = count_emval_handles;
-};
-
-var Emval = {
-  toValue: handle => {
-    if (!handle) {
-      throwBindingError("Cannot use deleted val. handle = " + handle);
-    }
-    return emval_handles[handle];
-  },
-  toHandle: value => {
-    switch (value) {
-     case undefined:
-      return 2;
-
-     case null:
-      return 4;
-
-     case true:
-      return 6;
-
-     case false:
-      return 8;
-
-     default:
-      {
-        const handle = emval_freelist.pop() || emval_handles.length;
-        emval_handles[handle] = value;
-        emval_handles[handle + 1] = 1;
-        return handle;
-      }
-    }
-  }
-};
-
 var EmValType = {
   name: "emscripten::val",
-  "fromWireType": handle => {
+  fromWireType: handle => {
     var rv = Emval.toValue(handle);
     __emval_decref(handle);
     return rv;
   },
-  "toWireType": (destructors, value) => Emval.toHandle(value),
-  argPackAdvance: GenericWireTypeSize,
-  "readValueFromPointer": readPointer,
-  destructorFunction: null
+  toWireType: (destructors, value) => Emval.toHandle(value),
+  readValueFromPointer: readPointer
 };
 
-function __embind_register_emval(rawType) {
-  rawType >>>= 0;
-  return registerType(rawType, EmValType);
+function __embind_register_emval(typeID) {
+  typeID >>>= 0;
+  return registerType(typeID, EmValType);
 }
 
 var enumReadValueFromPointer = (name, width, signed) => {
   switch (width) {
    case 1:
     return signed ? function(pointer) {
-      return this["fromWireType"](HEAP8[pointer >>> 0]);
+      return this.fromWireType(HEAP8[pointer >>> 0]);
     } : function(pointer) {
-      return this["fromWireType"](HEAPU8[pointer >>> 0]);
+      return this.fromWireType(HEAPU8[pointer >>> 0]);
     };
 
    case 2:
     return signed ? function(pointer) {
-      return this["fromWireType"](HEAP16[((pointer) >>> 1) >>> 0]);
+      return this.fromWireType(HEAP16[((pointer) >>> 1) >>> 0]);
     } : function(pointer) {
-      return this["fromWireType"](HEAPU16[((pointer) >>> 1) >>> 0]);
+      return this.fromWireType(HEAPU16[((pointer) >>> 1) >>> 0]);
     };
 
    case 4:
     return signed ? function(pointer) {
-      return this["fromWireType"](HEAP32[((pointer) >>> 2) >>> 0]);
+      return this.fromWireType(HEAP32[((pointer) >>> 2) >>> 0]);
     } : function(pointer) {
-      return this["fromWireType"](HEAPU32[((pointer) >>> 2) >>> 0]);
+      return this.fromWireType(HEAPU32[((pointer) >>> 2) >>> 0]);
     };
 
    default:
@@ -2580,63 +2806,140 @@ var enumReadValueFromPointer = (name, width, signed) => {
   }
 };
 
-/** @suppress {globalThis} */ function __embind_register_enum(rawType, name, size, isSigned) {
-  rawType >>>= 0;
-  name >>>= 0;
-  size >>>= 0;
-  name = readLatin1String(name);
-  function ctor() {}
-  ctor.values = {};
-  registerType(rawType, {
-    name,
-    constructor: ctor,
-    "fromWireType": function(c) {
-      return this.constructor.values[c];
-    },
-    "toWireType": (destructors, c) => c.value,
-    argPackAdvance: GenericWireTypeSize,
-    "readValueFromPointer": enumReadValueFromPointer(name, size, isSigned),
-    destructorFunction: null
-  });
-  exposePublicSymbol(name, ctor);
+function getEnumValueType(rawValueType) {
+  // This must match the values of enum_value_type in wire.h
+  return !rawValueType ? "object" : (rawValueType === 1 ? "number" : "string");
 }
 
-var requireRegisteredType = (rawType, humanName) => {
-  var impl = registeredTypes[rawType];
+/** @suppress {globalThis} */ function __embind_register_enum(typeID, name, size, isSigned, rawValueType) {
+  typeID >>>= 0;
+  name >>>= 0;
+  size >>>= 0;
+  name = AsciiToString(name);
+  const valueType = getEnumValueType(rawValueType);
+  switch (valueType) {
+   case "object":
+    {
+      function ctor() {}
+      ctor.values = {};
+      registerType(typeID, {
+        name,
+        constructor: ctor,
+        valueType,
+        fromWireType: function(c) {
+          return this.constructor.values[c];
+        },
+        toWireType: (destructors, c) => c.value,
+        readValueFromPointer: enumReadValueFromPointer(name, size, isSigned)
+      });
+      exposePublicSymbol(name, ctor);
+      break;
+    }
+
+   case "number":
+    {
+      var keysMap = {};
+      registerType(typeID, {
+        name,
+        keysMap,
+        valueType,
+        fromWireType: c => c,
+        toWireType: (destructors, c) => c,
+        readValueFromPointer: enumReadValueFromPointer(name, size, isSigned)
+      });
+      exposePublicSymbol(name, keysMap);
+      // Just exposes a simple dict. argCount is meaningless here,
+      delete Module[name].argCount;
+      break;
+    }
+
+   case "string":
+    {
+      var valuesMap = {};
+      var reverseMap = {};
+      var keysMap = {};
+      registerType(typeID, {
+        name,
+        valuesMap,
+        reverseMap,
+        keysMap,
+        valueType,
+        fromWireType: function(c) {
+          return this.reverseMap[c];
+        },
+        toWireType: function(destructors, c) {
+          return this.valuesMap[c];
+        },
+        readValueFromPointer: enumReadValueFromPointer(name, size, isSigned)
+      });
+      exposePublicSymbol(name, keysMap);
+      // Just exposes a simple dict. argCount is meaningless here,
+      delete Module[name].argCount;
+      break;
+    }
+  }
+}
+
+var requireRegisteredType = (typeID, humanName) => {
+  var impl = registeredTypes[typeID];
   if (undefined === impl) {
-    throwBindingError(`${humanName} has unknown type ${getTypeName(rawType)}`);
+    throwBindingError(`${humanName} has unknown type ${getTypeName(typeID)}`);
   }
   return impl;
 };
 
-function __embind_register_enum_value(rawEnumType, name, enumValue) {
-  rawEnumType >>>= 0;
+function __embind_register_enum_value(enumTypeID, name, enumValue) {
+  enumTypeID >>>= 0;
   name >>>= 0;
-  var enumType = requireRegisteredType(rawEnumType, "enum");
-  name = readLatin1String(name);
-  var Enum = enumType.constructor;
-  var Value = Object.create(enumType.constructor.prototype, {
-    value: {
-      value: enumValue
-    },
-    constructor: {
-      value: createNamedFunction(`${enumType.name}_${name}`, function() {})
+  var enumType = requireRegisteredType(enumTypeID, "enum");
+  name = AsciiToString(name);
+  switch (enumType.valueType) {
+   case "object":
+    {
+      var Enum = enumType.constructor;
+      var Value = Object.create(enumType.constructor.prototype, {
+        value: {
+          value: enumValue
+        },
+        constructor: {
+          value: createNamedFunction(`${enumType.name}_${name}`, function() {})
+        }
+      });
+      Enum.values[enumValue] = Value;
+      Enum[name] = Value;
+      break;
     }
-  });
-  Enum.values[enumValue] = Value;
-  Enum[name] = Value;
+
+   case "number":
+    {
+      enumType.keysMap[name] = enumValue;
+      break;
+    }
+
+   case "string":
+    {
+      enumType.valuesMap[name] = enumValue;
+      enumType.reverseMap[enumValue] = name;
+      enumType.keysMap[name] = name;
+      break;
+    }
+  }
 }
+
+/** @type {!Float32Array} */ var HEAPF32;
+
+/** @type {!Float64Array} */ var HEAPF64;
 
 var floatReadValueFromPointer = (name, width) => {
   switch (width) {
    case 4:
     return function(pointer) {
-      return this["fromWireType"](HEAPF32[((pointer) >>> 2) >>> 0]);
+      return this.fromWireType(HEAPF32[((pointer) >>> 2) >>> 0]);
     };
 
    case 8:
     return function(pointer) {
-      return this["fromWireType"](HEAPF64[((pointer) >>> 3) >>> 0]);
+      return this.fromWireType(HEAPF64[((pointer) >>> 3) >>> 0]);
     };
 
    default:
@@ -2644,20 +2947,18 @@ var floatReadValueFromPointer = (name, width) => {
   }
 };
 
-var __embind_register_float = function(rawType, name, size) {
-  rawType >>>= 0;
+function __embind_register_float(typeID, name, size) {
+  typeID >>>= 0;
   name >>>= 0;
   size >>>= 0;
-  name = readLatin1String(name);
-  registerType(rawType, {
+  name = AsciiToString(name);
+  registerType(typeID, {
     name,
-    "fromWireType": value => value,
-    "toWireType": (destructors, value) => value,
-    argPackAdvance: GenericWireTypeSize,
-    "readValueFromPointer": floatReadValueFromPointer(name, size),
-    destructorFunction: null
+    fromWireType: value => value,
+    toWireType: (destructors, value) => value,
+    readValueFromPointer: floatReadValueFromPointer(name, size)
   });
-};
+}
 
 function __embind_register_function(name, argCount, rawArgTypesAddr, signature, rawInvoker, fn, isAsync, isNonnullReturn) {
   name >>>= 0;
@@ -2665,77 +2966,135 @@ function __embind_register_function(name, argCount, rawArgTypesAddr, signature, 
   signature >>>= 0;
   rawInvoker >>>= 0;
   fn >>>= 0;
-  var argTypes = heap32VectorToArray(argCount, rawArgTypesAddr);
-  name = readLatin1String(name);
+  var argTypeIDs = heap32VectorToArray(argCount, rawArgTypesAddr);
+  name = AsciiToString(name);
   name = getFunctionName(name);
-  rawInvoker = embind__requireFunction(signature, rawInvoker);
+  rawInvoker = embind__requireFunction(signature, rawInvoker, isAsync);
   exposePublicSymbol(name, function() {
-    throwUnboundTypeError(`Cannot call ${name} due to unbound types`, argTypes);
+    throwUnboundTypeError(`Cannot call ${name} due to unbound types`, argTypeIDs);
   }, argCount - 1);
-  whenDependentTypesAreResolved([], argTypes, argTypes => {
+  whenDependentTypesAreResolved([], argTypeIDs, argTypes => {
     var invokerArgsArray = [ argTypes[0], null ].concat(argTypes.slice(1));
     replacePublicSymbol(name, craftInvokerFunction(name, invokerArgsArray, null, rawInvoker, fn, isAsync), argCount - 1);
     return [];
   });
 }
 
-/** @suppress {globalThis} */ function __embind_register_integer(primitiveType, name, size, minRange, maxRange) {
-  primitiveType >>>= 0;
+/** @suppress {globalThis} */ function __embind_register_integer(typeID, name, size, minRange, maxRange) {
+  typeID >>>= 0;
   name >>>= 0;
   size >>>= 0;
-  name = readLatin1String(name);
-  // LLVM doesn't have signed and unsigned 32-bit types, so u32 literals come
-  // out as 'i32 -1'. Always treat those as max u32.
-  if (maxRange === -1) {
-    maxRange = 4294967295;
-  }
-  var fromWireType = value => value;
-  if (minRange === 0) {
+  name = AsciiToString(name);
+  const isUnsignedType = minRange === 0;
+  let fromWireType = value => value;
+  if (isUnsignedType) {
     var bitshift = 32 - 8 * size;
     fromWireType = value => (value << bitshift) >>> bitshift;
+    maxRange = fromWireType(maxRange);
   }
-  var isUnsignedType = (name.includes("unsigned"));
-  var checkAssertions = (value, toTypeName) => {};
-  var toWireType;
-  if (isUnsignedType) {
-    toWireType = function(destructors, value) {
-      checkAssertions(value, this.name);
-      return value >>> 0;
-    };
-  } else {
-    toWireType = function(destructors, value) {
-      checkAssertions(value, this.name);
-      // The VM will perform JS to Wasm value conversion, according to the spec:
-      // https://www.w3.org/TR/wasm-js-api-1/#towebassemblyvalue
-      return value;
-    };
-  }
-  registerType(primitiveType, {
+  registerType(typeID, {
     name,
-    "fromWireType": fromWireType,
-    "toWireType": toWireType,
-    argPackAdvance: GenericWireTypeSize,
-    "readValueFromPointer": integerReadValueFromPointer(name, size, minRange !== 0),
-    destructorFunction: null
+    fromWireType,
+    toWireType: (destructors, value) => value,
+    readValueFromPointer: integerReadValueFromPointer(name, size, minRange !== 0)
   });
 }
 
-function __embind_register_memory_view(rawType, dataTypeIndex, name) {
-  rawType >>>= 0;
+/**
+   * @param {number} ptr
+   * @param {string} type
+   */ function getValue(ptr, type = "i8") {
+  if (type.endsWith("*")) type = "*";
+  switch (type) {
+   case "i1":
+    return HEAP8[ptr >>> 0];
+
+   case "i8":
+    return HEAP8[ptr >>> 0];
+
+   case "i16":
+    return HEAP16[((ptr) >>> 1) >>> 0];
+
+   case "i32":
+    return HEAP32[((ptr) >>> 2) >>> 0];
+
+   case "i64":
+    return HEAP64[((ptr) >>> 3) >>> 0];
+
+   case "float":
+    return HEAPF32[((ptr) >>> 2) >>> 0];
+
+   case "double":
+    return HEAPF64[((ptr) >>> 3) >>> 0];
+
+   case "*":
+    return HEAPU32[((ptr) >>> 2) >>> 0];
+
+   default:
+    abort(`invalid type for getValue: ${type}`);
+  }
+}
+
+var installIndexedIterator = (proto, sizeMethodName, getMethodName) => {
+  const makeIterator = (size, getValue) => {
+    let index = 0;
+    return {
+      next() {
+        if (index >= size) {
+          return {
+            done: true
+          };
+        }
+        const current = index;
+        index++;
+        const value = getValue(current);
+        return {
+          value,
+          done: false
+        };
+      },
+      [Symbol.iterator]() {
+        return this;
+      }
+    };
+  };
+  if (!proto[Symbol.iterator]) {
+    proto[Symbol.iterator] = function() {
+      const size = this[sizeMethodName]();
+      return makeIterator(size, i => this[getMethodName](i));
+    };
+  }
+};
+
+function __embind_register_iterable(classTypeID, elementTypeID, sizeMethodName, getMethodName) {
+  classTypeID >>>= 0;
+  elementTypeID >>>= 0;
+  sizeMethodName >>>= 0;
+  getMethodName >>>= 0;
+  sizeMethodName = AsciiToString(sizeMethodName);
+  getMethodName = AsciiToString(getMethodName);
+  whenDependentTypesAreResolved([], [ classTypeID, elementTypeID ], types => {
+    const classType = types[0];
+    installIndexedIterator(classType.registeredClass.instancePrototype, sizeMethodName, getMethodName);
+    return [];
+  });
+}
+
+function __embind_register_memory_view(typeID, dataTypeIndex, name) {
+  typeID >>>= 0;
   name >>>= 0;
-  var typeMapping = [ Int8Array, Uint8Array, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array ];
+  var typeMapping = [ Int8Array, Uint8Array, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, Uint8ClampedArray, BigInt64Array, BigUint64Array ];
   var TA = typeMapping[dataTypeIndex];
   function decodeMemoryView(handle) {
     var size = HEAPU32[((handle) >>> 2) >>> 0];
     var data = HEAPU32[(((handle) + (4)) >>> 2) >>> 0];
     return new TA(HEAP8.buffer, data, size);
   }
-  name = readLatin1String(name);
-  registerType(rawType, {
+  name = AsciiToString(name);
+  registerType(typeID, {
     name,
-    "fromWireType": decodeMemoryView,
-    argPackAdvance: GenericWireTypeSize,
-    "readValueFromPointer": decodeMemoryView
+    fromWireType: decodeMemoryView,
+    readValueFromPointer: decodeMemoryView
   }, {
     ignoreDuplicateRegistrations: true
   });
@@ -2745,110 +3104,48 @@ var EmValOptionalType = Object.assign({
   optional: true
 }, EmValType);
 
-function __embind_register_optional(rawOptionalType, rawType) {
-  rawOptionalType >>>= 0;
-  rawType >>>= 0;
-  registerType(rawOptionalType, EmValOptionalType);
+function __embind_register_optional(optionalTypeID, typeID) {
+  optionalTypeID >>>= 0;
+  typeID >>>= 0;
+  registerType(optionalTypeID, EmValOptionalType);
 }
 
-var stringToUTF8Array = (str, heap, outIdx, maxBytesToWrite) => {
-  outIdx >>>= 0;
-  // Parameter maxBytesToWrite is not optional. Negative values, 0, null,
-  // undefined and false each don't write out any bytes.
-  if (!(maxBytesToWrite > 0)) return 0;
-  var startIdx = outIdx;
-  var endIdx = outIdx + maxBytesToWrite - 1;
-  // -1 for string null terminator.
-  for (var i = 0; i < str.length; ++i) {
-    // Gotcha: charCodeAt returns a 16-bit word that is a UTF-16 encoded code
-    // unit, not a Unicode code point of the character! So decode
-    // UTF16->UTF32->UTF8.
-    // See http://unicode.org/faq/utf_bom.html#utf16-3
-    // For UTF8 byte structure, see http://en.wikipedia.org/wiki/UTF-8#Description
-    // and https://www.ietf.org/rfc/rfc2279.txt
-    // and https://tools.ietf.org/html/rfc3629
-    var u = str.charCodeAt(i);
-    // possibly a lead surrogate
-    if (u >= 55296 && u <= 57343) {
-      var u1 = str.charCodeAt(++i);
-      u = 65536 + ((u & 1023) << 10) | (u1 & 1023);
-    }
-    if (u <= 127) {
-      if (outIdx >= endIdx) break;
-      heap[outIdx++ >>> 0] = u;
-    } else if (u <= 2047) {
-      if (outIdx + 1 >= endIdx) break;
-      heap[outIdx++ >>> 0] = 192 | (u >> 6);
-      heap[outIdx++ >>> 0] = 128 | (u & 63);
-    } else if (u <= 65535) {
-      if (outIdx + 2 >= endIdx) break;
-      heap[outIdx++ >>> 0] = 224 | (u >> 12);
-      heap[outIdx++ >>> 0] = 128 | ((u >> 6) & 63);
-      heap[outIdx++ >>> 0] = 128 | (u & 63);
-    } else {
-      if (outIdx + 3 >= endIdx) break;
-      heap[outIdx++ >>> 0] = 240 | (u >> 18);
-      heap[outIdx++ >>> 0] = 128 | ((u >> 12) & 63);
-      heap[outIdx++ >>> 0] = 128 | ((u >> 6) & 63);
-      heap[outIdx++ >>> 0] = 128 | (u & 63);
-    }
-  }
-  // Null-terminate the pointer to the buffer.
-  heap[outIdx >>> 0] = 0;
-  return outIdx - startIdx;
-};
-
-var stringToUTF8 = (str, outPtr, maxBytesToWrite) => stringToUTF8Array(str, HEAPU8, outPtr, maxBytesToWrite);
-
-var lengthBytesUTF8 = str => {
-  var len = 0;
-  for (var i = 0; i < str.length; ++i) {
-    // Gotcha: charCodeAt returns a 16-bit word that is a UTF-16 encoded code
-    // unit, not a Unicode code point of the character! So decode
-    // UTF16->UTF32->UTF8.
-    // See http://unicode.org/faq/utf_bom.html#utf16-3
-    var c = str.charCodeAt(i);
-    // possibly a lead surrogate
-    if (c <= 127) {
-      len++;
-    } else if (c <= 2047) {
-      len += 2;
-    } else if (c >= 55296 && c <= 57343) {
-      len += 4;
-      ++i;
-    } else {
-      len += 3;
-    }
-  }
-  return len;
-};
-
-var UTF8Decoder = typeof TextDecoder != "undefined" ? new TextDecoder : undefined;
+var UTF8Decoder = globalThis.TextDecoder && new TextDecoder;
 
 /**
-     * Given a pointer 'idx' to a null-terminated UTF8-encoded string in the given
-     * array that contains uint8 values, returns a copy of that string as a
-     * Javascript String object.
-     * heapOrArray is either a regular array, or a JavaScript typed array view.
-     * @param {number=} idx
-     * @param {number=} maxBytesToRead
-     * @return {string}
-     */ var UTF8ArrayToString = (heapOrArray, idx = 0, maxBytesToRead = NaN) => {
-  idx >>>= 0;
-  var endIdx = idx + maxBytesToRead;
-  var endPtr = idx;
+   * heapOrArray is either a regular array, or a JavaScript typed array view.
+   * @param {number} idx
+   * @param {number=} maxBytesToRead
+   * @param {boolean=} ignoreNul
+   * @return {number}
+   */ var findStringEnd = (heapOrArray, idx, maxBytesToRead, ignoreNul) => {
+  var maxIdx = idx + maxBytesToRead;
+  if (ignoreNul) return maxIdx;
   // TextDecoder needs to know the byte length in advance, it doesn't stop on
-  // null terminator by itself.  Also, use the length info to avoid running tiny
-  // strings through TextDecoder, since .subarray() allocates garbage.
-  // (As a tiny code save trick, compare endPtr against endIdx using a negation,
-  // so that undefined/NaN means Infinity)
-  while (heapOrArray[endPtr] && !(endPtr >= endIdx)) ++endPtr;
+  // null terminator by itself.
+  // As a tiny code save trick, compare idx against maxIdx using a negation,
+  // so that maxBytesToRead=undefined/NaN means Infinity.
+  while (heapOrArray[idx] && !(idx >= maxIdx)) ++idx;
+  return idx;
+};
+
+/**
+   * Given a pointer 'idx' to a null-terminated UTF8-encoded string in the given
+   * array that contains uint8 values, returns a copy of that string as a
+   * Javascript String object.
+   * heapOrArray is either a regular array, or a JavaScript typed array view.
+   * @param {number=} idx
+   * @param {number=} maxBytesToRead
+   * @param {boolean=} ignoreNul - If true, the function will not stop on a NUL character.
+   * @return {string}
+   */ var UTF8ArrayToString = (heapOrArray, idx = 0, maxBytesToRead, ignoreNul) => {
+  idx >>>= 0;
+  var endPtr = findStringEnd(heapOrArray, idx, maxBytesToRead, ignoreNul);
+  // When using conditional TextDecoder, skip it for short strings as the overhead of the native call is not worth it.
   if (endPtr - idx > 16 && heapOrArray.buffer && UTF8Decoder) {
     return UTF8Decoder.decode(heapOrArray.subarray(idx, endPtr));
   }
   var str = "";
-  // If building with TextDecoder, we have already computed the string length
-  // above, so test loop end condition against that
   while (idx < endPtr) {
     // For UTF8 byte structure, see:
     // http://en.wikipedia.org/wiki/UTF-8#Description
@@ -2880,71 +3177,131 @@ var UTF8Decoder = typeof TextDecoder != "undefined" ? new TextDecoder : undefine
   return str;
 };
 
+var UTF8ToString_cache = {};
+
 /**
-     * Given a pointer 'ptr' to a null-terminated UTF8-encoded string in the
-     * emscripten HEAP, returns a copy of that string as a Javascript String object.
-     *
-     * @param {number} ptr
-     * @param {number=} maxBytesToRead - An optional length that specifies the
-     *   maximum number of bytes to read. You can omit this parameter to scan the
-     *   string until the first 0 byte. If maxBytesToRead is passed, and the string
-     *   at [ptr, ptr+maxBytesToReadr[ contains a null byte in the middle, then the
-     *   string will cut short at that byte index (i.e. maxBytesToRead will not
-     *   produce a string of exact length [ptr, ptr+maxBytesToRead[) N.B. mixing
-     *   frequent uses of UTF8ToString() with and without maxBytesToRead may throw
-     *   JS JIT optimizations off, so it is worth to consider consistently using one
-     * @return {string}
-     */ var UTF8ToString = (ptr, maxBytesToRead) => {
+   * Given a pointer 'ptr' to a null-terminated UTF8-encoded string in the
+   * emscripten HEAP, returns a copy of that string as a Javascript String object.
+   *
+   * @param {number} ptr
+   * @param {number=} maxBytesToRead - An optional length that specifies the
+   *   maximum number of bytes to read. You can omit this parameter to scan the
+   *   string until the first 0 byte. If maxBytesToRead is passed, and the string
+   *   at [ptr, ptr+maxBytesToReadr[ contains a null byte in the middle, then the
+   *   string will cut short at that byte index.
+   * @param {boolean=} ignoreNul - If true, the function will not stop on a NUL character.
+   * @return {string}
+   */ var UTF8ToString = (ptr, maxBytesToRead, ignoreNul) => {
   ptr >>>= 0;
-  return ptr ? UTF8ArrayToString(HEAPU8, ptr, maxBytesToRead) : "";
+  // Only cache full string reads (when maxBytesToRead is omitted).
+  // We use `== null` here since its shorter than `=== undefined`
+  var useCache = maxBytesToRead == null && ptr >= 1024 && ptr < 25125;
+  if (useCache) {
+    var rtn = UTF8ToString_cache[ptr];
+    if (rtn != null) {
+      return rtn;
+    }
+  }
+  var rtn = ptr ? UTF8ArrayToString(HEAPU8, ptr, maxBytesToRead, ignoreNul) : "";
+  if (useCache) {
+    UTF8ToString_cache[ptr] = rtn;
+  }
+  return rtn;
 };
 
-function __embind_register_std_string(rawType, name) {
-  rawType >>>= 0;
+var lengthBytesUTF8 = str => {
+  var len = 0;
+  for (var i = 0; i < str.length; ++i) {
+    var u = str.codePointAt(i);
+    if (u <= 127) {
+      len++;
+    } else if (u <= 2047) {
+      len += 2;
+    } else if (u <= 65535) {
+      len += 3;
+    } else {
+      len += 4;
+      // Gotcha: if codePoint is over 0xFFFF, it is represented as a surrogate pair in UTF-16.
+      // We need to manually skip over the second code unit for correct iteration.
+      i++;
+    }
+  }
+  return len;
+};
+
+var stringToUTF8Array = (str, heap, outIdx, maxBytesToWrite) => {
+  outIdx >>>= 0;
+  // Parameter maxBytesToWrite is not optional. Negative values, 0, null,
+  // undefined and false each don't write out any bytes.
+  if (!(maxBytesToWrite > 0)) return 0;
+  var startIdx = outIdx;
+  var endIdx = outIdx + maxBytesToWrite - 1;
+  // -1 for string null terminator.
+  for (var i = 0; i < str.length; ++i) {
+    // For UTF8 byte structure, see http://en.wikipedia.org/wiki/UTF-8#Description
+    // and https://www.ietf.org/rfc/rfc2279.txt
+    // and https://tools.ietf.org/html/rfc3629
+    var u = str.codePointAt(i);
+    if (u <= 127) {
+      if (outIdx >= endIdx) break;
+      heap[outIdx++ >>> 0] = u;
+    } else if (u <= 2047) {
+      if (outIdx + 1 >= endIdx) break;
+      heap[outIdx++ >>> 0] = 192 | (u >> 6);
+      heap[outIdx++ >>> 0] = 128 | (u & 63);
+    } else if (u <= 65535) {
+      if (outIdx + 2 >= endIdx) break;
+      heap[outIdx++ >>> 0] = 224 | (u >> 12);
+      heap[outIdx++ >>> 0] = 128 | ((u >> 6) & 63);
+      heap[outIdx++ >>> 0] = 128 | (u & 63);
+    } else {
+      if (outIdx + 3 >= endIdx) break;
+      heap[outIdx++ >>> 0] = 240 | (u >> 18);
+      heap[outIdx++ >>> 0] = 128 | ((u >> 12) & 63);
+      heap[outIdx++ >>> 0] = 128 | ((u >> 6) & 63);
+      heap[outIdx++ >>> 0] = 128 | (u & 63);
+      // Gotcha: if codePoint is over 0xFFFF, it is represented as a surrogate pair in UTF-16.
+      // We need to manually skip over the second code unit for correct iteration.
+      i++;
+    }
+  }
+  // Null-terminate the pointer to the buffer.
+  heap[outIdx >>> 0] = 0;
+  return outIdx - startIdx;
+};
+
+var stringToUTF8 = (str, outPtr, maxBytesToWrite) => stringToUTF8Array(str, HEAPU8, outPtr, maxBytesToWrite);
+
+function __embind_register_std_string(typeID, name) {
+  typeID >>>= 0;
   name >>>= 0;
-  name = readLatin1String(name);
-  var stdStringIsUTF8 = true;
-  registerType(rawType, {
+  name = AsciiToString(name);
+  const stdStringIsUTF8 = true;
+  registerType(typeID, {
     name,
     // For some method names we use string keys here since they are part of
     // the public/external API and/or used by the runtime-generated code.
-    "fromWireType"(value) {
+    fromWireType(value) {
       var length = HEAPU32[((value) >>> 2) >>> 0];
       var payload = value + 4;
       var str;
       if (stdStringIsUTF8) {
-        var decodeStartPtr = payload;
-        // Looping here to support possible embedded '0' bytes
-        for (var i = 0; i <= length; ++i) {
-          var currentBytePtr = payload + i;
-          if (i == length || HEAPU8[currentBytePtr >>> 0] == 0) {
-            var maxRead = currentBytePtr - decodeStartPtr;
-            var stringSegment = UTF8ToString(decodeStartPtr, maxRead);
-            if (str === undefined) {
-              str = stringSegment;
-            } else {
-              str += String.fromCharCode(0);
-              str += stringSegment;
-            }
-            decodeStartPtr = currentBytePtr + 1;
-          }
-        }
+        str = UTF8ToString(payload, length, true);
       } else {
-        var a = new Array(length);
+        str = "";
         for (var i = 0; i < length; ++i) {
-          a[i] = String.fromCharCode(HEAPU8[payload + i >>> 0]);
+          str += String.fromCharCode(HEAPU8[payload + i >>> 0]);
         }
-        str = a.join("");
       }
       _free(value);
       return str;
     },
-    "toWireType"(destructors, value) {
+    toWireType(destructors, value) {
       if (value instanceof ArrayBuffer) {
         value = new Uint8Array(value);
       }
       var length;
-      var valueIsOfTypeString = (typeof value == "string");
+      var valueIsOfTypeString = (typeof value === "string");
       // We accept `string` or array views with single byte elements
       if (!(valueIsOfTypeString || (ArrayBuffer.isView(value) && value.BYTES_PER_ELEMENT == 1))) {
         throwBindingError("Cannot pass non-string to std::string");
@@ -2974,42 +3331,26 @@ function __embind_register_std_string(rawType, name) {
       } else {
         HEAPU8.set(value, ptr >>> 0);
       }
-      if (destructors !== null) {
-        destructors.push(_free, base);
-      }
       return base;
     },
-    argPackAdvance: GenericWireTypeSize,
-    "readValueFromPointer": readPointer,
-    destructorFunction(ptr) {
-      _free(ptr);
-    }
+    readValueFromPointer: readPointer
   });
 }
 
-var UTF16Decoder = typeof TextDecoder != "undefined" ? new TextDecoder("utf-16le") : undefined;
+var UTF16Decoder = globalThis.TextDecoder ? new TextDecoder("utf-16le") : undefined;
 
-var UTF16ToString = (ptr, maxBytesToRead) => {
-  var endPtr = ptr;
-  // TextDecoder needs to know the byte length in advance, it doesn't stop on
-  // null terminator by itself.
-  // Also, use the length info to avoid running tiny strings through
-  // TextDecoder, since .subarray() allocates garbage.
-  var idx = endPtr >> 1;
-  var maxIdx = idx + maxBytesToRead / 2;
-  // If maxBytesToRead is not passed explicitly, it will be undefined, and this
-  // will always evaluate to true. This saves on code size.
-  while (!(idx >= maxIdx) && HEAPU16[idx >>> 0]) ++idx;
-  endPtr = idx << 1;
-  if (endPtr - ptr > 32 && UTF16Decoder) return UTF16Decoder.decode(HEAPU8.subarray(ptr >>> 0, endPtr >>> 0));
+var UTF16ToString = (ptr, maxBytesToRead, ignoreNul) => {
+  var idx = ((ptr) >>> 1);
+  var endIdx = findStringEnd(HEAPU16, idx, maxBytesToRead / 2, ignoreNul);
+  // When using conditional TextDecoder, skip it for short strings as the overhead of the native call is not worth it.
+  if (endIdx - idx > 16 && UTF16Decoder) return UTF16Decoder.decode(HEAPU16.subarray(idx >>> 0, endIdx >>> 0));
   // Fallback: decode without UTF16Decoder
   var str = "";
   // If maxBytesToRead is not passed explicitly, it will be undefined, and the
   // for-loop's condition will always evaluate to true. The loop is then
   // terminated on the first null char.
-  for (var i = 0; !(i >= maxBytesToRead / 2); ++i) {
-    var codeUnit = HEAP16[(((ptr) + (i * 2)) >>> 1) >>> 0];
-    if (codeUnit == 0) break;
+  for (var i = idx; i < endIdx; ++i) {
+    var codeUnit = HEAPU16[i >>> 0];
     // fromCharCode constructs a character from a UTF-16 code unit, so we can
     // pass the UTF16 string right through.
     str += String.fromCharCode(codeUnit);
@@ -3017,9 +3358,36 @@ var UTF16ToString = (ptr, maxBytesToRead) => {
   return str;
 };
 
-var stringToUTF16 = (str, outPtr, maxBytesToWrite) => {
-  // Backwards compatibility: if max bytes is not specified, assume unsafe unbounded write is allowed.
-  maxBytesToWrite ??= 2147483647;
+var UTF32ToString = (ptr, maxBytesToRead, ignoreNul) => {
+  var str = "";
+  var startIdx = ((ptr) >>> 2);
+  // If maxBytesToRead is not passed explicitly, it will be undefined, and this
+  // will always evaluate to true. This saves on code size.
+  for (var i = 0; !(i >= maxBytesToRead / 4); i++) {
+    var utf32 = HEAPU32[startIdx + i >>> 0];
+    if (!utf32 && !ignoreNul) break;
+    str += String.fromCodePoint(utf32);
+  }
+  return str;
+};
+
+var lengthBytesUTF16 = str => str.length * 2;
+
+var lengthBytesUTF32 = str => {
+  var len = 0;
+  for (var i = 0; i < str.length; ++i) {
+    var codePoint = str.codePointAt(i);
+    // Gotcha: if codePoint is over 0xFFFF, it is represented as a surrogate pair in UTF-16.
+    // We need to manually skip over the second code unit for correct iteration.
+    if (codePoint > 65535) {
+      i++;
+    }
+    len += 4;
+  }
+  return len;
+};
+
+var stringToUTF16 = (str, outPtr, maxBytesToWrite = 2147483647) => {
   if (maxBytesToWrite < 2) return 0;
   maxBytesToWrite -= 2;
   // Null terminator.
@@ -3037,46 +3405,19 @@ var stringToUTF16 = (str, outPtr, maxBytesToWrite) => {
   return outPtr - startPtr;
 };
 
-var lengthBytesUTF16 = str => str.length * 2;
-
-var UTF32ToString = (ptr, maxBytesToRead) => {
-  var i = 0;
-  var str = "";
-  // If maxBytesToRead is not passed explicitly, it will be undefined, and this
-  // will always evaluate to true. This saves on code size.
-  while (!(i >= maxBytesToRead / 4)) {
-    var utf32 = HEAP32[(((ptr) + (i * 4)) >>> 2) >>> 0];
-    if (utf32 == 0) break;
-    ++i;
-    // Gotcha: fromCharCode constructs a character from a UTF-16 encoded code (pair), not from a Unicode code point! So encode the code point to UTF-16 for constructing.
-    // See http://unicode.org/faq/utf_bom.html#utf16-3
-    if (utf32 >= 65536) {
-      var ch = utf32 - 65536;
-      str += String.fromCharCode(55296 | (ch >> 10), 56320 | (ch & 1023));
-    } else {
-      str += String.fromCharCode(utf32);
-    }
-  }
-  return str;
-};
-
-var stringToUTF32 = (str, outPtr, maxBytesToWrite) => {
+var stringToUTF32 = (str, outPtr, maxBytesToWrite = 2147483647) => {
   outPtr >>>= 0;
-  // Backwards compatibility: if max bytes is not specified, assume unsafe unbounded write is allowed.
-  maxBytesToWrite ??= 2147483647;
   if (maxBytesToWrite < 4) return 0;
   var startPtr = outPtr;
   var endPtr = startPtr + maxBytesToWrite - 4;
   for (var i = 0; i < str.length; ++i) {
-    // Gotcha: charCodeAt returns a 16-bit word that is a UTF-16 encoded code unit, not a Unicode code point of the character! We must decode the string to UTF-32 to the heap.
-    // See http://unicode.org/faq/utf_bom.html#utf16-3
-    var codeUnit = str.charCodeAt(i);
-    // possibly a lead surrogate
-    if (codeUnit >= 55296 && codeUnit <= 57343) {
-      var trailSurrogate = str.charCodeAt(++i);
-      codeUnit = 65536 + ((codeUnit & 1023) << 10) | (trailSurrogate & 1023);
+    var codePoint = str.codePointAt(i);
+    // Gotcha: if codePoint is over 0xFFFF, it is represented as a surrogate pair in UTF-16.
+    // We need to manually skip over the second code unit for correct iteration.
+    if (codePoint > 65535) {
+      i++;
     }
-    HEAP32[((outPtr) >>> 2) >>> 0] = codeUnit;
+    HEAP32[((outPtr) >>> 2) >>> 0] = codePoint;
     outPtr += 4;
     if (outPtr + 4 > endPtr) break;
   }
@@ -3085,63 +3426,32 @@ var stringToUTF32 = (str, outPtr, maxBytesToWrite) => {
   return outPtr - startPtr;
 };
 
-var lengthBytesUTF32 = str => {
-  var len = 0;
-  for (var i = 0; i < str.length; ++i) {
-    // Gotcha: charCodeAt returns a 16-bit word that is a UTF-16 encoded code unit, not a Unicode code point of the character! We must decode the string to UTF-32 to the heap.
-    // See http://unicode.org/faq/utf_bom.html#utf16-3
-    var codeUnit = str.charCodeAt(i);
-    if (codeUnit >= 55296 && codeUnit <= 57343) ++i;
-    // possibly a lead surrogate, so skip over the tail surrogate.
-    len += 4;
-  }
-  return len;
-};
-
-var __embind_register_std_wstring = function(rawType, charSize, name) {
-  rawType >>>= 0;
+function __embind_register_std_wstring(typeID, charSize, name) {
+  typeID >>>= 0;
   charSize >>>= 0;
   name >>>= 0;
-  name = readLatin1String(name);
-  var decodeString, encodeString, readCharAt, lengthBytesUTF;
+  name = AsciiToString(name);
+  var decodeString, encodeString, lengthBytesUTF;
   if (charSize === 2) {
     decodeString = UTF16ToString;
     encodeString = stringToUTF16;
     lengthBytesUTF = lengthBytesUTF16;
-    readCharAt = pointer => HEAPU16[((pointer) >>> 1) >>> 0];
-  } else if (charSize === 4) {
+  } else {
     decodeString = UTF32ToString;
     encodeString = stringToUTF32;
     lengthBytesUTF = lengthBytesUTF32;
-    readCharAt = pointer => HEAPU32[((pointer) >>> 2) >>> 0];
   }
-  registerType(rawType, {
+  registerType(typeID, {
     name,
-    "fromWireType": value => {
+    fromWireType: value => {
       // Code mostly taken from _embind_register_std_string fromWireType
       var length = HEAPU32[((value) >>> 2) >>> 0];
-      var str;
-      var decodeStartPtr = value + 4;
-      // Looping here to support possible embedded '0' bytes
-      for (var i = 0; i <= length; ++i) {
-        var currentBytePtr = value + 4 + i * charSize;
-        if (i == length || readCharAt(currentBytePtr) == 0) {
-          var maxReadBytes = currentBytePtr - decodeStartPtr;
-          var stringSegment = decodeString(decodeStartPtr, maxReadBytes);
-          if (str === undefined) {
-            str = stringSegment;
-          } else {
-            str += String.fromCharCode(0);
-            str += stringSegment;
-          }
-          decodeStartPtr = currentBytePtr + charSize;
-        }
-      }
+      var str = decodeString(value + 4, length * charSize, true);
       _free(value);
       return str;
     },
-    "toWireType": (destructors, value) => {
-      if (!(typeof value == "string")) {
+    toWireType: (destructors, value) => {
+      if (!(typeof value === "string")) {
         throwBindingError(`Cannot pass non-string to C++ string type ${name}`);
       }
       // assumes POINTER_SIZE alignment
@@ -3149,74 +3459,85 @@ var __embind_register_std_wstring = function(rawType, charSize, name) {
       var ptr = _malloc(4 + length + charSize);
       HEAPU32[((ptr) >>> 2) >>> 0] = length / charSize;
       encodeString(value, ptr + 4, length + charSize);
-      if (destructors !== null) {
-        destructors.push(_free, ptr);
-      }
       return ptr;
     },
-    argPackAdvance: GenericWireTypeSize,
-    "readValueFromPointer": readPointer,
-    destructorFunction(ptr) {
-      _free(ptr);
-    }
+    readValueFromPointer: readPointer
   });
-};
+}
 
-function __embind_register_value_object(rawType, name, constructorSignature, rawConstructor, destructorSignature, rawDestructor) {
-  rawType >>>= 0;
+function __embind_register_value_object(typeID, name, constructorSignature, rawConstructor, destructorSignature, rawDestructor, valueSize, isTrivial) {
+  typeID >>>= 0;
   name >>>= 0;
   constructorSignature >>>= 0;
   rawConstructor >>>= 0;
   destructorSignature >>>= 0;
   rawDestructor >>>= 0;
-  structRegistrations[rawType] = {
-    name: readLatin1String(name),
+  valueSize >>>= 0;
+  structRegistrations[typeID] = {
+    name: AsciiToString(name),
     rawConstructor: embind__requireFunction(constructorSignature, rawConstructor),
     rawDestructor: embind__requireFunction(destructorSignature, rawDestructor),
+    valueSize,
+    isTrivial: !!isTrivial,
     fields: []
   };
 }
 
-function __embind_register_value_object_field(structType, fieldName, getterReturnType, getterSignature, getter, getterContext, setterArgumentType, setterSignature, setter, setterContext) {
-  structType >>>= 0;
+function __embind_register_value_object_field(structTypeID, fieldName, getterReturnTypeID, getterSignature, getter, getterContext, setterArgumentTypeID, setterSignature, setter, setterContext) {
+  structTypeID >>>= 0;
   fieldName >>>= 0;
-  getterReturnType >>>= 0;
+  getterReturnTypeID >>>= 0;
   getterSignature >>>= 0;
   getter >>>= 0;
   getterContext >>>= 0;
-  setterArgumentType >>>= 0;
+  setterArgumentTypeID >>>= 0;
   setterSignature >>>= 0;
   setter >>>= 0;
   setterContext >>>= 0;
-  structRegistrations[structType].fields.push({
-    fieldName: readLatin1String(fieldName),
-    getterReturnType,
+  structRegistrations[structTypeID].fields.push({
+    fieldName: AsciiToString(fieldName),
+    getterReturnTypeID,
     getter: embind__requireFunction(getterSignature, getter),
     getterContext,
-    setterArgumentType,
+    setterArgumentTypeID,
     setter: embind__requireFunction(setterSignature, setter),
     setterContext
   });
 }
 
-var __embind_register_void = function(rawType, name) {
-  rawType >>>= 0;
+function __embind_register_void(typeID, name) {
+  typeID >>>= 0;
   name >>>= 0;
-  name = readLatin1String(name);
-  registerType(rawType, {
+  name = AsciiToString(name);
+  registerType(typeID, {
     isVoid: true,
     // void return values can be optimized out sometimes
     name,
-    argPackAdvance: 0,
-    "fromWireType": () => undefined,
+    fromWireType: () => undefined,
     // TODO: assert if anything else is given?
-    "toWireType": (destructors, o) => undefined
+    toWireType: (destructors, o) => undefined
   });
+}
+
+function __emval_array_to_memory_view(dst, src) {
+  dst >>>= 0;
+  src >>>= 0;
+  dst = Emval.toValue(dst);
+  src = Emval.toValue(src);
+  dst.set(src);
+}
+
+var emval_methodCallers = [];
+
+var emval_addMethodCaller = caller => {
+  var id = emval_methodCallers.length;
+  emval_methodCallers.push(caller);
+  return id;
 };
 
-var emval_returnValue = (returnType, destructorsRef, handle) => {
+var emval_returnValue = (toReturnWire, destructorsRef, handle) => {
   var destructors = [];
-  var result = returnType["toWireType"](destructors, handle);
+  var result = toReturnWire(destructors, handle);
   if (destructors.length) {
     // void, primitives and any other types w/o destructors don't need to allocate a handle
     HEAPU32[((destructorsRef) >>> 2) >>> 0] = Emval.toHandle(destructors);
@@ -3224,37 +3545,41 @@ var emval_returnValue = (returnType, destructorsRef, handle) => {
   return result;
 };
 
-function __emval_as(handle, returnType, destructorsRef) {
-  handle >>>= 0;
-  returnType >>>= 0;
-  destructorsRef >>>= 0;
-  handle = Emval.toValue(handle);
-  returnType = requireRegisteredType(returnType, "emval::as");
-  return emval_returnValue(returnType, destructorsRef, handle);
-}
-
 var emval_symbols = {};
 
 var getStringOrSymbol = address => {
   var symbol = emval_symbols[address];
   if (symbol === undefined) {
-    return readLatin1String(address);
+    return AsciiToString(address);
   }
   return symbol;
 };
 
-var emval_methodCallers = [];
+var emval_invokerFunctions = {
+  "1t0": toReturnWire => (handle, methodName, destructorsRef, args) => emval_returnValue(toReturnWire, destructorsRef, Emval.toValue(handle)[getStringOrSymbol(methodName)]()),
+  "3t1": (toReturnWire, argFromPtr0) => (handle, methodName, destructorsRef, args) => emval_returnValue(toReturnWire, destructorsRef, argFromPtr0(args))
+};
 
-function __emval_call_method(caller, objHandle, methodName, destructorsRef, args) {
-  caller >>>= 0;
-  objHandle >>>= 0;
-  methodName >>>= 0;
-  destructorsRef >>>= 0;
-  args >>>= 0;
-  caller = emval_methodCallers[caller];
-  objHandle = Emval.toValue(objHandle);
-  methodName = getStringOrSymbol(methodName);
-  return caller(objHandle, objHandle[methodName], destructorsRef, args);
+var emval_lookupTypes = (argCount, argTypes) => {
+  var a = new Array(argCount);
+  for (var i = 0; i < argCount; ++i) {
+    a[i] = requireRegisteredType(HEAPU32[(((argTypes) + (i * 4)) >>> 2) >>> 0], `parameter ${i}`);
+  }
+  return a;
+};
+
+function __emval_create_invoker(argCount, argTypesPtr, kind) {
+  argTypesPtr >>>= 0;
+  var [retType, ...argTypes] = emval_lookupTypes(argCount, argTypesPtr);
+  var argFromPtr = argTypes.map(type => type.readValueFromPointer.bind(type));
+  argCount--;
+  // remove the extracted return type
+  var signature = `${kind}${retType.isVoid ? "f" : "t"}${argCount}`;
+  var invokerFactory = emval_invokerFunctions[signature];
+  var closureArgs = retType.isVoid ? argFromPtr : [ retType.toWireType.bind(retType), ...argFromPtr ];
+  var invokerFunction = invokerFactory(...closureArgs);
+  var functionName = `methodCaller<(${argTypes.map(t => t.name)}) => ${retType.name}>`;
+  return emval_addMethodCaller(createNamedFunction(functionName, invokerFunction));
 }
 
 function __emval_equals(first, second) {
@@ -3263,58 +3588,6 @@ function __emval_equals(first, second) {
   first = Emval.toValue(first);
   second = Emval.toValue(second);
   return first == second;
-}
-
-var emval_addMethodCaller = caller => {
-  var id = emval_methodCallers.length;
-  emval_methodCallers.push(caller);
-  return id;
-};
-
-var emval_lookupTypes = (argCount, argTypes) => {
-  var a = new Array(argCount);
-  for (var i = 0; i < argCount; ++i) {
-    a[i] = requireRegisteredType(HEAPU32[(((argTypes) + (i * 4)) >>> 2) >>> 0], "parameter " + i);
-  }
-  return a;
-};
-
-var reflectConstruct = Reflect.construct;
-
-function __emval_get_method_caller(argCount, argTypes, kind) {
-  argTypes >>>= 0;
-  var types = emval_lookupTypes(argCount, argTypes);
-  var retType = types.shift();
-  argCount--;
-  // remove the shifted off return type
-  var functionBody = `return function (obj, func, destructorsRef, args) {\n`;
-  var offset = 0;
-  var argsList = [];
-  // 'obj?, arg0, arg1, arg2, ... , argN'
-  if (kind === /* FUNCTION */ 0) {
-    argsList.push("obj");
-  }
-  var params = [ "retType" ];
-  var args = [ retType ];
-  for (var i = 0; i < argCount; ++i) {
-    argsList.push("arg" + i);
-    params.push("argType" + i);
-    args.push(types[i]);
-    functionBody += `  var arg${i} = argType${i}.readValueFromPointer(args${offset ? "+" + offset : ""});\n`;
-    offset += types[i].argPackAdvance;
-  }
-  var invoker = kind === /* CONSTRUCTOR */ 1 ? "new func" : "func.call";
-  functionBody += `  var rv = ${invoker}(${argsList.join(", ")});\n`;
-  if (!retType.isVoid) {
-    params.push("emval_returnValue");
-    args.push(emval_returnValue);
-    functionBody += "  return emval_returnValue(retType, destructorsRef, rv);\n";
-  }
-  functionBody += "};\n";
-  params.push(functionBody);
-  var invokerFunction = newFunc(Function, params)(...args);
-  var functionName = `methodCaller<(${types.map(t => t.name).join(", ")}) => ${retType.name}>`;
-  return emval_addMethodCaller(createNamedFunction(functionName, invokerFunction));
 }
 
 function __emval_get_property(handle, key) {
@@ -3327,9 +3600,18 @@ function __emval_get_property(handle, key) {
 
 function __emval_incref(handle) {
   handle >>>= 0;
-  if (handle > 9) {
+  if (handle > EMVAL_LAST_RESERVED_HANDLE) {
     emval_handles[handle + 1] += 1;
   }
+}
+
+function __emval_invoke(caller, handle, methodName, destructorsRef, args) {
+  caller >>>= 0;
+  handle >>>= 0;
+  methodName >>>= 0;
+  destructorsRef >>>= 0;
+  args >>>= 0;
+  return emval_methodCallers[caller](handle, methodName, destructorsRef, args);
 }
 
 function __emval_new_cstring(v) {
@@ -3358,42 +3640,50 @@ function __emval_set_property(handle, key, value) {
   handle[key] = value;
 }
 
-function __emval_take_value(type, arg) {
-  type >>>= 0;
-  arg >>>= 0;
-  type = requireRegisteredType(type, "_emval_take_value");
-  var v = type["readValueFromPointer"](arg);
-  return Emval.toHandle(v);
-}
+const EINVAL = 28;
 
-var _emscripten_get_now = () => performance.now();
+const ENOSYS = 52;
+
+const __WASI_CLOCKID_REALTIME = 0;
+
+const INT53_MAX = 9007199254740992;
+
+const INT53_MIN = -9007199254740992;
+
+var bigintToI53Checked = num => (num < INT53_MIN || num > INT53_MAX) ? NaN : Number(num);
+
+const __WASI_CLOCKID_THREAD_CPUTIME_ID = 3;
+
+var checkWasiClock = clock_id => clock_id >= __WASI_CLOCKID_REALTIME && clock_id <= __WASI_CLOCKID_THREAD_CPUTIME_ID;
+
+const nowIsMonotonic = 1;
 
 var _emscripten_date_now = () => Date.now();
 
-var nowIsMonotonic = 1;
-
-var checkWasiClock = clock_id => clock_id >= 0 && clock_id <= 3;
+var _emscripten_get_now = () => performance.now();
 
 function _clock_time_get(clk_id, ignored_precision, ptime) {
   ignored_precision = bigintToI53Checked(ignored_precision);
   ptime >>>= 0;
   if (!checkWasiClock(clk_id)) {
-    return 28;
+    return EINVAL;
   }
   var now;
   // all wasi clocks but realtime are monotonic
-  if (clk_id === 0) {
+  if (clk_id === __WASI_CLOCKID_REALTIME) {
     now = _emscripten_date_now();
   } else if (nowIsMonotonic) {
     now = _emscripten_get_now();
   } else {
-    return 52;
+    return ENOSYS;
   }
   // "now" is in ms, and wasi times are in ns.
-  var nsec = Math.round(now * 1e3 * 1e3);
-  HEAP64[((ptime) >>> 3)] = BigInt(nsec);
+  var nsec = Math.round(now * 1e6);
+  HEAP64[((ptime) >>> 3) >>> 0] = BigInt(nsec);
   return 0;
 }
+
+var alignMemory = (size, alignment) => Math.ceil(size / alignment) * alignment;
 
 var getHeapMax = () => // Stay one Wasm page short of 4GB: while e.g. Chrome is able to allocate
 // full 4GB Wasm memories, the size will wrap back to 0 bytes in Wasm side
@@ -3401,11 +3691,9 @@ var getHeapMax = () => // Stay one Wasm page short of 4GB: while e.g. Chrome is 
 // casing all heap size related code to treat 0 specially.
 4294901760;
 
-var alignMemory = (size, alignment) => Math.ceil(size / alignment) * alignment;
-
 var growMemory = size => {
-  var b = wasmMemory.buffer;
-  var pages = ((size - b.byteLength + 65535) / 65536) | 0;
+  var oldHeapSize = wasmMemory.buffer.byteLength;
+  var pages = ((size - oldHeapSize + 65535) / 65536) | 0;
   try {
     // round size grow request up to wasm page size (fixed 64KB per spec)
     wasmMemory.grow(pages);
@@ -3459,92 +3747,101 @@ function _emscripten_resize_heap(requestedSize) {
   return false;
 }
 
-var uleb128Encode = (n, target) => {
-  if (n < 128) {
-    target.push(n);
-  } else {
-    target.push((n % 128) | 128, n >> 7);
+/**
+   * @param {number} ptr
+   * @param {number} value
+   * @param {string} type
+   */ function setValue(ptr, value, type = "i8") {
+  if (type.endsWith("*")) type = "*";
+  switch (type) {
+   case "i1":
+    HEAP8[ptr >>> 0] = value;
+    break;
+
+   case "i8":
+    HEAP8[ptr >>> 0] = value;
+    break;
+
+   case "i16":
+    HEAP16[((ptr) >>> 1) >>> 0] = value;
+    break;
+
+   case "i32":
+    HEAP32[((ptr) >>> 2) >>> 0] = value;
+    break;
+
+   case "i64":
+    HEAP64[((ptr) >>> 3) >>> 0] = BigInt(value);
+    break;
+
+   case "float":
+    HEAPF32[((ptr) >>> 2) >>> 0] = value;
+    break;
+
+   case "double":
+    HEAPF64[((ptr) >>> 3) >>> 0] = value;
+    break;
+
+   case "*":
+    HEAPU32[((ptr) >>> 2) >>> 0] = value;
+    break;
+
+   default:
+    abort(`invalid type for setValue: ${type}`);
   }
+}
+
+var uleb128EncodeWithLen = arr => {
+  const n = arr.length;
+  // Note: this LEB128 length encoding produces extra byte for n < 128,
+  // but we don't care as it's only used in a temporary representation.
+  return [ (n % 128) | 128, n >> 7, ...arr ];
 };
 
-var sigToWasmTypes = sig => {
-  var typeNames = {
-    "i": "i32",
-    "j": "i64",
-    "f": "f32",
-    "d": "f64",
-    "e": "externref",
-    "p": "i32"
-  };
-  var type = {
-    parameters: [],
-    results: sig[0] == "v" ? [] : [ typeNames[sig[0]] ]
-  };
-  for (var i = 1; i < sig.length; ++i) {
-    type.parameters.push(typeNames[sig[i]]);
-  }
-  return type;
+var wasmTypeCodes = {
+  "i": 127,
+  // i32
+  "p": 127,
+  // i32
+  "j": 126,
+  // i64
+  "f": 125,
+  // f32
+  "d": 124,
+  // f64
+  "e": 111
 };
 
-var generateFuncType = (sig, target) => {
-  var sigRet = sig.slice(0, 1);
-  var sigParam = sig.slice(1);
-  var typeCodes = {
-    "i": 127,
-    // i32
-    "p": 127,
-    // i32
-    "j": 126,
-    // i64
-    "f": 125,
-    // f32
-    "d": 124,
-    // f64
-    "e": 111
-  };
-  // Parameters, length + signatures
-  target.push(96);
-  uleb128Encode(sigParam.length, target);
-  for (var paramType of sigParam) {
-    target.push(typeCodes[paramType]);
-  }
-  // Return values, length + signatures
-  // With no multi-return in MVP, either 0 (void) or 1 (anything else)
-  if (sigRet == "v") {
-    target.push(0);
-  } else {
-    target.push(1, typeCodes[sigRet]);
-  }
-};
+var generateTypePack = types => uleb128EncodeWithLen(Array.from(types, type => {
+  var code = wasmTypeCodes[type];
+  return code;
+}));
+
+var wrapperModuleCache = {};
 
 var convertJsFunctionToWasm = (func, sig) => {
-  // If the type reflection proposal is available, use the new
-  // "WebAssembly.Function" constructor.
-  // Otherwise, construct a minimal wasm module importing the JS function and
-  // re-exporting it.
-  if (typeof WebAssembly.Function == "function") {
-    return new WebAssembly.Function(sigToWasmTypes(sig), func);
+  var module = wrapperModuleCache[sig];
+  if (!module) {
+    // TODO: If the type reflection proposal ever makes progress we can use
+    // it here instead of creatign a new module.
+    var bytes = Uint8Array.of(0, 97, 115, 109, // magic ("\0asm")
+    1, 0, 0, 0, // version: 1
+    1, // Type section code
+    // The module is static, with the exception of the type section, which is
+    // generated based on the signature passed in.
+    ...uleb128EncodeWithLen([ 1, // count: 1
+    96, // param types
+    ...generateTypePack(sig.slice(1)), // return types (for now only supporting [] if `void` and single [T] otherwise)
+    ...generateTypePack(sig[0] === "v" ? "" : sig[0]) ]), // The rest of the module is static
+    2, 7, // import section
+    // (import "e" "f" (func 0 (type 0)))
+    1, 1, 101, 1, 102, 0, 0, 7, 5, // export section
+    // (export "f" (func 0 (type 0)))
+    1, 1, 102, 0, 0);
+    // We can compile this wasm module synchronously because it is very small.
+    // This accepts an import (at "e.f"), that it reroutes to an export (at "f")
+    module = wrapperModuleCache[sig] = new WebAssembly.Module(bytes);
   }
-  // The module is static, with the exception of the type section, which is
-  // generated based on the signature passed in.
-  var typeSectionBody = [ 1 ];
-  generateFuncType(sig, typeSectionBody);
-  // Rest of the module is static
-  var bytes = [ 0, 97, 115, 109, // magic ("\0asm")
-  1, 0, 0, 0, // version: 1
-  1 ];
-  // Write the overall length of the type section followed by the body
-  uleb128Encode(typeSectionBody.length, bytes);
-  bytes.push(...typeSectionBody);
-  // The rest of the module is static
-  bytes.push(2, 7, // import section
-  // (import "e" "f" (func 0 (type 0)))
-  1, 1, 101, 1, 102, 0, 0, 7, 5, // export section
-  // (export "f" (func 0 (type 0)))
-  1, 1, 102, 0, 0);
-  // We can compile this wasm module synchronously because it is very small.
-  // This accepts an import (at "e.f"), that it reroutes to an export (at "f")
-  var module = new WebAssembly.Module(new Uint8Array(bytes));
   var instance = new WebAssembly.Instance(module, {
     "e": {
       "f": func
@@ -3552,6 +3849,19 @@ var convertJsFunctionToWasm = (func, sig) => {
   });
   var wrappedFunc = instance.exports["f"];
   return wrappedFunc;
+};
+
+var functionsInTableMap;
+
+var freeTableIndexes = [];
+
+var getEmptyTableSlot = () => {
+  // Reuse a free index if there is one, otherwise grow.
+  if (freeTableIndexes.length) {
+    return freeTableIndexes.pop();
+  }
+  // Grow the table
+  return wasmTable["grow"](1);
 };
 
 var updateTableMap = (offset, count) => {
@@ -3566,8 +3876,6 @@ var updateTableMap = (offset, count) => {
   }
 };
 
-var functionsInTableMap;
-
 var getFunctionAddress = func => {
   // First, create the map if this is the first use.
   if (!functionsInTableMap) {
@@ -3575,25 +3883,6 @@ var getFunctionAddress = func => {
     updateTableMap(0, wasmTable.length);
   }
   return functionsInTableMap.get(func) || 0;
-};
-
-var freeTableIndexes = [];
-
-var getEmptyTableSlot = () => {
-  // Reuse a free index if there is one, otherwise grow.
-  if (freeTableIndexes.length) {
-    return freeTableIndexes.pop();
-  }
-  // Grow the table
-  try {
-    /** @suppress {checkTypes} */ wasmTable.grow(1);
-  } catch (err) {
-    if (!(err instanceof RangeError)) {
-      throw err;
-    }
-    throw "Unable to grow wasm table. Set ALLOW_TABLE_GROWTH.";
-  }
-  return wasmTable.length - 1;
 };
 
 var setWasmTableEntry = (idx, func) => {
@@ -3604,7 +3893,7 @@ var setWasmTableEntry = (idx, func) => {
   /** @suppress {checkTypes} */ wasmTableMirror[idx] = wasmTable.get(idx);
 };
 
-/** @param {string=} sig */ var addFunction = (func, sig) => {
+/** @param {string=} sig */ var addFunctionInternal = (func, sig) => {
   // Check if the function is already in the table, to ensure each function
   // gets a unique index.
   var rtn = getFunctionAddress(func);
@@ -3615,7 +3904,7 @@ var setWasmTableEntry = (idx, func) => {
   var ret = getEmptyTableSlot();
   // Set the new value.
   try {
-    // Attempting to call this with JS function will cause of table.set() to fail
+    // Attempting to call this with JS function will cause table.set() to fail
     setWasmTableEntry(ret, func);
   } catch (err) {
     if (!(err instanceof TypeError)) {
@@ -3634,135 +3923,142 @@ var removeFunction = index => {
   freeTableIndexes.push(index);
 };
 
-embind_init_charCodes();
+var addFunction = addFunctionInternal;
 
 init_ClassHandle();
 
 init_RegisteredPointer();
 
-init_emval();
-
 // End JS library code
+// include: postlibrary.js
+// This file is included after the automatically-generated JS library code
+// but before the wasm module is created.
+{
+  // Begin ATMODULES hooks
+  if (Module["noExitRuntime"]) noExitRuntime = Module["noExitRuntime"];
+  if (Module["print"]) out = Module["print"];
+  if (Module["printErr"]) err = Module["printErr"];
+  // End ATMODULES hooks
+  if (Module["arguments"]) programArgs = Module["arguments"];
+  if (Module["thisProgram"]) thisProgram = Module["thisProgram"];
+  var preInit = Module["preInit"];
+  if (preInit) {
+    if (typeof preInit === "function") Module["preInit"] = preInit = [ preInit ];
+    // Written as a loop so that preInit functions that themselves add more
+    // preInit functions.  Is this actually needed?
+    while (preInit.length > 0) {
+      preInit.shift()();
+    }
+  }
+}
+
+// Begin runtime exports
+Module["addFunction"] = addFunction;
+
+Module["removeFunction"] = removeFunction;
+
+// End runtime exports
+// Begin JS library exports
+// End JS library exports
+// end include: postlibrary.js
+// Imports from the Wasm binary.
+var ___getTypeName, _malloc, _free, ___trap, __emscripten_stack_restore, __emscripten_stack_alloc, _emscripten_stack_get_current, memory, __indirect_function_table, wasmMemory, wasmTable;
+
+function assignWasmExports(wasmExports) {
+  ___getTypeName = wasmExports["K"];
+  _malloc = wasmExports["M"];
+  _free = wasmExports["N"];
+  ___trap = wasmExports["O"];
+  __emscripten_stack_restore = wasmExports["P"];
+  __emscripten_stack_alloc = wasmExports["Q"];
+  _emscripten_stack_get_current = wasmExports["R"];
+  memory = wasmMemory = wasmExports["I"];
+  __indirect_function_table = wasmTable = wasmExports["L"];
+}
+
 var wasmImports = {
   /** @export */ G: __abort_js,
-  /** @export */ n: __embind_finalize_value_object,
+  /** @export */ m: __embind_finalize_value_object,
   /** @export */ A: __embind_register_bigint,
   /** @export */ F: __embind_register_bool,
-  /** @export */ p: __embind_register_class,
-  /** @export */ o: __embind_register_class_constructor,
+  /** @export */ o: __embind_register_class,
+  /** @export */ n: __embind_register_class_constructor,
   /** @export */ a: __embind_register_class_function,
   /** @export */ E: __embind_register_emval,
   /** @export */ z: __embind_register_enum,
-  /** @export */ j: __embind_register_enum_value,
+  /** @export */ k: __embind_register_enum_value,
   /** @export */ y: __embind_register_float,
-  /** @export */ d: __embind_register_function,
+  /** @export */ g: __embind_register_function,
   /** @export */ s: __embind_register_integer,
-  /** @export */ i: __embind_register_memory_view,
-  /** @export */ q: __embind_register_optional,
+  /** @export */ q: __embind_register_iterable,
+  /** @export */ j: __embind_register_memory_view,
+  /** @export */ p: __embind_register_optional,
   /** @export */ D: __embind_register_std_string,
   /** @export */ w: __embind_register_std_wstring,
   /** @export */ t: __embind_register_value_object,
-  /** @export */ h: __embind_register_value_object_field,
+  /** @export */ i: __embind_register_value_object_field,
   /** @export */ C: __embind_register_void,
-  /** @export */ u: __emval_as,
-  /** @export */ m: __emval_call_method,
+  /** @export */ v: __emval_array_to_memory_view,
+  /** @export */ e: __emval_create_invoker,
   /** @export */ b: __emval_decref,
   /** @export */ r: __emval_equals,
-  /** @export */ l: __emval_get_method_caller,
-  /** @export */ f: __emval_get_property,
-  /** @export */ v: __emval_incref,
-  /** @export */ c: __emval_new_cstring,
+  /** @export */ h: __emval_get_property,
+  /** @export */ u: __emval_incref,
+  /** @export */ d: __emval_invoke,
+  /** @export */ f: __emval_new_cstring,
   /** @export */ x: __emval_new_object,
-  /** @export */ g: __emval_run_destructors,
-  /** @export */ k: __emval_set_property,
-  /** @export */ e: __emval_take_value,
+  /** @export */ c: __emval_run_destructors,
+  /** @export */ l: __emval_set_property,
   /** @export */ H: _clock_time_get,
   /** @export */ B: _emscripten_resize_heap
 };
-
-var wasmExports = await createWasm();
-
-var ___wasm_call_ctors = wasmExports["J"];
-
-var ___getTypeName = wasmExports["K"];
-
-var _malloc = wasmExports["M"];
-
-var _free = wasmExports["N"];
-
-var ___trap = wasmExports["O"];
 
 // Argument name here must shadow the `wasmExports` global so
 // that it is recognised by metadce and minify-import-export-names
 // passes.
 function applySignatureConversions(wasmExports) {
-  // First, make a copy of the incoming exports object
-  wasmExports = Object.assign({}, wasmExports);
   var makeWrapper_pp = f => a0 => f(a0) >>> 0;
-  wasmExports["K"] = makeWrapper_pp(wasmExports["K"]);
-  wasmExports["M"] = makeWrapper_pp(wasmExports["M"]);
-  wasmExports["_emscripten_stack_alloc"] = makeWrapper_pp(wasmExports["_emscripten_stack_alloc"]);
+  var makeWrapper_p = f => () => f() >>> 0;
+  var origExports = wasmExports;
+  wasmExports = {};
+  wasmExports["K"] = makeWrapper_pp(origExports["K"]);
+  wasmExports["M"] = makeWrapper_pp(origExports["M"]);
+  wasmExports["Q"] = makeWrapper_pp(origExports["Q"]);
+  wasmExports["R"] = makeWrapper_p(origExports["R"]);
+  Object.setPrototypeOf(wasmExports, origExports);
   return wasmExports;
 }
 
 // include: postamble.js
 // === Auto-generated postamble setup entry stuff ===
-Module["addFunction"] = addFunction;
-
-Module["removeFunction"] = removeFunction;
-
-function run() {
-  if (runDependencies > 0) {
-    dependenciesFulfilled = run;
-    return;
-  }
+async function run() {
   preRun();
-  // a preRun added a dependency, run will be called later
-  if (runDependencies > 0) {
-    dependenciesFulfilled = run;
-    return;
+  var setStatus = Module["setStatus"];
+  if (setStatus) {
+    setStatus("Running...");
+    // Yield to the event loop to allow the browser to paint "Running..."
+    await new Promise(resolve => setTimeout(resolve, 1));
+    // Then we want to clear the status text, but only after the rest of this function runs.
+    setTimeout(setStatus, 1, "");
   }
-  function doRun() {
-    // run may have just been called through dependencies being fulfilled just in this very frame,
-    // or while the async setStatus time below was happening
-    Module["calledRun"] = true;
-    if (ABORT) return;
-    initRuntime();
-    readyPromiseResolve(Module);
-    Module["onRuntimeInitialized"]?.();
-    postRun();
-  }
-  if (Module["setStatus"]) {
-    Module["setStatus"]("Running...");
-    setTimeout(() => {
-      setTimeout(() => Module["setStatus"](""), 1);
-      doRun();
-    }, 1);
-  } else {
-    doRun();
-  }
+  if (ABORT) return;
+  initRuntime();
+  Module["onRuntimeInitialized"]?.();
+  postRun();
 }
 
-if (Module["preInit"]) {
-  if (typeof Module["preInit"] == "function") Module["preInit"] = [ Module["preInit"] ];
-  while (Module["preInit"].length > 0) {
-    Module["preInit"].pop()();
-  }
+var wasmExports;
+
+// In modularize mode the generated code is within a factory function so we
+// can use await here (since it's not top-level-await).
+wasmExports = await createWasm();
+
+await run();
+
+
+  return Module;
 }
 
-run();
-
-// end include: postamble.js
-// include: postamble_modularize.js
-// In MODULARIZE mode we wrap the generated code in a factory function
-// and return either the Module itself, or a promise of the module.
-// We assign to the `moduleRtn` global here and configure closure to see
-// this as and extern so it won't get minified.
-moduleRtn = readyPromise;
-
-
-  return moduleRtn;
-}
-);
-})();
+// Export using a UMD style export, or ES6 exports if selected
 export default Module;
+

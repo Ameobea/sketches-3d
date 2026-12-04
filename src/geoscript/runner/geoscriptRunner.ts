@@ -49,13 +49,32 @@ const getOverrideMat = (materialOverride: 'wireframe' | 'wireframe-xray' | 'norm
   return null;
 };
 
-type BuildRunResultOpts = Pick<RunGeoscriptOptions, 'materials' | 'materialOverride' | 'renderMode'>;
+type BuildRunResultOpts = Pick<
+  RunGeoscriptOptions,
+  'materials' | 'materialOverride' | 'renderMode' | 'shareGeometry'
+>;
+
+/** Shared geometries are refcounted by the meshes that adopt them; an unadopted one counts 0. */
+export const retainGeometry = (geometry: THREE.BufferGeometry) => {
+  geometry.userData.refs = (geometry.userData.refs ?? 0) + 1;
+  return geometry;
+};
+
+export const releaseGeometry = (geometry: THREE.BufferGeometry) => {
+  geometry.userData.refs = (geometry.userData.refs ?? 1) - 1;
+  if (geometry.userData.refs <= 0) geometry.dispose();
+};
+
+const disposeIfUnadopted = (geometry: THREE.BufferGeometry) => {
+  if (!geometry.userData.refs) geometry.dispose();
+};
 
 /** Main-thread half of a run: turn the worker's payload into scene objects + stats. */
 export const buildRunResult = (
   payload: WorkerRunPayload,
-  { materials = {}, materialOverride, renderMode = false }: BuildRunResultOpts
+  { materials = {}, materialOverride, renderMode = false, shareGeometry = false }: BuildRunResultOpts
 ): Pick<GeoscriptRunResult, 'objects' | 'stats' | 'gizmos' | 'controls'> => {
+  const sharedGeoms = new Map<string, THREE.BufferGeometry>();
   const tStart = performance.now();
   const stats: RunStats = {
     ...buildEmptyRunStats(),
@@ -72,6 +91,7 @@ export const buildRunResult = (
   const objects: GeneratedObject[] = [];
 
   for (const {
+    geomKey,
     transform,
     verts,
     indices,
@@ -86,17 +106,21 @@ export const buildRunResult = (
     stats.totalVtxCount += verts.length / 3;
     stats.totalFaceCount += indices.length / 3;
 
-    const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute('position', new THREE.BufferAttribute(verts, 3));
-    geometry.setIndex(new THREE.BufferAttribute(indices, 1));
-    if (normals) {
-      geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
-    }
-    // Attribute names are three's own (`uv`, `tangent`, `color`) or custom names for shaders.
-    // `tangent` auto-enables USE_TANGENT for normal-mapped materials; safe because the color +
-    // depth-prepass shaders pin `invariant gl_Position` and the shader guards degenerate caps.
-    for (const { name, itemSize, data } of attrs) {
-      geometry.setAttribute(name, new THREE.BufferAttribute(data, itemSize));
+    let geometry = shareGeometry ? sharedGeoms.get(geomKey) : undefined;
+    if (!geometry) {
+      geometry = new THREE.BufferGeometry();
+      geometry.setAttribute('position', new THREE.BufferAttribute(verts, 3));
+      geometry.setIndex(new THREE.BufferAttribute(indices, 1));
+      if (normals) {
+        geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+      }
+      // Attribute names are three's own (`uv`, `tangent`, `color`) or custom names for shaders.
+      // `tangent` auto-enables USE_TANGENT for normal-mapped materials; safe because the color +
+      // depth-prepass shaders pin `invariant gl_Position` and the shader guards degenerate caps.
+      for (const { name, itemSize, data } of attrs) {
+        geometry.setAttribute(name, new THREE.BufferAttribute(data, itemSize));
+      }
+      sharedGeoms.set(geomKey, geometry);
     }
 
     const matEntry: MatEntry = !mat
@@ -264,7 +288,12 @@ export const runGeoscript = async (opts: RunGeoscriptOptions): Promise<Geoscript
     };
   }
   return {
-    ...buildRunResult(payload, { materials, materialOverride, renderMode }),
+    ...buildRunResult(payload, {
+      materials,
+      materialOverride,
+      renderMode,
+      shareGeometry: opts.shareGeometry,
+    }),
     error: null,
     materials: payload.materials,
     vectorizeReports: payload.vectorizeReports,
@@ -320,7 +349,7 @@ const _scratchFinal = new THREE.Matrix4();
  *  for a target that has since gone away. */
 export const disposeRunObjects = (result: GeoscriptRunResult) => {
   for (const obj of result.objects) {
-    if ('geometry' in obj && obj.geometry) obj.geometry.dispose();
+    if ('geometry' in obj && obj.geometry) disposeIfUnadopted(obj.geometry);
   }
 };
 
@@ -345,10 +374,6 @@ export const populateScene = (
         (worldMatrices && sourceNodeId ? worldMatrices.get(sourceNodeId) : null) ??
         ([{ world: _identityMatrix, path: [] }] as NodeWorldInstance[]);
 
-      // The first new copy adopts `obj.geometry`; further copies clone so each live
-      // mesh owns its geometry and disposes independently. If every copy reused a
-      // prior mesh, the freshly-generated geometry is leftover and gets disposed.
-      let baseGeomConsumed = false;
       const localInScript = obj.transform.clone();
       const objMeshes: THREE.Mesh[] = [];
       for (const inst of insts) {
@@ -375,8 +400,7 @@ export const populateScene = (
           continue;
         }
 
-        const geometry = baseGeomConsumed ? obj.geometry.clone() : ((baseGeomConsumed = true), obj.geometry);
-        const mesh = new THREE.Mesh(geometry, obj.material);
+        const mesh = new THREE.Mesh(retainGeometry(obj.geometry), obj.material);
         mesh.userData.materialName = obj.materialName;
         mesh.userData.reuseKey = reuseKey;
         mesh.userData.localInScript = localInScript;
@@ -397,7 +421,6 @@ export const populateScene = (
           for (const m of objMeshes) m.material = mat;
         });
       }
-      if (!baseGeomConsumed) obj.geometry.dispose();
     } else if (obj.type === 'path') {
       const reuseKey = String(obj.pathId);
       const sourceNodeId =
@@ -445,6 +468,11 @@ export const populateScene = (
       obj satisfies never;
       console.error('Unhandled rendered object type', obj);
     }
+  }
+
+  // Left over when every copy reused a prior mesh.
+  for (const obj of geoscriptOutput.objects) {
+    if (obj.type === 'mesh') disposeIfUnadopted(obj.geometry);
   }
 
   fitAutoShadowFrusta(scene, newRenderedObjects);

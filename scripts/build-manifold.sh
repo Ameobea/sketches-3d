@@ -15,7 +15,8 @@ out=src/viz/wasmComp/manifold
 build_root=src/viz/wasm/manifold-build
 source_dir=$build_root/source
 wasm_build=$build_root/wasm
-stamp="$commit $(sha256sum "$script" | cut -d' ' -f1)"
+patches=$(dirname "$script")/manifold-patches
+stamp="$commit $(cat "$script" "$patches"/*.patch | sha256sum | cut -d' ' -f1)"
 
 if [[ ${1:-} == --if-needed && -f $out/build.stamp && $(cat "$out/build.stamp") == "$stamp" ]]; then
   exit 0
@@ -32,9 +33,13 @@ fi
 git -C "$source_dir" rev-parse --verify --quiet "$commit^{commit}" >/dev/null ||
   git -C "$source_dir" fetch origin "$commit"
 git -C "$source_dir" checkout --detach "$commit"
+# The checkout was verified clean above, so restoring it afterwards only drops these patches.
+trap 'git -C "$source_dir" checkout -- .' EXIT
+for p in "$patches"/*.patch; do git -C "$source_dir" apply "$p"; done
 
+# NO_IOSTREAM: manifold.h names std::istream without including it, which emsdk 7's libc++ rejects.
 emcmake cmake -S "$source_dir" -B "$wasm_build" -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release -DMANIFOLD_TEST=OFF -DMANIFOLD_PAR=OFF \
+  -DCMAKE_BUILD_TYPE=Release -DMANIFOLD_TEST=OFF -DMANIFOLD_PAR=OFF -DMANIFOLD_NO_IOSTREAM=ON \
   -DMANIFOLD_JSBIND=ON -DMANIFOLD_CBIND=OFF -DMANIFOLD_PYBIND=OFF \
   -DCMAKE_CXX_FLAGS='-msimd128 -fwasm-exceptions' \
   -DCMAKE_EXE_LINKER_FLAGS='-fwasm-exceptions -profiling -sINITIAL_MEMORY=67108864 -sSTACK_SIZE=33554432'

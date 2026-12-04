@@ -393,6 +393,15 @@ export const SCENE_REGISTRY: Record<string, SceneRegistryEntry> = {
     legacyLights: false,
     useSceneDef: true,
   },
+  scratch: {
+    modulePath: 'src/viz/scenes/scratch/scratch',
+    sceneName: null,
+    gltfName: null,
+    metadata: { title: 'scratch' },
+    legacyLights: false,
+    useSceneDef: true,
+    audio: false,
+  },
   csm_test: {
     modulePath: 'src/viz/scenes/csm_test',
     sceneName: null,

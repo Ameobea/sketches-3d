@@ -43,7 +43,7 @@ pub(crate) fn from_entries_impl(
       )));
     };
     let pair: Vec<Value> = if let Some(eager) = seq_as_eager(&*entry_seq) {
-      (*eager.inner).clone()
+      eager.inner.to_vec()
     } else {
       entry_seq
         .consume(ctx)
@@ -101,14 +101,7 @@ pub(crate) fn group_by_impl(
   Ok(Value::Map(Rc::new(
     groups
       .into_iter()
-      .map(|(key, vals)| {
-        (
-          key,
-          Value::Sequence(Rc::new(EagerSeq {
-            inner: Rc::new(vals),
-          })),
-        )
-      })
+      .map(|(key, vals)| (key, Value::Sequence(Rc::new(EagerSeq::new(vals)))))
       .collect(),
   )))
 }

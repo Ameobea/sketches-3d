@@ -222,6 +222,9 @@ export interface RunGeoscriptOptions {
    * Defaults to `{}` when omitted.
    */
   materials?: Record<string, { def: MaterialDef; mat: MatEntry | THREE.Material }>;
+  /** One `BufferGeometry` per distinct rendered geometry instead of one per mesh. Only for
+   *  consumers that never mutate a result's geometry and release it via `releaseGeometry`. */
+  shareGeometry?: boolean;
   /** Tree kind whose prelude to prepend; `undefined` when the entry tree ejected it. */
   preludeKind: TreeKind | undefined;
   materialOverride?: 'wireframe' | 'wireframe-xray' | 'normal' | null;
@@ -347,6 +350,8 @@ export interface RawRenderedControl {
 }
 
 export interface RenderedMeshPayload {
+  /** Equal for meshes whose buffers are the same arrays (one source mesh, same exported attrs). */
+  geomKey: string;
   verts: Float32Array;
   indices: Uint32Array;
   normals?: Float32Array;

@@ -55,7 +55,12 @@ export class PreviewScene {
         }
       }
       schedulePomRescan(deps.viz);
+      this.invalidateShadows();
     });
+  }
+
+  private invalidateShadows() {
+    this.deps.viz.postprocessingController?.invalidateShadowMap?.();
   }
 
   /** Detach a preview object, unregistering meshes from the inline-emissive pass first. */
@@ -87,12 +92,14 @@ export class PreviewScene {
       this.autoFrame = false;
       void centerView(viz, this.objects);
     }
+    this.invalidateShadows();
   }
 
   clear = () => {
     for (const obj of this.objects) this.removeObject(obj);
     this.objects = [];
     this.group.removeFromParent();
+    this.invalidateShadows();
   };
 
   focus = () => void centerView(this.deps.viz, this.objects);

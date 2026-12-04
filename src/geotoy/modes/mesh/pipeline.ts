@@ -42,7 +42,7 @@ export const buildMeshPipeline = (
         );
       }
     },
-    autoUpdateShadowMap: !renderMode,
+    autoUpdateShadowMap: false,
     toneMapping: { mode: 'neutral', exposure: 1 },
     emissiveBypass: true,
     // runtimeThreshold: the per-tab bloom knobs drive threshold/softKnee live via

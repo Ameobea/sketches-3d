@@ -73,7 +73,5 @@ pub fn critical_points_impl(
     .into_iter()
     .map(Value::Float)
     .collect();
-  Ok(Value::Sequence(Rc::new(EagerSeq {
-    inner: Rc::new(values),
-  })))
+  Ok(Value::Sequence(Rc::new(EagerSeq::new(values))))
 }

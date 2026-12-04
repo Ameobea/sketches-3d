@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use fxhash::FxHashSet;
+use fxhash::FxHashMap;
 use mesh::{
   linked_mesh::{Edge, Face, Vec3, Vertex},
   LinkedMesh,
@@ -10,21 +10,59 @@ use mesh::{
 
 use crate::{Callable, Plane, TexKind, Value};
 
-/// The distinct heap allocations a value keeps alive, as `(address, bytes)` pairs — a set
-/// rather than a total because texture ops freely share plane buffers and cached values wrap
-/// each other, so callers dedupe by address. Only allocations owned through an `Rc` reachable
-/// from the value are reported; lazily-populated memo fields (mip chains, cached BVHs)
-/// can be replaced behind a shared reference, which would leave a stale address charged.
-pub(crate) fn retained_allocs(value: &Value) -> Vec<(usize, usize)> {
-  let mut walk = Walk::default();
-  walk.value(value);
-  walk.allocs
+/// One allocation the cache keeps alive. Every edge into it — from a cache entry or from a parent
+/// allocation — holds one ref, and it's dropped (releasing its own edges) when the last goes.
+pub(crate) struct Node {
+  bytes: usize,
+  refs: u32,
+  children: Vec<usize>,
 }
 
-#[derive(Default)]
-struct Walk {
-  seen: FxHashSet<usize>,
-  allocs: Vec<(usize, usize)>,
+/// By address. Mirrors the reachability graph of the cached values so that an allocation is
+/// walked once for as long as it stays retained, however many entries share it: texture ops
+/// freely share plane buffers and cached values wrap each other. Only allocations owned through
+/// an `Rc` reachable from a value are tracked; lazily-populated memo fields (mip chains, cached
+/// BVHs) can be replaced behind a shared reference, which would leave a stale address.
+pub(crate) type Retained = FxHashMap<usize, Node>;
+
+/// Takes a ref on everything `value` keeps alive, stopping at allocations already retained.
+/// Returns the root refs to hand back to [`release`] and the bytes newly retained.
+pub(crate) fn retain(retained: &mut Retained, value: &Value) -> (Vec<usize>, usize) {
+  let mut walk = Walk {
+    retained,
+    frames: Vec::new(),
+    roots: Vec::new(),
+    added: 0,
+  };
+  walk.value(value);
+  (walk.roots, walk.added)
+}
+
+/// Returns the bytes freed.
+pub(crate) fn release(retained: &mut Retained, roots: &[usize]) -> usize {
+  let mut freed = 0;
+  let mut stack = roots.to_vec();
+  while let Some(addr) = stack.pop() {
+    let Some(node) = retained.get_mut(&addr) else {
+      continue;
+    };
+    node.refs -= 1;
+    if node.refs == 0 {
+      let node = retained.remove(&addr).unwrap();
+      freed += node.bytes;
+      stack.extend(node.children);
+    }
+  }
+  freed
+}
+
+struct Walk<'a> {
+  retained: &'a mut Retained,
+  /// One per in-progress `value`/`path`/`callable` call: the first allocation it added, which
+  /// owns whatever else that call reaches.
+  frames: Vec<Option<usize>>,
+  roots: Vec<usize>,
+  added: usize,
 }
 
 /// Slotmap arenas are sized by capacity, not live count — a mesh decimated from 1M verts still
@@ -40,14 +78,45 @@ fn linked_mesh_bytes(m: &LinkedMesh<()>) -> usize {
       * size_of::<Vec3>()
 }
 
-impl Walk {
-  /// False when this allocation was already charged on this walk.
+impl Walk<'_> {
+  /// False when this allocation was already retained, in which case there's nothing below it
+  /// left to walk.
   fn charge(&mut self, addr: usize, bytes: usize) -> bool {
-    if !self.seen.insert(addr) {
-      return false;
+    let owner = self.frames.iter().rev().find_map(|f| *f);
+    let is_new = match self.retained.get_mut(&addr) {
+      Some(node) => {
+        node.refs += 1;
+        false
+      }
+      None => {
+        self.retained.insert(
+          addr,
+          Node {
+            bytes,
+            refs: 1,
+            children: Vec::new(),
+          },
+        );
+        self.added += bytes;
+        true
+      }
+    };
+    match owner {
+      Some(owner) => self.retained.get_mut(&owner).unwrap().children.push(addr),
+      None => self.roots.push(addr),
     }
-    self.allocs.push((addr, bytes));
-    true
+    if is_new {
+      if let Some(frame @ None) = self.frames.last_mut() {
+        *frame = Some(addr);
+      }
+    }
+    is_new
+  }
+
+  fn framed(&mut self, walk: impl FnOnce(&mut Self)) {
+    self.frames.push(None);
+    walk(self);
+    self.frames.pop();
   }
 
   fn str_buf(&mut self, s: &str) {
@@ -57,6 +126,10 @@ impl Walk {
   }
 
   fn value(&mut self, value: &Value) {
+    self.framed(|w| w.value_inner(value));
+  }
+
+  fn value_inner(&mut self, value: &Value) {
     match value {
       Value::Texture(tex) => {
         let planes = match &tex.storage.kind {
@@ -92,13 +165,13 @@ impl Walk {
           return;
         }
         if let Some(eager) = crate::seq_as_eager(&**seq) {
-          if self.charge(
-            Rc::as_ptr(&eager.inner) as usize,
-            size_of::<Vec<Value>>() + eager.inner.len() * size_of::<Value>(),
-          ) {
-            for el in eager.inner.iter() {
-              self.value(el);
-            }
+          // Views of one store differ in length, so each walks its own elements.
+          self.charge(
+            eager.inner.store_addr(),
+            size_of::<Vec<Value>>() + eager.inner.capacity() * size_of::<Value>(),
+          );
+          for el in eager.inner.iter() {
+            self.value(el);
           }
           return;
         }
@@ -154,6 +227,10 @@ impl Walk {
   }
 
   fn path(&mut self, path: &Rc<crate::path::Path>) {
+    self.framed(|w| w.path_inner(path));
+  }
+
+  fn path_inner(&mut self, path: &Rc<crate::path::Path>) {
     use crate::path::{PathKind, PathSegment};
     if !self.charge(Rc::as_ptr(path) as usize, size_of::<crate::path::Path>()) {
       return;
@@ -202,6 +279,10 @@ impl Walk {
   }
 
   fn callable(&mut self, callable: &Callable) {
+    self.framed(|w| w.callable_inner(callable));
+  }
+
+  fn callable_inner(&mut self, callable: &Callable) {
     match callable {
       Callable::Closure(closure) => {
         let addr = Rc::as_ptr(&closure.captures) as *const u8 as usize;
@@ -228,5 +309,28 @@ impl Walk {
       }
       Callable::Builtin { .. } | Callable::Dynamic { .. } => (),
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn shared_allocations_live_until_their_last_holder() {
+    let ctx =
+      crate::parse_and_eval_program("inner = [[1, 2], [3, 4]]\na = [inner, 1]\nb = [inner, 2]")
+        .unwrap();
+    let get = |name| ctx.get_global(name).unwrap();
+    let (_, inner_bytes) = retain(&mut Retained::default(), &get("inner"));
+
+    let mut retained = Retained::default();
+    let (a_roots, a_added) = retain(&mut retained, &get("a"));
+    let (b_roots, b_added) = retain(&mut retained, &get("b"));
+    assert_eq!(a_added, b_added + inner_bytes);
+
+    assert_eq!(release(&mut retained, &a_roots), a_added - inner_bytes);
+    assert_eq!(release(&mut retained, &b_roots), b_added + inner_bytes);
+    assert!(retained.is_empty());
   }
 }

@@ -136,9 +136,9 @@ pub(crate) fn sort_impl(
   }
   check_mismatch(&mismatch, "sort")?;
 
-  Ok(Value::Sequence(Rc::new(EagerSeq {
-    inner: Rc::new(keyed.into_iter().map(|(_, val)| val).collect()),
-  })))
+  Ok(Value::Sequence(Rc::new(EagerSeq::new(
+    keyed.into_iter().map(|(_, val)| val).collect(),
+  ))))
 }
 
 pub(crate) fn min_max_seq_impl<const MAX: bool>(

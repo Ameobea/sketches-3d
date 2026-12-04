@@ -1537,7 +1537,7 @@ pub struct ConstEvalCacheEntry {
   pub value: Value,
   rng_end_state: Option<Pcg32>,
   last_access: u64,
-  /// Allocations charged to this entry in `retained`, released when it is evicted.
+  /// Root refs this entry holds in `retained`, released when it is evicted.
   retained_ids: Vec<usize>,
   /// Inputs whose addresses this entry's key names (see [`EvalCtx::memoize_control_builtin`]),
   /// held so a freed allocation can't be recycled under a still-live key.
@@ -1552,11 +1552,7 @@ pub struct ConstEvalCache {
   /// Lazily-invalidated LRU order: a key's live position is its last occurrence, matched by
   /// stamp. Compacted once stale duplicates outnumber the entries.
   access_queue: VecDeque<(u128, u64)>,
-  /// Size of every distinct allocation the cache retains, and how many entries hold it.
-  /// Sharing is the norm rather than the exception — a swizzle, crop or channel concat is a
-  /// plane-list permutation over its source's buffers — so bytes are counted once and freed
-  /// only when the last entry holding them goes.
-  retained: FxHashMap<usize, (usize, u32)>,
+  retained: retained_size::Retained,
   retained_bytes: usize,
   max_entries: usize,
   max_bytes: usize,
@@ -1614,30 +1610,13 @@ impl ConstEvalCache {
   }
 
   fn charge(&mut self, value: &Value) -> Vec<usize> {
-    let allocs = crate::retained_size::retained_allocs(value);
-    let mut ids = Vec::with_capacity(allocs.len());
-    for (addr, bytes) in allocs {
-      let slot = self.retained.entry(addr).or_insert_with(|| {
-        self.retained_bytes += bytes;
-        (bytes, 0)
-      });
-      slot.1 += 1;
-      ids.push(addr);
-    }
-    ids
+    let (roots, added) = retained_size::retain(&mut self.retained, value);
+    self.retained_bytes += added;
+    roots
   }
 
   fn release(&mut self, ids: &[usize]) {
-    for addr in ids {
-      let Some(slot) = self.retained.get_mut(addr) else {
-        continue;
-      };
-      slot.1 -= 1;
-      if slot.1 == 0 {
-        self.retained_bytes -= slot.0;
-        self.retained.remove(addr);
-      }
-    }
+    self.retained_bytes -= retained_size::release(&mut self.retained, ids);
   }
 
   fn evict(&mut self, key: u128) {
@@ -2577,9 +2556,7 @@ type RenderedControls = AppendOnlyBuffer<RenderedControl>;
 /// Host-side constructor for an eager sequence value; used by the repl boundary to
 /// inject spline control values (`EagerSeq` itself is crate-private).
 pub fn eager_seq_value(values: Vec<Value>) -> Value {
-  Value::Sequence(Rc::new(seq::EagerSeq {
-    inner: Rc::new(values),
-  }))
+  Value::Sequence(Rc::new(seq::EagerSeq::new(values)))
 }
 
 /// A flat name→value bindings snapshot: the long-lived `globals`, the ambient scope, and
@@ -3462,8 +3439,12 @@ impl EvalCtx {
                   expr.loc(),
                 ));
               };
-              for (key, val) in &*splat {
-                evaluated.insert(key.clone(), val.clone());
+              if evaluated.is_empty() {
+                evaluated = (*splat).clone();
+              } else {
+                for (key, val) in &*splat {
+                  evaluated.insert(key.clone(), val.clone());
+                }
               }
             }
           }
@@ -3694,9 +3675,7 @@ impl EvalCtx {
       let builtin_name = fn_sigs().entries[*fn_entry_ix].0;
       let chained = || ChainSeq {
         inner: [
-          Rc::new(EagerSeq {
-            inner: Rc::new(vec![initial_val.clone()]),
-          }) as Rc<dyn Sequence>,
+          Rc::new(EagerSeq::new(vec![initial_val.clone()])) as Rc<dyn Sequence>,
           Rc::clone(&seq),
         ]
         .into(),
@@ -7807,9 +7786,7 @@ c = ([1,2,3])[1]
 
 #[test]
 fn test_seq_as_eager() {
-  let seq: Box<dyn Sequence + 'static> = Box::new(EagerSeq {
-    inner: Rc::new(vec![Value::Int(1)]),
-  });
+  let seq: Box<dyn Sequence + 'static> = Box::new(EagerSeq::new(vec![Value::Int(1)]));
   let eager = seq_as_eager(&*seq).unwrap();
   let inner = &eager.inner;
   assert_eq!(inner.len(), 1);
@@ -8605,6 +8582,46 @@ first = c[0]
     format!("{err:?}").contains("expected a sequence"),
     "{err:?}"
   );
+}
+
+#[test]
+fn test_array_append_sharing() {
+  let src = r#"
+push = |a, x| [*a, x]
+base = push(push([], 1), 2)
+l = push(base, 3)
+r = push(base, 4)
+acc = 0..200 | fold([], |acc, i| [*acc, i])
+selfref = 0..4 | fold([], |acc, i| [*acc, acc])
+depths = selfref -> len | collect
+"#;
+  let ctx = parse_and_eval_program(src).unwrap();
+  let ints = |name: &str| -> Vec<i64> {
+    let seq = ctx.get_global(name).unwrap().as_sequence().unwrap().clone();
+    let eager = seq_as_eager(&*seq).unwrap();
+    eager.inner.iter().map(|v| v.as_int().unwrap()).collect()
+  };
+  assert_eq!(ints("base"), vec![1, 2]);
+  assert_eq!(ints("l"), vec![1, 2, 3]);
+  assert_eq!(ints("r"), vec![1, 2, 4]);
+  assert_eq!(ints("acc"), (0..200).collect::<Vec<_>>());
+  assert_eq!(ints("depths"), vec![0, 1, 2, 3]);
+
+  let mut a = seq::SeqBuf::with_capacity(8);
+  a.push(Value::Int(1));
+  let (mut tip, mut stale) = (a.clone(), a.clone());
+  tip.push(Value::Int(2));
+  assert_eq!(tip.store_addr(), a.store_addr());
+  stale.push(Value::Int(3));
+  assert_ne!(stale.store_addr(), a.store_addr());
+  assert_eq!(
+    (a.len(), tip[1].as_int(), stale[1].as_int()),
+    (1, Some(2), Some(3))
+  );
+
+  let mut cyclic = tip.clone();
+  cyclic.push(Value::Sequence(Rc::new(EagerSeq { inner: tip.clone() })));
+  assert_ne!(cyclic.store_addr(), tip.store_addr());
 }
 
 #[test]
