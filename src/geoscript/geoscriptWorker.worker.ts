@@ -344,6 +344,17 @@ const runAttempt = (
 
   lastWasmPanic = null;
   try {
+    if (job.thresholdSource) {
+      Geoscript.geoscript_repl_set_threshold_directive_source(
+        ctxPtr,
+        job.thresholdSource.module,
+        job.thresholdSource.source
+      );
+    }
+  } catch (rawErr) {
+    return { payload: emptyPayload(`${enrichWasmError(rawErr)}`, false), buffers };
+  }
+  try {
     if (job.tabAmbients) {
       Geoscript.geoscript_repl_set_tab_ambient_scopes(
         ctxPtr,

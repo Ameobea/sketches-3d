@@ -582,8 +582,6 @@ struct EffectFence {
   gizmo_reads: Option<fxhash::FxHashSet<String>>,
   module_prints: Option<usize>,
   default_material: Option<Rc<crate::materials::Material>>,
-  sharp_angle: f32,
-  curve_angle: f32,
 }
 
 impl EffectFence {
@@ -602,8 +600,6 @@ impl EffectFence {
       gizmo_reads: ctx.current_module_gizmo_reads.borrow().clone(),
       module_prints: ctx.current_module_prints.borrow().as_ref().map(Vec::len),
       default_material: ctx.default_material.borrow().clone(),
-      sharp_angle: *ctx.sharp_angle_threshold_degrees.borrow(),
-      curve_angle: *ctx.default_curve_angle_degrees.borrow(),
     }
   }
 
@@ -624,9 +620,7 @@ impl EffectFence {
         (None, None) => true,
         (Some(a), Some(b)) => Rc::ptr_eq(a, b),
         _ => false,
-      }
-      && *ctx.sharp_angle_threshold_degrees.borrow() == self.sharp_angle
-      && *ctx.default_curve_angle_degrees.borrow() == self.curve_angle;
+      };
     if clean {
       return true;
     }
@@ -658,8 +652,6 @@ impl EffectFence {
       .set(self.unnamed_gizmos);
     *ctx.current_module_gizmo_reads.borrow_mut() = self.gizmo_reads.clone();
     *ctx.default_material.borrow_mut() = self.default_material.clone();
-    *ctx.sharp_angle_threshold_degrees.borrow_mut() = self.sharp_angle;
-    *ctx.default_curve_angle_degrees.borrow_mut() = self.curve_angle;
     false
   }
 }

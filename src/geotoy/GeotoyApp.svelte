@@ -848,11 +848,18 @@
         };
       });
 
+      const mainTab = tabs.tabs.find(t => t.kind === 'mesh') ?? tabs.tabs[0];
+      const mainTree = treeFor(mainTab.id);
+
       return {
         code,
         modules,
         modulePreludes,
         tabAmbients,
+        thresholdSource: {
+          module: qualifyModuleName(ROOT_NODE_NAME, mainTab.id),
+          source: mainTree.nodes[mainTree.rootId].source,
+        },
         preludeKind: tabs.active.preludeEjected || rootAsModule ? undefined : tabs.active.kind,
         materials: matsByName,
         materialOverride: meshScene.materialOverride,

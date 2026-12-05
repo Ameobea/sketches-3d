@@ -21,6 +21,7 @@ use nalgebra::{Matrix3, Matrix4, Rotation3, Unit, UnitQuaternion};
 use rand::RngExt;
 use rand::{Rng, SeedableRng};
 
+use crate::builtins::path_boolean::BooleanOp;
 use crate::builtins::trace_path::{expect_path, sample_path_subpaths, PathSegmentsSeq};
 use crate::materials::{Material, Sampler};
 use crate::mesh_ops::compute_uvs::{compute_uvs, UvParams, UvType};
@@ -376,6 +377,10 @@ fn as_vec_comps(v: &Value) -> ([f32; 4], usize) {
   }
 }
 
+/// Signature indices of the `path, path` overloads of `sub` and of `bit_and` / `bit_or`.
+pub(crate) const SUB_PATH_DEF_IX: usize = 20;
+pub(crate) const BIT_PATH_DEF_IX: usize = 2;
+
 pub(crate) fn sub_impl(
   ctx: &EvalCtx,
   def_ix: usize,
@@ -481,6 +486,7 @@ pub(crate) fn sub_impl(
       let (v, n) = as_vec_comps(&lhs);
       texture::texture_zip_vec_owned(rhs.into_texture().unwrap(), &v[..n], "-", |a, b| b - a)
     }
+    SUB_PATH_DEF_IX => path_boolean::path_binop(ctx, lhs, rhs, BooleanOp::Difference),
     _ => unimplemented!(),
   }
 }
@@ -845,6 +851,9 @@ pub(crate) fn bit_and_impl(
       false,
       None,
     ),
+    BIT_PATH_DEF_IX => {
+      path_boolean::path_binop(ctx, lhs.clone(), rhs.clone(), BooleanOp::Intersect)
+    }
     _ => unimplemented!(),
   }
 }
@@ -910,6 +919,7 @@ pub(crate) fn bit_or_impl(
       false,
       None,
     ),
+    BIT_PATH_DEF_IX => path_boolean::path_binop(ctx, lhs.clone(), rhs.clone(), BooleanOp::Union),
     _ => unimplemented!(),
   }
 }
@@ -1608,38 +1618,13 @@ fn rng_from_i64_seed(seed: i64) -> Pcg32 {
   rng
 }
 
-fn set_sharp_angle_threshold_impl(
-  ctx: &EvalCtx,
-  def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      let angle_degrees = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      ctx.sharp_angle_threshold_degrees.replace(angle_degrees);
-      Ok(Value::Nil)
-    }
-    _ => unimplemented!(),
-  }
-}
-
-fn set_curve_angle_threshold_impl(
-  ctx: &EvalCtx,
-  _def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  let angle_degrees = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-  if angle_degrees <= 0.0 {
-    return Err(ErrorStack::new(format!(
-      "Invalid angle_degrees for `set_curve_angle_threshold`; expected > 0, found: {angle_degrees}"
-    )));
-  }
-  ctx.default_curve_angle_degrees.replace(angle_degrees);
-  Ok(Value::Nil)
+/// The threshold setters are resolved as directives before anything is optimized, so a call that
+/// actually runs slipped past that scan.
+fn threshold_directive_impl(name: &str) -> Result<Value, ErrorStack> {
+  Err(ErrorStack::new(format!(
+    "`{name}` is a composition-wide directive and can only appear as a top-level statement in the \
+     root node of the main tab"
+  )))
 }
 
 fn mesh_impl(
@@ -11292,11 +11277,11 @@ pub(crate) static BUILTIN_FN_IMPLS: phf::Map<
   "set_rng_seed" => builtin_fn!(set_rng_seed, |def_ix, arg_refs, args, kwargs, ctx| {
     set_rng_seed_impl(ctx, def_ix, arg_refs, args, kwargs)
   }),
-  "set_sharp_angle_threshold" => builtin_fn!(set_sharp_angle_threshold, |def_ix, arg_refs, args, kwargs, ctx| {
-    set_sharp_angle_threshold_impl(ctx, def_ix, arg_refs, args, kwargs)
+  "set_sharp_angle_threshold" => builtin_fn!(set_sharp_angle_threshold, |_def_ix, _arg_refs, _args, _kwargs, _ctx| {
+    threshold_directive_impl("set_sharp_angle_threshold")
   }),
-  "set_curve_angle_threshold" => builtin_fn!(set_curve_angle_threshold, |def_ix, arg_refs, args, kwargs, ctx| {
-    set_curve_angle_threshold_impl(ctx, def_ix, arg_refs, args, kwargs)
+  "set_curve_angle_threshold" => builtin_fn!(set_curve_angle_threshold, |_def_ix, _arg_refs, _args, _kwargs, _ctx| {
+    threshold_directive_impl("set_curve_angle_threshold")
   }),
 };
 

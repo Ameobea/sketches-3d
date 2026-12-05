@@ -125,17 +125,16 @@ impl GeoscriptReplCtx {
     self.output_meshes.clear();
     self.output_materials.clear();
 
-    let sharp_angle = self
-      .geo_ctx
-      .sharp_angle_threshold_degrees
-      .borrow()
-      .to_radians();
     // Weld and normal-recompute are decided independently. A complete set of shading normals
     // means the mesh authored its own — skip the auto-smooth recompute. Welding can't be
     // inferred from normals: a mesh with attribute seams (UV cuts, duplicated rings) has
     // position-coincident verts that must stay distinct, so `rail_sweep`/`compute_uvs` set
     // `NO_WELD`. A complete-normal mesh also skips welding for back-compat (it never
     // re-welds an authored mesh).
+    let sharp_angle = self
+      .geo_ctx
+      .read_sharp_angle_threshold_degrees()
+      .to_radians();
     let finalize = |src: &mesh::LinkedMesh<()>| {
       let mut mesh = src.clone();
       let complete_normals = (!mesh.shading_normals.is_empty()
@@ -504,7 +503,6 @@ pub fn geoscript_repl_reset(ctx: *mut GeoscriptReplCtx) {
   *ctx.geo_ctx.current_module_gizmo_reads.borrow_mut() = None;
   *ctx.geo_ctx.current_module_prints.borrow_mut() = None;
   ctx.geo_ctx.current_module_unnamed_gizmo_count.set(0);
-  ctx.geo_ctx.current_module_read_settings.set(false);
   // Gizmo inputs are eval-scoped host state; the runner re-pushes them each run.
   ctx.geo_ctx.gizmo_values.borrow_mut().clear();
   ctx.geo_ctx.injected_texture_params.borrow_mut().clear();
@@ -522,6 +520,7 @@ pub fn geoscript_repl_reset(ctx: *mut GeoscriptReplCtx) {
   geoscript::reset_async_dep_bits();
 
   ctx.geo_ctx.reset_ambient_settings();
+  *ctx.geo_ctx.threshold_directive_module.borrow_mut() = None;
 
   // TODO: drop `MeshHandle`s no longer referenced by either the const-eval
   // cache or the module-exports cache.
@@ -658,7 +657,6 @@ pub fn geoscript_repl_set_tab_ambient_scopes(
     for i in 0..tab_ids.len() {
       let tab_id = &tab_ids[i];
       geo.reset_rng_to_default();
-      geo.reset_ambient_settings();
       let prev_module = geo
         .current_module
         .borrow_mut()
@@ -689,6 +687,28 @@ pub fn geoscript_repl_set_tab_ambient_scopes(
   geo.clear_run_outputs();
 
   result
+}
+
+/// Applies the angle-threshold directives from the main tab's root node (`source`, registered
+/// or evaluated as `module`) before anything else in the run evaluates, and makes that module
+/// the only place they're accepted.  A source that fails to parse is left for its own
+/// evaluation to report.
+#[wasm_bindgen]
+pub fn geoscript_repl_set_threshold_directive_source(
+  ctx: *mut GeoscriptReplCtx,
+  module: String,
+  source: String,
+) -> Result<(), String> {
+  let geo = unsafe { &(*ctx).geo_ctx };
+  *geo.threshold_directive_module.borrow_mut() = Some(module);
+  let Ok(mut ast) = geoscript::parse_program_src(geo, &source) else {
+    return Ok(());
+  };
+  let [sharp, curve] = geoscript::optimizer::scan_threshold_directives(geo, &mut ast, true, false)
+    .map_err(|err| format!("{err}"))?;
+  let (cur_sharp, cur_curve) = geo.ambient_settings();
+  geo.set_ambient_settings((sharp.unwrap_or(cur_sharp), curve.unwrap_or(cur_curve)));
+  Ok(())
 }
 
 #[wasm_bindgen]
@@ -1611,6 +1631,40 @@ mod tests {
     geoscript_repl_eval(p, Some(root_module.to_owned()));
     unsafe { (*p).last_result.as_ref().unwrap() };
     geoscript_repl_get_last_value_json(p, 4)
+  }
+
+  /// The main tab's root directives are in force before `_globals` evaluates, and hold for a
+  /// run whose entry is a different tab.
+  #[test]
+  fn threshold_directives_apply_run_wide_before_ambients() {
+    const PLATE: &str = "embed_path(path=[vec2(0, 0), vec2(2, 0), vec2(2, 2), vec2(0, 2)], \
+                         embed=|p| v3(p.x, 0, p.y), thickness=0.5, split_seams=true)";
+    let globals = format!("n_globals = len({PLATE} | verts | collect)");
+    let run = |main_root: &str| {
+      let mut ctx = GeoscriptReplCtx::default();
+      let p: *mut GeoscriptReplCtx = &mut ctx;
+      geoscript_repl_reset(p);
+      set_modules(p, &[("main:_root", main_root)]);
+      geoscript_repl_set_threshold_directive_source(p, "main:_root".into(), main_root.into())
+        .unwrap();
+      set_tab_ambients(p, &[("main", ""), ("tex", &globals)]);
+      let src =
+        format!("import {{ }} from \"main:_root\"\n[n_globals, len({PLATE} | verts | collect)]");
+      eval_last_value(p, &src, "tex:_root")
+    };
+    let creased = run("x = 1");
+    let smooth = run("x = 1\nset_sharp_angle_threshold(179)");
+    assert_ne!(creased, smooth);
+    let counts = |json: &str| -> Vec<String> {
+      json
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| s.len() > 1)
+        .map(String::from)
+        .collect()
+    };
+    let (creased, smooth) = (counts(&creased), counts(&smooth));
+    assert_eq!(creased[0], creased[1], "{creased:?}");
+    assert_eq!(smooth[0], smooth[1], "{smooth:?}");
   }
 
   #[test]

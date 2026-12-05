@@ -18,6 +18,7 @@ export interface RunInput {
   modulePreludes: RunGeoscriptOptions['modulePreludes'];
   /** Per-tab ambient scopes for the run set, active tab last. */
   tabAmbients: { tabId: string; preludeKind: TreeKind | ''; globalsSource: string }[];
+  thresholdSource: RunGeoscriptOptions['thresholdSource'];
   /** Tree kind whose prelude applies, or `undefined` when the active tab ejected it. */
   preludeKind: TreeKind | undefined;
   materials: NonNullable<RunGeoscriptOptions['materials']>;
@@ -243,6 +244,7 @@ export class GeoscriptExecution<T extends RunInput = RunInput> {
         modules: input.modules,
         modulePreludes: input.modulePreludes,
         tabAmbients: input.tabAmbients,
+        thresholdSource: input.thresholdSource,
         ctxPtr: this.ctxPtr!,
         repl: this.repl,
         materials: input.materials,

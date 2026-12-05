@@ -514,44 +514,6 @@ pub(crate) fn arg_is_side_effectful(value: &Value) -> bool {
 /// Host-provided module exporting the palette's materials by name.
 pub const MATERIALS_MODULE: &str = "materials";
 
-fn builtin_reads_ctx_settings(name: &str) -> bool {
-  matches!(
-    name,
-    "tessellate_path"
-      | "embed_path"
-      | "fan_fill"
-      | "extrude_path"
-      | "offset_path"
-      | "discretize_path"
-      | "path_union"
-      | "path_intersect"
-      | "path_difference"
-      | "path_xor"
-      | "path_intersects"
-      | "compute_uvs"
-      | "compute_normals"
-      | "bake_ao"
-      | "simplify"
-      | "remesh_planar_patches"
-      | "isotropic_remesh"
-      | "delaunay_remesh"
-      | "rasterize_path"
-      | "path_sdf"
-      | "path_uv"
-      | "fit_path"
-      | "simplify_path"
-      | "alpha_wrap_2d"
-      | "warp"
-      | "displace"
-      | "emboss"
-      | "split_by_field"
-      | "map"
-      | "extrude"
-      | "extrude_along_normals"
-      | "render_path"
-  )
-}
-
 impl Callable {
   pub fn is_side_effectful(&self) -> bool {
     match self {
@@ -603,23 +565,6 @@ impl Callable {
       Callable::Closure(_) => false,
       Callable::ComposedFn(composed) => composed.inner.iter().any(|c| c.is_side_effectful()),
       Callable::Dynamic { inner, .. } => inner.is_side_effectful(),
-    }
-  }
-
-  /// True if calling this may read ctx settings mutated by `set_sharp_angle_threshold` /
-  /// `set_curve_angle_threshold` (directly for the listed builtins; conservatively for closures,
-  /// whose bodies can call anything).  Combined with [`EvalCtx::settings_setter_present`] to block
-  /// const-folding that would bake in stale settings.
-  pub fn reads_ctx_settings(&self) -> bool {
-    match self {
-      Callable::Builtin { fn_entry_ix, .. } => {
-        builtin_reads_ctx_settings(fn_sigs().entries[*fn_entry_ix].0)
-      }
-      Callable::PartiallyAppliedFn(paf) => paf.inner.reads_ctx_settings(),
-      Callable::Closure(_) => true,
-      Callable::ComposedFn(composed) => composed.inner.iter().any(|c| c.reads_ctx_settings()),
-      // Dynamic callables (path samplers etc.) take discretization params from their creator.
-      Callable::Dynamic { .. } => false,
     }
   }
 
@@ -2848,16 +2793,10 @@ pub struct ModuleExportsCacheEntry {
   pub own_prints: Vec<String>,
   pub rng_state_at_start: Pcg32,
   pub rng_state_at_end: Pcg32,
-  /// Ambient (sharp, curve) threshold values when the body started / finished evaluating.
-  /// `at_start` validates the entry when the body read the settings; `at_end` is restored on
-  /// replay so a module's own setter calls take effect for the rest of the run, mirroring
-  /// `rng_state_at_end`.
-  pub settings_at_start: (f32, f32),
-  pub settings_at_end: (f32, f32),
+  /// (sharp, curve) thresholds of the run that produced the entry; a hit requires the same ones.
+  pub thresholds: (f32, f32),
   pub default_material_at_start: Option<Rc<Material>>,
   pub default_material_at_end: Option<Rc<Material>>,
-  /// Whether the body (or a fold it triggered) consumed the ambient settings.
-  pub read_settings: bool,
   pub direct_imports: Vec<(String, u64)>,
   /// Handle ids this module read via `gizmo(...)`, paired with a content hash of the
   /// injected value it saw. A cache hit requires each handle's current injected value
@@ -2873,7 +2812,6 @@ pub struct TabAmbient {
   /// RNG and (sharp, curve) threshold state after this tab's ambient sources evaluated; the
   /// starting state for the tab's root module.
   pub rng_after: Pcg32,
-  pub settings_after: (f32, f32),
 }
 
 pub struct EvalCtx {
@@ -2890,10 +2828,11 @@ pub struct EvalCtx {
   rng: UnsafeCell<Pcg32>,
   pub materials: FxHashMap<String, Rc<Material>>,
   pub default_material: RefCell<Option<Rc<Material>>>,
-  pub sharp_angle_threshold_degrees: RefCell<f32>,
-  /// Default `curve_angle_degrees` for discretizing continuous path features when the kwarg is
-  /// omitted.
-  pub default_curve_angle_degrees: RefCell<f32>,
+  /// (sharp angle, default curve angle) thresholds in degrees: constant for a whole run, set by
+  /// the `set_*_angle_threshold` directives in the root node of the composition's main tab.
+  thresholds: Cell<(f32, f32)>,
+  /// Module holding those directives when the host names one; `None` means the entry program.
+  pub threshold_directive_module: RefCell<Option<String>>,
   pub const_eval_cache: Rc<RefCell<ConstEvalCache>>,
   /// `get_default_globals` as interned symbols, for type lookups that miss every scope.
   pub(crate) default_global_types: std::cell::OnceCell<Vec<(Sym, ArgType)>>,
@@ -2961,27 +2900,16 @@ pub struct EvalCtx {
   /// Prints emitted by the currently-evaluating module body itself (not replayed imports), for
   /// the cache entry's `own_prints`. `None` outside module eval.
   pub current_module_prints: RefCell<Option<Vec<String>>>,
-  /// Whether the currently-evaluating module body consumed the ambient threshold settings.
-  /// Saved/restored per module eval; feeds the cache entry's `read_settings`.
-  pub current_module_read_settings: Cell<bool>,
   /// Per-module-eval counter assigning `@N` ids to unnamed gizmo calls. Saved/reset
   /// by the module-context guard so nested module evals don't interfere.
   pub current_module_unnamed_gizmo_count: Cell<u32>,
   /// Text emitted via `print()` this run, captured for `geotoy eval`. Cleared at run start.
   pub prints: RefCell<Vec<String>>,
-  /// Optimizer ambient-state validity flags, reset at the start of each const-folding pass.
-  /// `run_const_folding_pass` executes analyzable setter statements (thresholds + rng seed) at
-  /// fold time so fold-time state tracks runtime state in statement order; these flags mark the
-  /// point past which that tracking breaks down and folding of consumers must stop.
-  ///
-  /// `fold_settings_unknown`: threshold values unknowable (non-const setter arg, laundered setter
-  /// ref, or an import that may mutate them).  `fold_rng_unknown`: same for the rng stream.
-  /// `fold_settings_deferred_unsafe`: the program mutates thresholds somewhere, so folding a
-  /// settings reader inside a deferred context (closure body — runtime call order unknown) is
-  /// unsafe even where straight-line state is known.
-  pub fold_settings_unknown: Cell<bool>,
+  /// Reset at the start of each const-folding pass, which executes analyzable `set_rng_seed`
+  /// statements at fold time so the fold-time stream tracks runtime statement order.  Set once
+  /// that tracking breaks down (non-const seed, laundered setter ref, or an import), past which
+  /// folding of rng consumers must stop.
   pub fold_rng_unknown: Cell<bool>,
-  pub fold_settings_deferred_unsafe: Cell<bool>,
   /// Texel-closure vectorizer state: plan cache, kill/verify switches, per-body diagnostics.
   pub tex_vectorize: crate::tex_vectorize::VectorizeState,
   /// UV rasterizations shared by the `bake_*` builtins, keyed by mesh identity + dims; the held
@@ -3010,8 +2938,8 @@ impl Default for EvalCtx {
       rng: UnsafeCell::new(Pcg32::new(7718587666045340534, 17289744314186392832)),
       materials: FxHashMap::default(),
       default_material: RefCell::new(None),
-      sharp_angle_threshold_degrees: RefCell::new(45.8366),
-      default_curve_angle_degrees: RefCell::new(1.0),
+      thresholds: Cell::new((45.8366, 1.0)),
+      threshold_directive_module: RefCell::new(None),
       const_eval_cache: Default::default(),
       default_global_types: std::cell::OnceCell::new(),
       scratch_args: Box::new(RefCell::new(ArrayVec::new())),
@@ -3037,12 +2965,9 @@ impl Default for EvalCtx {
       injected_texture_params: RefCell::new(FxHashMap::default()),
       current_module_gizmo_reads: RefCell::new(None),
       current_module_prints: RefCell::new(None),
-      current_module_read_settings: Cell::new(false),
       current_module_unnamed_gizmo_count: Cell::new(0),
       prints: RefCell::new(Vec::new()),
-      fold_settings_unknown: Cell::new(false),
       fold_rng_unknown: Cell::new(false),
-      fold_settings_deferred_unsafe: Cell::new(false),
       tex_vectorize: crate::tex_vectorize::VectorizeState::default(),
       uv_rasters: Default::default(),
     };
@@ -3693,9 +3618,9 @@ impl EvalCtx {
         )
         .map_err(|err| err.wrap("Error invoking mesh boolean op in `fold`"));
       }
-      if builtin_name == "path_union" {
-        return builtins::path_boolean::path_union_seq(self, Rc::new(chained()))
-          .map_err(|err| err.wrap("Error invoking `path_union` in `fold`"));
+      if let Some(op) = builtins::path_boolean::BooleanOp::from_fn_name(builtin_name) {
+        return builtins::path_boolean::path_boolean_seq(self, Rc::new(chained()), op)
+          .map_err(|err| err.wrap(format!("Error invoking `{builtin_name}` in `fold`")));
       }
     }
 
@@ -3737,9 +3662,9 @@ impl EvalCtx {
         )
         .map_err(|err| err.wrap("Error invoking mesh boolean op in `reduce`"));
       }
-      if builtin_name == "path_union" {
-        return builtins::path_boolean::path_union_seq(self, seq)
-          .map_err(|err| err.wrap("Error invoking `path_union` in `reduce`"));
+      if let Some(op) = builtins::path_boolean::BooleanOp::from_fn_name(builtin_name) {
+        return builtins::path_boolean::path_boolean_seq(self, seq, op)
+          .map_err(|err| err.wrap(format!("Error invoking `{builtin_name}` in `reduce`")));
       }
     }
 
@@ -4295,14 +4220,13 @@ impl EvalCtx {
     *self.ambient_scope.borrow_mut() = None;
   }
 
-  /// Records the tab's ambient scope along with the RNG/settings state its construction ended on.
+  /// Records the tab's ambient scope along with the RNG state its construction ended on.
   pub fn install_tab_ambient(&self, tab_id: &str, scope: Scope) {
     self.ambient_scopes.borrow_mut().insert(
       tab_id.to_owned(),
       TabAmbient {
         scope: Rc::new(scope),
         rng_after: self.rng_state(),
-        settings_after: self.ambient_settings(),
       },
     );
   }
@@ -4431,20 +4355,14 @@ impl EvalCtx {
     id
   }
 
-  /// A `curve_angle_degrees` arg: the explicit value if given, else the runtime default
-  /// (`set_curve_angle_threshold`, seeded by the prelude).
+  /// A `curve_angle_degrees` arg: the explicit value if given, else the run's
+  /// `set_curve_angle_threshold`.
   pub fn resolve_curve_angle_degrees(&self, v: &Value) -> f32 {
-    v.as_float().unwrap_or_else(|| {
-      self.mark_settings_read();
-      *self.default_curve_angle_degrees.borrow()
-    })
+    v.as_float().unwrap_or_else(|| self.thresholds.get().1)
   }
 
-  /// The ambient sharp-angle threshold, noting the read for module-cache validation.  All
-  /// builtins consuming the setting must read through this.
   pub fn read_sharp_angle_threshold_degrees(&self) -> f32 {
-    self.mark_settings_read();
-    *self.sharp_angle_threshold_degrees.borrow()
+    self.thresholds.get().0
   }
 
   pub fn push_print(&self, msg: String) {
@@ -4455,15 +4373,8 @@ impl EvalCtx {
     self.prints.borrow_mut().push(msg);
   }
 
-  /// Records that the current computation consumed the ambient settings (also called by the
-  /// const-eval cache when a fold's key depends on them, since a cache hit skips the impl read).
-  pub fn mark_settings_read(&self) {
-    self.current_module_read_settings.set(true);
-  }
-
-  pub fn set_ambient_settings(&self, (sharp, curve): (f32, f32)) {
-    *self.sharp_angle_threshold_degrees.borrow_mut() = sharp;
-    *self.default_curve_angle_degrees.borrow_mut() = curve;
+  pub fn set_ambient_settings(&self, thresholds: (f32, f32)) {
+    self.thresholds.set(thresholds);
   }
 
   pub fn reset_ambient_settings(&self) {
@@ -4486,11 +4397,8 @@ impl EvalCtx {
     self.replayed_this_run.borrow_mut().clear();
   }
 
-  fn ambient_settings(&self) -> (f32, f32) {
-    (
-      *self.sharp_angle_threshold_degrees.borrow(),
-      *self.default_curve_angle_degrees.borrow(),
-    )
+  pub fn ambient_settings(&self) -> (f32, f32) {
+    self.thresholds.get()
   }
 
   /// Content hash of the injected value a module would see for `handle_id`, used to
@@ -4694,7 +4602,7 @@ impl EvalCtx {
     self.source_map.borrow_mut().prelude_line_count = prev_offset;
 
     let mut ast = parse_res?;
-    optimizer::optimize_ast(self, &mut ast)?;
+    optimizer::optimize_module_ast(self, &mut ast, None)?;
 
     eval_program_into_scope(self, &ast, &scope)?;
     Ok(scope)
@@ -4822,27 +4730,20 @@ impl EvalCtx {
     // is why the recursive call in the cache-validation loop needs no further qualification.
     let module_name: &str = &qualified;
 
-    // Tab-root modules run on their own tab's RNG stream and thresholds (the state its ambient
-    // construction ended on) and restore the importer's afterward, so a tab's output is
-    // independent of which other tabs the run happens to include.
-    let saved = module_name.strip_suffix(":_root").map(|prefix| {
-      let saved = (self.rng_state(), self.ambient_settings());
+    // Tab-root modules run on their own tab's RNG stream (the state its ambient construction
+    // ended on) and restore the importer's afterward, so a tab's output is independent of
+    // which other tabs the run happens to include.
+    let saved_rng = module_name.strip_suffix(":_root").map(|prefix| {
+      let saved = self.rng_state();
       match self.ambient_scopes.borrow().get(prefix) {
-        Some(amb) => {
-          self.set_rng_state(amb.rng_after.clone());
-          self.set_ambient_settings(amb.settings_after);
-        }
-        None => {
-          self.reset_rng_to_default();
-          self.reset_ambient_settings();
-        }
+        Some(amb) => self.set_rng_state(amb.rng_after.clone()),
+        None => self.reset_rng_to_default(),
       }
       saved
     });
     let result = self.resolve_qualified_module(module_name, as_written);
-    if let Some((rng, settings)) = saved {
+    if let Some(rng) = saved_rng {
       self.set_rng_state(rng);
-      self.set_ambient_settings(settings);
     }
     result
   }
@@ -4915,9 +4816,7 @@ impl EvalCtx {
         .iter()
         .all(|(h, hash)| self.gizmo_value_hash(module_name, h) == *hash);
 
-      // Bodies that consumed the ambient thresholds require the current values to match what
-      // they originally saw; settings-free bodies hit unconditionally.
-      let settings_ok = !entry.read_settings || self.ambient_settings() == entry.settings_at_start;
+      let settings_ok = self.ambient_settings() == entry.thresholds;
       let material_ok = *self.default_material.borrow() == entry.default_material_at_start;
 
       if !stale && rng_ok && gizmos_ok && settings_ok && material_ok {
@@ -4947,9 +4846,6 @@ impl EvalCtx {
           .borrow_mut()
           .extend(entry.own_prints.iter().cloned());
         self.set_rng_state(entry.rng_state_at_end.clone());
-        // Replay the body's outgoing threshold state so its own setter calls (not part of the
-        // recorded render side effects) still take hold for the rest of the run.
-        self.set_ambient_settings(entry.settings_at_end);
         self
           .default_material
           .replace(entry.default_material_at_end.clone());
@@ -5023,7 +4919,6 @@ impl EvalCtx {
       prev_gizmo_reads: Option<FxHashSet<String>>,
       prev_prints: Option<Vec<String>>,
       prev_unnamed_gizmo_count: u32,
-      prev_read_settings: bool,
     }
     impl<'a> Drop for ModuleCtxGuard<'a> {
       fn drop(&mut self) {
@@ -5036,10 +4931,6 @@ impl EvalCtx {
           .ctx
           .current_module_unnamed_gizmo_count
           .set(self.prev_unnamed_gizmo_count);
-        self
-          .ctx
-          .current_module_read_settings
-          .set(self.prev_read_settings);
       }
     }
     let _guard = ModuleCtxGuard {
@@ -5059,11 +4950,9 @@ impl EvalCtx {
         .replace(FxHashSet::default()),
       prev_prints: self.current_module_prints.borrow_mut().replace(Vec::new()),
       prev_unnamed_gizmo_count: self.current_module_unnamed_gizmo_count.replace(0),
-      prev_read_settings: self.current_module_read_settings.replace(false),
     };
 
     let rng_at_start = self.rng_state();
-    let settings_at_start = self.ambient_settings();
     let default_material_at_start = self.default_material.borrow().clone();
 
     // Snapshot side-effect buffers BEFORE optimize: fold-time-executed `input_*`
@@ -5086,7 +4975,7 @@ impl EvalCtx {
 
     let mut ast =
       parse_res.map_err(|err| err.wrap(&format!("Error parsing module \"{as_written}\"")))?;
-    optimizer::optimize_ast(self, &mut ast)
+    optimizer::optimize_module_ast(self, &mut ast, Some(module_name))
       .map_err(|err| err.wrap(&format!("Error optimizing module \"{as_written}\"")))?;
 
     // Module bodies materialize their captures straight from the ambient scope (or the
@@ -5212,8 +5101,6 @@ impl EvalCtx {
       .take()
       .unwrap_or_default();
     let rng_at_end = self.rng_state();
-    let settings_at_end = self.ambient_settings();
-    let read_settings = self.current_module_read_settings.get();
     #[cfg(target_arch = "wasm32")]
     let own_async_deps_bitmask = get_async_dep_bits() & !async_before;
     #[cfg(not(target_arch = "wasm32"))]
@@ -5244,11 +5131,9 @@ impl EvalCtx {
       own_prints,
       rng_state_at_start: rng_at_start,
       rng_state_at_end: rng_at_end,
-      settings_at_start,
-      settings_at_end,
+      thresholds: self.ambient_settings(),
       default_material_at_start,
       default_material_at_end: self.default_material.borrow().clone(),
-      read_settings,
       direct_imports,
       gizmo_reads,
       own_async_deps_bitmask,
@@ -9172,11 +9057,9 @@ fn test_random_module_cache_requires_matching_rng_state() {
     own_prints: Vec::new(),
     rng_state_at_start: rng_start,
     rng_state_at_end: rng_end,
-    settings_at_start: (45.8366, 1.0),
-    settings_at_end: (45.8366, 1.0),
+    thresholds: (45.8366, 1.0),
     default_material_at_start: None,
     default_material_at_end: None,
-    read_settings: false,
     direct_imports: Vec::new(),
     gizmo_reads: Vec::new(),
     own_async_deps_bitmask: 0,
@@ -9211,8 +9094,7 @@ export m = embed_path(
 /// Mimics `geoscript_repl_reset`'s per-run ambient state restoration, then runs `src`.
 #[cfg(test)]
 fn run_as_fresh_run(ctx: &EvalCtx, src: &str) {
-  *ctx.sharp_angle_threshold_degrees.borrow_mut() = 45.8366;
-  *ctx.default_curve_angle_degrees.borrow_mut() = 1.0;
+  ctx.reset_ambient_settings();
   ctx.reset_rng_to_default();
   ctx.replayed_this_run.borrow_mut().clear();
   parse_and_eval_program_with_ctx(src.to_owned(), ctx, false).unwrap();
@@ -9252,103 +9134,6 @@ fn test_module_cache_validates_threshold_reads() {
   assert_eq!(module_export_mesh_verts(&ctx, "plate", "m"), smooth);
 }
 
-/// A module that never consumes the ambient settings stays cached across runs with different
-/// threshold values at its import point.
-/// Source-text scan: any builtin whose impl reaches a ctx-settings accessor (through same-crate
-/// helper fns, matched by name) must be in `builtin_reads_ctx_settings`, or folds of it would
-/// be cached without the thresholds in their key.
-#[test]
-fn test_reads_ctx_settings_covers_accessor_callers() {
-  let mut src = String::new();
-  let mut dirs = vec![std::path::PathBuf::from(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/src"
-  ))];
-  while let Some(dir) = dirs.pop() {
-    for entry in std::fs::read_dir(dir).unwrap() {
-      let path = entry.unwrap().path();
-      if path.is_dir() {
-        dirs.push(path);
-      } else if path.extension().is_some_and(|e| e == "rs") {
-        src += &std::fs::read_to_string(path).unwrap();
-      }
-    }
-  }
-
-  let mut regions: Vec<(String, String)> = Vec::new();
-  for line in src.lines() {
-    let t = line.trim_start();
-    let fn_name = t
-      .strip_prefix("pub(crate) fn ")
-      .or_else(|| t.strip_prefix("pub fn "))
-      .or_else(|| t.strip_prefix("fn "))
-      .map(|r| {
-        r.split(|c: char| !(c.is_alphanumeric() || c == '_'))
-          .next()
-          .unwrap()
-          .to_owned()
-      });
-    let builtin = t
-      .strip_prefix('"')
-      .filter(|r| r.contains("=> builtin_fn!("))
-      .map(|r| format!("\"{}", &r[..r.find('"').unwrap()]));
-    match fn_name.or(builtin) {
-      Some(name) => regions.push((name, String::new())),
-      None => {
-        if let Some((_, body)) = regions.last_mut() {
-          *body += line;
-          *body += "\n";
-        }
-      }
-    }
-  }
-
-  let calls = |body: &str, name: &str| {
-    body.match_indices(&format!("{name}(")).any(|(i, _)| {
-      !body[..i]
-        .chars()
-        .next_back()
-        .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '"')
-    })
-  };
-  let mut readers: FxHashSet<String> = [
-    "read_sharp_angle_threshold_degrees",
-    "resolve_curve_angle_degrees",
-  ]
-  .into_iter()
-  .map(String::from)
-  .collect();
-  let mut defs: FxHashMap<&str, usize> = FxHashMap::default();
-  for (name, _) in &regions {
-    *defs.entry(name).or_default() += 1;
-  }
-  // Generic helper names (`new`, `eval`, ...) collide across impls; only propagate through
-  // uniquely-named fns, and only a few hops deep.
-  for _ in 0..4 {
-    let new: Vec<String> = regions
-      .iter()
-      .filter(|(name, body)| {
-        !readers.contains(name)
-          && (name.starts_with('"') || defs[name.as_str()] == 1)
-          && readers.iter().any(|r| calls(body, r))
-      })
-      .map(|(name, _)| name.clone())
-      .collect();
-    readers.extend(new);
-  }
-
-  let mut missing: Vec<&str> = readers
-    .iter()
-    .filter_map(|r| r.strip_prefix('"'))
-    .filter(|name| !builtin_reads_ctx_settings(name))
-    .collect();
-  missing.sort();
-  assert!(
-    missing.is_empty(),
-    "missing from `builtin_reads_ctx_settings`: {missing:?}"
-  );
-}
-
 #[test]
 fn test_call_depth_guard() {
   // unoptimized frames at MAX_CALL_DEPTH outgrow the default 2MB test-thread stack
@@ -9382,68 +9167,57 @@ fn test_call_depth_guard() {
     .unwrap();
 }
 
+/// With a host-named main root, threshold directives are accepted there and nowhere else.
+/// Without one they may sit in any module, still applying to the whole run.
 #[test]
-fn test_module_cache_retained_when_settings_unread() {
-  let ctx = EvalCtx::default();
-  ctx
-    .module_sources
-    .borrow_mut()
-    .insert("pure".to_owned(), "export v = box(1)".to_owned());
-
-  run_as_fresh_run(
-    &ctx,
-    "set_sharp_angle_threshold(179)\nimport { v } from \"pure\"",
-  );
-  let first = Rc::as_ptr(&ctx.module_exports.borrow().get("pure").unwrap().exports);
-  run_as_fresh_run(&ctx, "import { v } from \"pure\"");
-  let second = Rc::as_ptr(&ctx.module_exports.borrow().get("pure").unwrap().exports);
-  assert_eq!(
-    first, second,
-    "settings-free module must stay cached across ambient threshold changes"
-  );
-}
-
-/// A module's own threshold setter is not part of its recorded render side effects; the cache
-/// replay must restore its outgoing settings state so the rest of the run behaves like the
-/// original eval did.
-#[test]
-fn test_module_setter_effect_replays_from_cache() {
-  const ROOT_PLATE: &str = r#"
-mesh = embed_path(
-  path=[vec2(0, 0), vec2(2, 0), vec2(2, 2), vec2(0, 2)],
-  embed=|p| v3(p.x, 0, p.y),
-  thickness=0.5,
-  split_seams=true
-)
-"#;
-  let ctx = EvalCtx::default();
-  ctx.module_sources.borrow_mut().insert(
-    "smooth_mode".to_owned(),
-    "set_sharp_angle_threshold(179)\nexport marker = 1".to_owned(),
-  );
-  let mesh_verts = |ctx: &EvalCtx| {
+fn test_threshold_directive_placement() {
+  let plate_verts = |ctx: &EvalCtx, entry: &str| {
+    run_as_fresh_run(ctx, &format!("{entry}\nimport {{ m }} from \"plate\""));
+    module_export_mesh_verts(ctx, "plate", "m")
+  };
+  let setup = |setter_module: &str| {
+    let ctx = EvalCtx::default();
+    let mut sources = ctx.module_sources.borrow_mut();
+    sources.insert("plate".to_owned(), PLATE_MODULE.to_owned());
+    sources.insert(
+      setter_module.to_owned(),
+      "set_sharp_angle_threshold(179)".to_owned(),
+    );
+    drop(sources);
     ctx
-      .get_global("mesh")
-      .unwrap()
-      .as_mesh()
-      .unwrap()
-      .mesh
-      .vertices
-      .len()
   };
 
-  let root = format!("import {{ marker }} from \"smooth_mode\"\n{ROOT_PLATE}");
-  run_as_fresh_run(&ctx, &root);
-  let first = mesh_verts(&ctx);
-  // Second run replays the module from cache; the restored settings must still shape the
-  // root-level mesh built after the import.
-  run_as_fresh_run(&ctx, &root);
-  let second = mesh_verts(&ctx);
-  assert_eq!(first, second);
+  let ctx = setup("unused");
+  ctx.module_sources.borrow_mut().remove("unused");
+  let creased = plate_verts(&ctx, "");
+  // undesignated: a module's directive reaches a module that never imports it
+  let ctx = setup("other");
+  assert!(plate_verts(&ctx, "import { } from \"other\"") < creased);
+  let err = parse_and_eval_program_with_ctx(
+    "set_sharp_angle_threshold(5)\nset_sharp_angle_threshold(6)".to_owned(),
+    &ctx,
+    false,
+  );
+  assert!(err.is_err());
 
-  run_as_fresh_run(&ctx, ROOT_PLATE);
-  let creased = mesh_verts(&ctx);
-  assert!(first < creased, "{first} !< {creased}");
+  let ctx = setup("main:_root");
+  *ctx.threshold_directive_module.borrow_mut() = Some("main:_root".to_owned());
+  parse_and_eval_program_with_ctx("import { } from \"main:_root\"".to_owned(), &ctx, false)
+    .unwrap();
+  for (name, src) in [
+    ("entry", "set_curve_angle_threshold(5)"),
+    ("module", "import { } from \"other\""),
+  ] {
+    ctx.module_sources.borrow_mut().insert(
+      "other".to_owned(),
+      "set_sharp_angle_threshold(60)".to_owned(),
+    );
+    let err = parse_and_eval_program_with_ctx(src.to_owned(), &ctx, false).unwrap_err();
+    assert!(
+      format!("{err}").contains("can't be set in this node"),
+      "{name}: {err}"
+    );
+  }
 }
 
 #[cfg(test)]
@@ -9954,7 +9728,7 @@ fn test_set_curve_angle_threshold_sets_default_and_explicit_overrides() {
 
   parse_and_eval_program_with_ctx("set_curve_angle_threshold(12)".to_string(), &ctx, false)
     .unwrap();
-  assert_eq!(*ctx.default_curve_angle_degrees.borrow(), 12.0);
+  assert_eq!(ctx.ambient_settings().1, 12.0);
   // Omitted (nil) follows the runtime default; an explicit value overrides it.
   assert_eq!(ctx.resolve_curve_angle_degrees(&Value::Nil), 12.0);
   assert_eq!(ctx.resolve_curve_angle_degrees(&Value::Float(3.0)), 3.0);
@@ -10363,11 +10137,9 @@ fn test_cached_cycle_validation_walk_errors() {
       own_prints: Vec::new(),
       rng_state_at_start: rng.clone(),
       rng_state_at_end: rng.clone(),
-      settings_at_start: (45.8366, 1.0),
-      settings_at_end: (45.8366, 1.0),
+      thresholds: (45.8366, 1.0),
       default_material_at_start: None,
       default_material_at_end: None,
-      read_settings: false,
       direct_imports: vec![(dep.0.to_owned(), dep.1)],
       gizmo_reads: Vec::new(),
       own_async_deps_bitmask: 0,
@@ -10556,4 +10328,27 @@ fn test_list_from_bitflags_numeric_kinds() {
     ArgType::list_from_bitflags(NUMERIC_FLAG)[..],
     [ArgType::Numeric]
   ));
+}
+
+/// Path booleans only run under wasm, so natively the routing is observable through which
+/// builtin the "wasm only" error names.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn test_path_boolean_operator_and_reduce_routing() {
+  for (expr, routed) in [
+    ("a - b", "path_difference"),
+    ("a & b", "path_intersect"),
+    ("a | b", "path_union"),
+    ("[a, b, a] | reduce(path_difference)", "path_difference"),
+    ("[a, b, a] | reduce(path_intersect)", "path_intersect"),
+    ("[b, a] | fold(a, path_xor)", "path_xor"),
+    ("path_xor([a, b, a])", "path_xor"),
+  ] {
+    let src = format!("a = circle(v2(0), 1)\nb = rect(v2(0.5), v2(1))\nout = {expr}");
+    let err = format!("{}", parse_and_eval_program(src).unwrap_err());
+    assert!(
+      err.contains(&format!("`{routed}` is only supported in wasm")),
+      "{expr}: {err}"
+    );
+  }
 }

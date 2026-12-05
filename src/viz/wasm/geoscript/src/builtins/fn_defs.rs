@@ -4500,6 +4500,26 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
         description: "Per-channel `vec4 - texture` (vec length must match the channel count)",
         return_type: &[ArgType::Texture],
       },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "a",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Path),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+          ArgDef {
+            name: "b",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Path),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+        ],
+        description: "Returns the boolean difference of two 2D paths (`a - b`).  Equivalent to `path_difference(a, b)` with default options.",
+        return_type: &[ArgType::Path],
+      },
     ],
   },
   "mul" => FnDef {
@@ -6218,6 +6238,26 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
         description: "Returns the boolean intersection of two meshes (`a & b`)",
         return_type: &[ArgType::Mesh],
       },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "a",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Path),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+          ArgDef {
+            name: "b",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Path),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+        ],
+        description: "Returns the boolean intersection of two 2D paths (`a & b`).  Equivalent to `path_intersect(a, b)` with default options.",
+        return_type: &[ArgType::Path],
+      },
     ],
   },
   "bit_or" => FnDef {
@@ -6263,6 +6303,26 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
         ],
         description: "Returns the boolean union of two meshes (`a | b`)",
         return_type: &[ArgType::Mesh],
+      },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "a",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Path),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+          ArgDef {
+            name: "b",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Path),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+        ],
+        description: "Returns the boolean union of two 2D paths (`a | b`).  Equivalent to `path_union(a, b)` with default options.",
+        return_type: &[ArgType::Path],
       },
     ],
   },
@@ -14668,7 +14728,7 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
             description: "The angle at which edges are considered sharp, in degrees"
           }
         ],
-        description: "Sets the sharp angle threshold for computing auto-smooth-shaded normals (specified in degrees).  If the angle between two adjacent faces is greater than this angle, the edge will be considered sharp.\n\nMust be called as a top-level statement (not inside closures or conditionals); use per-call kwargs like `compute_normals(mesh, angle)` for finer-grained control.",
+        description: "Sets the sharp angle threshold for computing auto-smooth-shaded normals (specified in degrees).  If the angle between two adjacent faces is greater than this angle, the edge will be considered sharp.\n\nThis is a composition-wide directive, not a runtime call: it is read before anything evaluates and applies to every node and tab, wherever it appears in the source.  It must be a top-level statement in the root node of the main tab, take a single literal number, and appear at most once; anything else is an error.  Use per-call kwargs like `compute_normals(mesh, angle)` for finer-grained control.",
         return_type: &[ArgType::Nil],
       }
     ]
@@ -14687,7 +14747,7 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
             description: "Maximum angular deviation per segment, in degrees; smaller is finer."
           }
         ],
-        description: "Sets the default `curve_angle_degrees` used when discretizing continuous path features (Clipper2/CGAL boundaries, `tessellate_path`, `extrude_path`, etc.) and the kwarg is omitted.  Builtins that take an explicit `curve_angle_degrees` override this per-call.\n\nMust be called as a top-level statement (not inside closures or conditionals).",
+        description: "Sets the default `curve_angle_degrees` used when discretizing continuous path features (Clipper2/CGAL boundaries, `tessellate_path`, `extrude_path`, etc.) and the kwarg is omitted.  Builtins that take an explicit `curve_angle_degrees` override this per-call.\n\nThis is a composition-wide directive, not a runtime call: it is read before anything evaluates and applies to every node and tab, wherever it appears in the source.  It must be a top-level statement in the root node of the main tab, take a single literal number, and appear at most once; anything else is an error.",
         return_type: &[ArgType::Nil],
       }
     ]
@@ -15234,6 +15294,47 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
         ],
         description: "Computes the intersection of two 2D paths. The intersection contains only areas inside both paths.\n\nSee `path_union` for the full fill-rule and engine reference; the same conventions apply here.",
         return_type: &[ArgType::Path],
+      },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "paths",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sequence),
+            default_value: DefaultValue::Required,
+            description: "Sequence of paths to intersect."
+          },
+          ArgDef {
+            name: "fill_rule",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::String, ArgType::Numeric, ArgType::Nil),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Fill rule for determining path interiors: evenodd, nonzero, positive, negative (or numeric enum 0-3).  Defaults to `nonzero` for the `clipper` engine and `evenodd` for `cgal` (the only rule `cgal` accepts)."
+          },
+          ArgDef {
+            name: "curve_angle_degrees",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Numeric),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Max turning angle (degrees) per segment when discretizing curves."
+          },
+          ArgDef {
+            name: "sample_count",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Int),
+            default_value: DefaultValue::Optional(|| Value::Int(64)),
+            description: "Initial uniform probe count for lazy paths. Critical points and structural boundaries are also sampled, then refined adaptively per curve_angle_degrees; this is not an output cap."
+          },
+          ArgDef {
+            name: "engine",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::String, ArgType::Nil),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Backend: `clipper` (default; fast, fixed-point) or `cgal` (slower, exact-arithmetic)."
+          },
+        ],
+        description: "Computes the intersection of every path in a sequence (`reduce(path_intersect)` and `fold(init, path_intersect)` route here automatically).  Cheaper than chaining pairwise calls, which rebuild and re-sample the intermediate path at every step.",
+        return_type: &[ArgType::Path],
       }
     ]
   },
@@ -15335,6 +15436,47 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
         ],
         description: "Computes the difference of two 2D paths (subject minus clip). The result contains areas inside subject but not inside clip.\n\nSee `path_union` for the full fill-rule and engine reference; the same conventions apply here.",
         return_type: &[ArgType::Path],
+      },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "paths",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sequence),
+            default_value: DefaultValue::Required,
+            description: "Sequence of paths; every path after the first is subtracted from the first."
+          },
+          ArgDef {
+            name: "fill_rule",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::String, ArgType::Numeric, ArgType::Nil),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Fill rule for determining path interiors: evenodd, nonzero, positive, negative (or numeric enum 0-3).  Defaults to `nonzero` for the `clipper` engine and `evenodd` for `cgal` (the only rule `cgal` accepts)."
+          },
+          ArgDef {
+            name: "curve_angle_degrees",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Numeric),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Max turning angle (degrees) per segment when discretizing curves."
+          },
+          ArgDef {
+            name: "sample_count",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Int),
+            default_value: DefaultValue::Optional(|| Value::Int(64)),
+            description: "Initial uniform probe count for lazy paths. Critical points and structural boundaries are also sampled, then refined adaptively per curve_angle_degrees; this is not an output cap."
+          },
+          ArgDef {
+            name: "engine",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::String, ArgType::Nil),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Backend: `clipper` (default; fast, fixed-point) or `cgal` (slower, exact-arithmetic)."
+          },
+        ],
+        description: "Subtracts every subsequent path in a sequence from the first (`reduce(path_difference)` and `fold(init, path_difference)` route here automatically).  With the `clipper` engine all of the clips are applied in a single boolean pass, which is much faster than chaining pairwise differences.",
+        return_type: &[ArgType::Path],
       }
     ]
   },
@@ -15388,6 +15530,47 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
           },
         ],
         description: "Computes the exclusive-or (XOR) of two 2D paths. The result contains areas inside either path but not both.\n\nSee `path_union` for the full fill-rule and engine reference; the same conventions apply here.",
+        return_type: &[ArgType::Path],
+      },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "paths",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sequence),
+            default_value: DefaultValue::Required,
+            description: "Sequence of paths to XOR together."
+          },
+          ArgDef {
+            name: "fill_rule",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::String, ArgType::Numeric, ArgType::Nil),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Fill rule for determining path interiors: evenodd, nonzero, positive, negative (or numeric enum 0-3).  Defaults to `nonzero` for the `clipper` engine and `evenodd` for `cgal` (the only rule `cgal` accepts)."
+          },
+          ArgDef {
+            name: "curve_angle_degrees",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Numeric),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Max turning angle (degrees) per segment when discretizing curves."
+          },
+          ArgDef {
+            name: "sample_count",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Int),
+            default_value: DefaultValue::Optional(|| Value::Int(64)),
+            description: "Initial uniform probe count for lazy paths. Critical points and structural boundaries are also sampled, then refined adaptively per curve_angle_degrees; this is not an output cap."
+          },
+          ArgDef {
+            name: "engine",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::String, ArgType::Nil),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Backend: `clipper` (default; fast, fixed-point) or `cgal` (slower, exact-arithmetic)."
+          },
+        ],
+        description: "Computes the XOR of every path in a sequence, left to right (`reduce(path_xor)` and `fold(init, path_xor)` route here automatically).  Cheaper than chaining pairwise calls, which rebuild and re-sample the intermediate path at every step.",
         return_type: &[ArgType::Path],
       }
     ]

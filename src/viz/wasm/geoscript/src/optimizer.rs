@@ -35,14 +35,12 @@ use crate::{
 /// unlikely to matter though.
 const FLOAT_ASSOC_FOLDING_ENABLED: bool = true;
 
-/// Which pieces of ambient interpreter state a hashed computation transitively consumes.  `rng`
-/// mirrors the historical `uses_rng` flag; `settings` covers the sharp/curve angle thresholds.
+/// Which pieces of ambient interpreter state a hashed computation transitively consumes.
 /// `pins` collects every input hashed by address: the entry keeps them alive so a freed
 /// allocation can't be recycled under a still-live key.
 #[derive(Default)]
 struct Uses {
   rng: bool,
-  settings: bool,
   pins: Vec<Value>,
 }
 
@@ -67,22 +65,10 @@ fn const_eval_cache_lookup_with(
     let rng_state = ctx.rng_state();
     hash_rng_state(&mut hasher, &rng_state);
   }
-  // Ambient settings are inputs to computations that read them; mixing the live values into the
-  // key lets entries computed under different thresholds coexist (multi-program batch case).
-  // Marked as a read since a cache hit skips the impl-level read.
-  if uses.settings {
-    ctx.mark_settings_read();
-    ctx
-      .sharp_angle_threshold_degrees
-      .borrow()
-      .to_bits()
-      .hash(&mut hasher);
-    ctx
-      .default_curve_angle_degrees
-      .borrow()
-      .to_bits()
-      .hash(&mut hasher);
-  }
+  // The angle thresholds are constant for a run, so keying every fold on them keeps entries
+  // from runs with different thresholds apart without tracking which folds read them.
+  let (sharp, curve) = ctx.ambient_settings();
+  (sharp.to_bits(), curve.to_bits()).hash(&mut hasher);
   let key = hasher.finish128().as_u128();
   Some(ConstEvalCacheLookup {
     key,
@@ -94,23 +80,10 @@ fn const_eval_cache_lookup_with(
 /// True when executing this fold would consume ambient state the optimizer can no longer prove
 /// matches runtime state (see the `fold_*` flags on `EvalCtx`).  An unhashable computation
 /// (`lookup` = None) is blocked conservatively whenever any tracking has broken down.
-fn ambient_fold_blocked(
-  ctx: &EvalCtx,
-  lookup: &Option<ConstEvalCacheLookup>,
-  allow_rng_const_eval: bool,
-) -> bool {
+fn ambient_fold_blocked(ctx: &EvalCtx, lookup: &Option<ConstEvalCacheLookup>) -> bool {
   match lookup {
-    Some(l) => {
-      (l.uses.settings
-        && (ctx.fold_settings_unknown.get()
-          || (!allow_rng_const_eval && ctx.fold_settings_deferred_unsafe.get())))
-        || (l.uses.rng && ctx.fold_rng_unknown.get())
-    }
-    None => {
-      ctx.fold_settings_unknown.get()
-        || ctx.fold_rng_unknown.get()
-        || (!allow_rng_const_eval && ctx.fold_settings_deferred_unsafe.get())
-    }
+    Some(l) => l.uses.rng && ctx.fold_rng_unknown.get(),
+    None => ctx.fold_rng_unknown.get(),
   }
 }
 
@@ -467,58 +440,26 @@ fn expr_reads_hit(expr: &Expr, bound: &fxhash::FxHashSet<Sym>, local_scope: &Sco
   }
 }
 
-/// The three builtins that mutate ambient interpreter state consumed by other builtins.  The
-/// const-folding pass executes analyzable top-level setter statements at fold time so fold-time
-/// state tracks runtime statement order; anything it can't analyze flips the matching
-/// `EvalCtx::fold_*_unknown` flag instead.
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum AmbientSetter {
-  SharpAngle,
-  CurveAngle,
-  RngSeed,
+const RNG_SEED_SETTER: &str = "set_rng_seed";
+
+/// `set_rng_seed` mutates the rng stream other builtins consume.  The const-folding pass executes
+/// analyzable top-level calls at fold time so the fold-time stream tracks runtime statement
+/// order; anything it can't analyze flips `EvalCtx::fold_rng_unknown` instead.
+fn is_rng_seed_setter(callable: &Callable) -> bool {
+  match callable {
+    Callable::Builtin { fn_entry_ix, .. } => fn_sigs().entries[*fn_entry_ix].0 == RNG_SEED_SETTER,
+    Callable::PartiallyAppliedFn(paf) => is_rng_seed_setter(&paf.inner),
+    Callable::ComposedFn(composed) => composed.inner.iter().any(|c| is_rng_seed_setter(c)),
+    _ => false,
+  }
 }
 
-impl AmbientSetter {
-  const fn name(self) -> &'static str {
-    match self {
-      Self::SharpAngle => "set_sharp_angle_threshold",
-      Self::CurveAngle => "set_curve_angle_threshold",
-      Self::RngSeed => "set_rng_seed",
-    }
-  }
-
-  fn from_name(name: &str) -> Option<Self> {
-    Some(match name {
-      "set_sharp_angle_threshold" => Self::SharpAngle,
-      "set_curve_angle_threshold" => Self::CurveAngle,
-      "set_rng_seed" => Self::RngSeed,
-      _ => return None,
-    })
-  }
-
-  fn of_callable(callable: &Callable) -> Option<Self> {
-    match callable {
-      Callable::Builtin { fn_entry_ix, .. } => Self::from_name(fn_sigs().entries[*fn_entry_ix].0),
-      Callable::PartiallyAppliedFn(paf) => Self::of_callable(&paf.inner),
-      Callable::ComposedFn(composed) => composed.inner.iter().find_map(|c| Self::of_callable(c)),
-      _ => None,
-    }
-  }
-
-  fn to_callable(self) -> Rc<Callable> {
-    Rc::new(Callable::Builtin {
-      fn_entry_ix: get_builtin_fn_sig_entry_ix(self.name()).unwrap(),
-      fn_impl: resolve_builtin_impl(self.name()),
-      pre_resolved_signature: None,
-    })
-  }
-
-  fn mark_unknown(self, ctx: &EvalCtx) {
-    match self {
-      Self::SharpAngle | Self::CurveAngle => ctx.fold_settings_unknown.set(true),
-      Self::RngSeed => ctx.fold_rng_unknown.set(true),
-    }
-  }
+fn rng_seed_setter() -> Rc<Callable> {
+  Rc::new(Callable::Builtin {
+    fn_entry_ix: get_builtin_fn_sig_entry_ix(RNG_SEED_SETTER).unwrap(),
+    fn_impl: resolve_builtin_impl(RNG_SEED_SETTER),
+    pre_resolved_signature: None,
+  })
 }
 
 /// Whether invoking this callable during a fold could consume the RNG stream, forcing the stream
@@ -665,9 +606,6 @@ fn hash_expr(
           if config.track_rng && callable_requires_rng_state(callable) {
             uses.rng = true;
           }
-          if config.track_rng {
-            uses.settings |= callable.reads_ctx_settings();
-          }
         }
         FunctionCallTarget::Name(name) => {
           if !config.allow_dynamic {
@@ -677,7 +615,6 @@ fn hash_expr(
           // An unresolved call target could invoke anything at runtime.
           if config.track_rng {
             uses.rng = true;
-            uses.settings = true;
           }
         }
       }
@@ -923,7 +860,6 @@ fn hash_call(
     if callable_requires_rng_state(callable) {
       uses.rng = true;
     }
-    uses.settings |= callable.reads_ctx_settings();
   }
   args.len().hash(hasher);
   for arg in args {
@@ -987,40 +923,32 @@ fn hash_callable(
 }
 
 thread_local! {
-  static SEQ_USES_MEMO: RefCell<FxHashMap<usize, (Rc<dyn crate::Sequence>, bool, bool)>> =
+  static SEQ_USES_MEMO: RefCell<FxHashMap<usize, (Rc<dyn crate::Sequence>, bool)>> =
     RefCell::new(FxHashMap::default());
 }
 
 /// Consumption-precise ambient-state usage of a sequence value, via the
 /// `Sequence::consumption_deps` walk: what consuming it would actually evaluate. Opaque
-/// deps (`None`) and unhashable closure callbacks poison both flags. Memoized per seq
+/// deps (`None`) and unhashable closure callbacks poison the flag. Memoized per seq
 /// allocation for the life of the outermost optimization (`ClosureEffectMemoScope`) since
 /// this sits on the fold key-hashing hot path.
 fn seq_consumption_uses(seq: &Rc<dyn crate::Sequence>, uses: &mut Uses) {
   let key = Rc::as_ptr(seq) as *const () as usize;
-  if let Some((rng, settings)) = SEQ_USES_MEMO.with(|m| m.borrow().get(&key).map(|e| (e.1, e.2))) {
+  if let Some(rng) = SEQ_USES_MEMO.with(|m| m.borrow().get(&key).map(|e| e.1)) {
     uses.rng |= rng;
-    uses.settings |= settings;
     return;
   }
   let mut own = Uses::default();
   match seq.consumption_deps() {
-    None => {
-      own.rng = true;
-      own.settings = true;
-    }
+    None => own.rng = true,
     Some(deps) => {
       for dep in &deps {
         value_consumption_uses(dep, &mut own);
       }
     }
   }
-  SEQ_USES_MEMO.with(|m| {
-    m.borrow_mut()
-      .insert(key, (Rc::clone(seq), own.rng, own.settings))
-  });
+  SEQ_USES_MEMO.with(|m| m.borrow_mut().insert(key, (Rc::clone(seq), own.rng)));
   uses.rng |= own.rng;
-  uses.settings |= own.settings;
 }
 
 fn value_consumption_uses(value: &Value, uses: &mut Uses) {
@@ -1051,7 +979,6 @@ fn callable_consumption_uses(callable: &Rc<Callable>, uses: &mut Uses) {
       .is_none()
       {
         uses.rng = true;
-        uses.settings = true;
       }
     }
     Callable::PartiallyAppliedFn(paf) => {
@@ -1067,7 +994,6 @@ fn callable_consumption_uses(callable: &Rc<Callable>, uses: &mut Uses) {
     }
     _ => {
       uses.rng |= callable_requires_rng_state(callable);
-      uses.settings |= callable.reads_ctx_settings();
     }
   }
 }
@@ -1169,7 +1095,7 @@ fn const_eval_call_value(
       ExprHashConfig::const_eval(),
     )
   });
-  if ambient_fold_blocked(ctx, &cache_lookup, allow_rng_const_eval) {
+  if ambient_fold_blocked(ctx, &cache_lookup) {
     return Ok(None);
   }
   if let Some(lookup) = &cache_lookup {
@@ -1228,7 +1154,6 @@ fn hash_value(value: &Value, hasher: &mut SipHasher, uses: &mut Uses) -> Option<
       hash_callable(callable, hasher, uses, ExprHashConfig::const_eval_value())?;
       if !matches!(&**callable, Callable::Closure(_)) {
         uses.rng |= callable_requires_rng_state(callable);
-        uses.settings |= callable.reads_ctx_settings();
       }
     }
     Value::Sequence(seq) => {
@@ -1267,7 +1192,6 @@ fn hash_value(value: &Value, hasher: &mut SipHasher, uses: &mut Uses) -> Option<
       }
       for c in path.closures() {
         uses.rng |= callable_requires_rng_state(&c);
-        uses.settings |= c.reads_ctx_settings();
       }
     }
   }
@@ -1774,7 +1698,7 @@ fn fold_constants<'a>(
         hash_expr(rhs, hasher, uses, ExprHashConfig::const_eval())?;
         Some(())
       });
-      if ambient_fold_blocked(ctx, &cache_lookup, allow_rng_const_eval) {
+      if ambient_fold_blocked(ctx, &cache_lookup) {
         return Ok(());
       }
       if let Some(lookup) = &cache_lookup {
@@ -2077,27 +2001,11 @@ fn fold_constants<'a>(
         optimize_expr(ctx, local_scope, expr, allow_rng_const_eval)?;
       }
 
-      // Ambient setters reaching here are in non-statement position (sanctioned top-level setter
-      // statements bypass `fold_constants` entirely).  Threshold setters are restricted to
-      // top-level statements; `set_rng_seed` is legal anywhere but makes the fold-time rng stream
-      // unknowable from this point on.
+      // A sanctioned top-level `set_rng_seed` statement bypasses `fold_constants`; anywhere else
+      // it makes the fold-time rng stream unknowable from this point on.
       if let FunctionCallTarget::Literal(callable) = target {
-        match AmbientSetter::of_callable(callable) {
-          Some(AmbientSetter::RngSeed) => ctx.fold_rng_unknown.set(true),
-          Some(setter) => {
-            let (line, col) = ctx.resolve_loc(*loc);
-            return Err(
-              ErrorStack::new(format!(
-                "`{}` must be called as a top-level statement, not inside a closure, conditional, \
-                 or other expression.  Move the call to the program's top level, or pass the \
-                 angle directly to the function that needs it (e.g. `compute_normals(mesh, \
-                 angle)` or a `curve_angle_degrees` kwarg).",
-                setter.name()
-              ))
-              .with_loc(line, col),
-            );
-          }
-          None => {}
+        if is_rng_seed_setter(callable) {
+          ctx.fold_rng_unknown.set(true);
         }
       }
 
@@ -2586,9 +2494,7 @@ fn fold_constants<'a>(
           }
           Some(())
         });
-      if ambient_lookup.is_none()
-        || ambient_fold_blocked(ctx, &ambient_lookup, allow_rng_const_eval)
-      {
+      if ambient_lookup.is_none() || ambient_fold_blocked(ctx, &ambient_lookup) {
         fold_stat("block-skip-ambient");
         return Ok(());
       }
@@ -2817,70 +2723,25 @@ fn default_optimizer_pipeline() -> OptimizerPipeline {
   })
 }
 
-/// Resets the ambient-state fold flags for this pass, then walks the program for references that
-/// invalidate parts of the tracking up front: any threshold-setter presence (or an import, whose
-/// module may mutate thresholds when it evaluates) makes settings reads inside closure bodies
-/// unsafe to fold, and a setter *referenced as a value* can be invoked anywhere at runtime, so the
-/// matching state is unknowable for the whole program.
+/// Resets the rng fold flag for this pass: `set_rng_seed` *referenced as a value* can be invoked
+/// anywhere at runtime, so the stream is unknowable for the whole program.
 fn prescan_ambient_state(ctx: &EvalCtx, ast: &Program) {
-  let setter_syms = [
-    (
-      ctx.interned_symbols.intern("set_sharp_angle_threshold"),
-      AmbientSetter::SharpAngle,
-    ),
-    (
-      ctx.interned_symbols.intern("set_curve_angle_threshold"),
-      AmbientSetter::CurveAngle,
-    ),
-    (
-      ctx.interned_symbols.intern("set_rng_seed"),
-      AmbientSetter::RngSeed,
-    ),
-  ];
-  let (mut has_threshold_setter, mut settings_unknown, mut rng_unknown) = (false, false, false);
+  let seed_sym = ctx.interned_symbols.intern(RNG_SEED_SETTER);
+  let mut rng_unknown = false;
   let mut cb = |expr: &Expr| {
-    let (called, referenced) = match expr {
-      Expr::Call {
-        call:
-          FunctionCall {
-            target: FunctionCallTarget::Name(name),
-            ..
-          },
-        ..
-      } => (Some(*name), None),
-      Expr::Ident { name, .. } => (None, Some(*name)),
-      _ => (None, None),
-    };
-    for (sym, setter) in setter_syms {
-      if called == Some(sym) && setter != AmbientSetter::RngSeed {
-        has_threshold_setter = true;
-      }
-      if referenced == Some(sym) {
-        match setter {
-          AmbientSetter::RngSeed => rng_unknown = true,
-          _ => settings_unknown = true,
-        }
-      }
-    }
+    rng_unknown |= matches!(expr, Expr::Ident { name, .. } if *name == seed_sym);
   };
-  let mut has_import = false;
   for stmt in &ast.statements {
-    has_import |= matches!(stmt, TopLevelStatement::Import { .. });
     stmt.traverse_exprs(&mut cb);
   }
-
-  ctx.fold_settings_unknown.set(settings_unknown);
   ctx.fold_rng_unknown.set(rng_unknown);
-  ctx
-    .fold_settings_deferred_unsafe
-    .set(has_threshold_setter || settings_unknown || has_import);
 }
 
-/// If `expr` is a call to an ambient setter (in sanctioned top-level statement position), handle
-/// it: execute at fold time when the args are const so fold-time state tracks runtime statement
-/// order, else mark the state unknowable.  The statement is kept either way; eval re-runs it
+/// If `expr` is a `set_rng_seed` call (in sanctioned top-level statement position), execute it
+/// at fold time when the args are const so the fold-time stream tracks runtime statement order,
+/// else mark the stream unknowable.  The statement is kept either way; eval re-runs it
 /// (idempotently) after the per-run state reset.
-fn fold_exec_ambient_setter_stmt(
+fn fold_exec_rng_seed_stmt(
   ctx: &EvalCtx,
   local_scope: &mut ScopeTracker,
   expr: &mut Expr,
@@ -2888,23 +2749,21 @@ fn fold_exec_ambient_setter_stmt(
   let Expr::Call { call, loc } = expr else {
     return Ok(false);
   };
-  let setter = match &call.target {
-    FunctionCallTarget::Literal(callable) => AmbientSetter::of_callable(callable),
+  let is_setter = match &call.target {
+    FunctionCallTarget::Literal(callable) => is_rng_seed_setter(callable),
     FunctionCallTarget::Name(name) => match local_scope.get(*name) {
-      Some(TrackedValueRef::Const(Value::Callable(callable))) => {
-        AmbientSetter::of_callable(callable)
-      }
-      Some(_) => None,
+      Some(TrackedValueRef::Const(Value::Callable(callable))) => is_rng_seed_setter(callable),
+      Some(_) => false,
       None => ctx.with_resolved_sym(*name, |name| {
-        AmbientSetter::from_name(FUNCTION_ALIASES.get(name).copied().unwrap_or(name))
+        FUNCTION_ALIASES.get(name).copied().unwrap_or(name) == RNG_SEED_SETTER
       }),
     },
   };
-  let Some(setter) = setter else {
+  if !is_setter {
     return Ok(false);
-  };
+  }
   // Eval expects builtin call targets to have been resolved to literals during optimization.
-  call.target = FunctionCallTarget::Literal(setter.to_callable());
+  call.target = FunctionCallTarget::Literal(rng_seed_setter());
 
   for arg in call.args.iter_mut() {
     optimize_expr(ctx, local_scope, arg, true)?;
@@ -2922,15 +2781,145 @@ fn fold_exec_ambient_setter_stmt(
   match (arg_vals, kwarg_vals) {
     (Some(arg_vals), Some(kwarg_vals)) => {
       ctx
-        .invoke_callable(&setter.to_callable(), &arg_vals, &kwarg_vals)
+        .invoke_callable(&rng_seed_setter(), &arg_vals, &kwarg_vals)
         .map_err(|err| {
           let (line, col) = ctx.resolve_loc(*loc);
           err.with_loc(line, col)
         })?;
     }
-    _ => setter.mark_unknown(ctx),
+    _ => ctx.fold_rng_unknown.set(true),
   }
   Ok(true)
+}
+
+const THRESHOLD_DIRECTIVES: [&str; 2] = ["set_sharp_angle_threshold", "set_curve_angle_threshold"];
+
+/// The angle-threshold setters are run-wide directives rather than runtime calls: each may
+/// appear at most once, as a top-level statement with a literal argument, in the root node of
+/// the main tab only (`allowed` = this is that node).  Returns the `[sharp, curve]` values found,
+/// replacing the statements with nil when `strip` is set.
+pub fn scan_threshold_directives(
+  ctx: &EvalCtx,
+  ast: &mut Program,
+  allowed: bool,
+  strip: bool,
+) -> Result<[Option<f32>; 2], ErrorStack> {
+  let syms = THRESHOLD_DIRECTIVES.map(|name| ctx.interned_symbols.intern(name));
+  let directive_ix = |name: Sym| syms.iter().position(|s| *s == name);
+  let err = |ix: usize, problem: &str, loc: SourceLoc| {
+    let (line, col) = ctx.resolve_loc(loc);
+    ErrorStack::new(format!(
+      "`{}` {problem}.  It configures the whole composition (every node and tab) before anything \
+       runs, so it must be a top-level statement in the root node of the main tab, taking one \
+       literal number, at most once.  For anything finer-grained, pass the angle directly to the \
+       function that needs it (e.g. `compute_normals(mesh, angle)` or a `curve_angle_degrees` \
+       kwarg).",
+      THRESHOLD_DIRECTIVES[ix]
+    ))
+    .with_loc(line, col)
+  };
+
+  let mut found = [None; 2];
+  for stmt in &mut ast.statements {
+    if let TopLevelStatement::Statement(Statement::Expr(expr)) = stmt {
+      if let Expr::Call {
+        call:
+          FunctionCall {
+            target: FunctionCallTarget::Name(name),
+            args,
+            kwargs,
+            ..
+          },
+        loc,
+      } = expr
+      {
+        if let Some(ix) = directive_ix(*name) {
+          if !allowed {
+            return Err(err(ix, "can't be set in this node", *loc));
+          }
+          let angle = match (&args[..], kwargs.is_empty()) {
+            ([Expr::Literal { value, .. }], true) => value.as_float(),
+            _ => None,
+          };
+          let Some(angle) = angle else {
+            return Err(err(ix, "takes a single literal number", *loc));
+          };
+          if ix == 1 && angle <= 0. {
+            return Err(err(ix, "requires an angle > 0", *loc));
+          }
+          if found[ix].replace(angle).is_some() {
+            return Err(err(ix, "is set more than once", *loc));
+          }
+          if strip {
+            *expr = Value::Nil.into_literal_expr(*loc);
+          }
+          continue;
+        }
+      }
+    }
+
+    let mut misuse = None;
+    stmt.traverse_exprs(&mut |expr: &Expr| {
+      let hit = match expr {
+        Expr::Call {
+          call:
+            FunctionCall {
+              target: FunctionCallTarget::Name(name),
+              ..
+            },
+          loc,
+        }
+        | Expr::Ident { name, loc, .. } => directive_ix(*name).map(|ix| (ix, *loc)),
+        _ => None,
+      };
+      misuse = misuse.or(hit);
+    });
+    if let Some((ix, loc)) = misuse {
+      return Err(err(
+        ix,
+        "can't be used inside an expression or closure",
+        loc,
+      ));
+    }
+  }
+  Ok(found)
+}
+
+fn apply_thresholds(ctx: &EvalCtx, [sharp, curve]: [Option<f32>; 2]) {
+  let (cur_sharp, cur_curve) = ctx.ambient_settings();
+  ctx.set_ambient_settings((sharp.unwrap_or(cur_sharp), curve.unwrap_or(cur_curve)));
+}
+
+/// Hosts that don't name a main root (level assets, plain programs) have no single root node:
+/// there the directives may sit in any module of the run, so they're collected from every
+/// registered source up front to still hold run-wide.
+fn apply_undesignated_module_directives(ctx: &EvalCtx) -> Result<(), ErrorStack> {
+  let mut found: [Option<(f32, String)>; 2] = [None, None];
+  for (module, source) in ctx.module_sources.borrow().iter() {
+    if !source.contains("_angle_threshold") {
+      continue;
+    }
+    let Ok(mut ast) = crate::parse_program_src(ctx, source) else {
+      continue;
+    };
+    let vals = scan_threshold_directives(ctx, &mut ast, true, false)
+      .map_err(|err| err.wrap(&format!("Error in module \"{module}\"")))?;
+    for (ix, val) in vals.into_iter().enumerate() {
+      let Some(val) = val else { continue };
+      match &found[ix] {
+        Some((prev, prev_module)) if *prev != val => {
+          return Err(ErrorStack::new(format!(
+            "`{}` is set to conflicting values in modules \"{prev_module}\" ({prev}) and \
+             \"{module}\" ({val}); it applies to the whole run, so set it once",
+            THRESHOLD_DIRECTIVES[ix]
+          )))
+        }
+        _ => found[ix] = Some((val, module.clone())),
+      }
+    }
+  }
+  apply_thresholds(ctx, found.map(|f| f.map(|(val, _)| val)));
+  Ok(())
 }
 
 /// `input_*` builtins whose values are safe to bake at fold time: primitives + ramps
@@ -3040,7 +3029,7 @@ fn run_const_folding_pass(ctx: &EvalCtx, ast: &mut Program) -> Result<(), ErrorS
   for stmt in &mut ast.statements {
     match stmt {
       TopLevelStatement::Statement(Statement::Expr(expr)) => {
-        if fold_exec_ambient_setter_stmt(ctx, &mut local_scope, expr)? {
+        if fold_exec_rng_seed_stmt(ctx, &mut local_scope, expr)? {
           continue;
         }
         fold_exec_input_stmt(ctx, &mut local_scope, expr)?;
@@ -3050,8 +3039,7 @@ fn run_const_folding_pass(ctx: &EvalCtx, ast: &mut Program) -> Result<(), ErrorS
         fold_exec_input_stmt(ctx, &mut local_scope, expr)?;
       }
       TopLevelStatement::Import { .. } => {
-        // The module body evaluates at import time and may mutate thresholds or the rng.
-        ctx.fold_settings_unknown.set(true);
+        // The module body evaluates at import time and may consume or reseed the rng.
         ctx.fold_rng_unknown.set(true);
       }
       _ => {}
@@ -3061,7 +3049,37 @@ fn run_const_folding_pass(ctx: &EvalCtx, ast: &mut Program) -> Result<(), ErrorS
   Ok(())
 }
 
+/// Optimizes the entry program, fixing the run's angle thresholds first.
 pub fn optimize_ast(ctx: &EvalCtx, ast: &mut Program) -> Result<(), ErrorStack> {
+  let allowed = match &*ctx.threshold_directive_module.borrow() {
+    Some(module) => ctx.current_module.borrow().as_ref() == Some(module),
+    None => true,
+  };
+  if ctx.threshold_directive_module.borrow().is_none() {
+    apply_undesignated_module_directives(ctx)?;
+  }
+  let directives = scan_threshold_directives(ctx, ast, allowed, true)?;
+  apply_thresholds(ctx, directives);
+  optimize_ast_inner(ctx, ast)
+}
+
+/// Optimizes an imported module body (`module_name` = its qualified name) or an ambient source
+/// (`None`).  Any directives were applied before the run started, so they're only stripped.
+pub(crate) fn optimize_module_ast(
+  ctx: &EvalCtx,
+  ast: &mut Program,
+  module_name: Option<&str>,
+) -> Result<(), ErrorStack> {
+  let allowed = module_name.is_some()
+    && match ctx.threshold_directive_module.borrow().as_deref() {
+      Some(module) => Some(module) == module_name,
+      None => true,
+    };
+  scan_threshold_directives(ctx, ast, allowed, true)?;
+  optimize_ast_inner(ctx, ast)
+}
+
+fn optimize_ast_inner(ctx: &EvalCtx, ast: &mut Program) -> Result<(), ErrorStack> {
   crate::desugar::desugar_exits(ctx, ast)?;
   // Pre-resolve so closures created while const folding evaluates const subtrees already run
   // on the frame-based path; re-resolve at the end because folding rewrites closure bodies
@@ -3159,31 +3177,6 @@ fn | call | print
   let ctx = EvalCtx::default();
   let mut ast = crate::parse_program_src(&ctx, code).unwrap();
   optimize_ast(&ctx, &mut ast).unwrap();
-}
-
-/// Side-effectful setters must survive const folding: their effect must run at eval time so it
-/// takes hold during tree-mode module evaluation, not be baked away at fold time (then lost to
-/// the per-run `reset`). Regressing `is_side_effectful` would silently fold these to `nil`.
-#[test]
-fn test_threshold_setters_not_const_folded() {
-  let ctx = EvalCtx::default();
-  for code in [
-    "set_curve_angle_threshold(7)",
-    "set_sharp_angle_threshold(30)",
-  ] {
-    let mut ast = crate::parse_program_src(&ctx, code).unwrap();
-    optimize_ast(&ctx, &mut ast).unwrap();
-    let TopLevelStatement::Statement(Statement::Expr(expr)) = &ast.statements[0] else {
-      panic!(
-        "expected an expression statement for `{code}`, got: {:?}",
-        ast.statements[0]
-      );
-    };
-    assert!(
-      matches!(expr, Expr::Call { .. }),
-      "`{code}` must not be const-folded, got: {expr:?}"
-    );
-  }
 }
 
 /// Higher-order builtins are pure themselves but become side-effectful when handed a
@@ -4460,8 +4453,7 @@ mesh = embed_path(
 
   // Mimics `geoscript_repl_reset`'s per-run ambient state restoration.
   fn repl_reset(ctx: &EvalCtx) {
-    *ctx.sharp_angle_threshold_degrees.borrow_mut() = 45.8366;
-    *ctx.default_curve_angle_degrees.borrow_mut() = 1.0;
+    ctx.reset_ambient_settings();
     ctx.reset_rng_to_default();
   }
 
@@ -4535,33 +4527,24 @@ mesh = embed_path(
     assert_eq!(smooth_a, smooth_b);
   }
 
-  // Threshold setters outside top-level statement position are compile errors pointing at the
-  // alternatives; `set_rng_seed` stays legal anywhere.
+  // Threshold setters are directives: anything but one literal-arg top-level statement each is
+  // a compile error pointing at the alternatives; `set_rng_seed` stays legal anywhere.
   #[test]
-  fn threshold_setter_rejected_off_top_level() {
+  fn threshold_directive_misuse_rejected() {
     for src in [
       "f = || set_sharp_angle_threshold(60)",
       "x = if 1 < 2 { set_curve_angle_threshold(5) } else { nil }",
       "f = set_sharp_angle_threshold\ng = || f(60)",
+      "n = 600\nset_sharp_angle_threshold(n / 10)",
+      "set_sharp_angle_threshold(input_float(\"t\", 179))",
+      "set_curve_angle_threshold(5)\nset_curve_angle_threshold(6)",
+      "set_curve_angle_threshold(0)",
     ] {
       let err = parse_and_eval_program(src).unwrap_err();
       let msg = format!("{err}");
       assert!(msg.contains("top-level statement"), "`{src}`: {msg}");
     }
     parse_and_eval_program("f = || set_rng_seed(5)\nf()").unwrap();
-  }
-
-  // A setter whose argument is only known at runtime still takes effect: the reader stops
-  // folding and evaluates after the setter runs.
-  #[test]
-  fn threshold_setter_dynamic_arg_honored_at_runtime() {
-    let ctx = EvalCtx::default();
-    let creased = plate_vert_count(&ctx, EMBED_PLATE);
-    let smooth = plate_vert_count(
-      &ctx,
-      &format!("set_sharp_angle_threshold(input_float(\"t\", 179))\n{EMBED_PLATE}"),
-    );
-    assert!(smooth < creased, "{smooth} !< {creased}");
   }
 
   // `set_rng_seed` executes at fold time: a downstream const-arg rng call folds, reproduces
@@ -4605,29 +4588,20 @@ mesh = embed_path(
 
   // Settings readers inside closure bodies can't fold at definition position when the program
   // mutates thresholds — the closure may run after the setter.
+  // Directives apply to the whole program regardless of where they sit in it.
   #[test]
-  fn closure_interior_reader_defers_when_settings_mutated() {
+  fn threshold_directive_is_position_independent() {
     let ctx = EvalCtx::default();
-    let direct = plate_vert_count(
+    let leading = plate_vert_count(
       &ctx,
       &format!("set_sharp_angle_threshold(179)\n{EMBED_PLATE}"),
     );
-    let via_closure = plate_vert_count(
+    let trailing = plate_vert_count(
       &ctx,
-      r#"
-f = || {
-  embed_path(
-    path=[vec2(0, 0), vec2(2, 0), vec2(2, 2), vec2(0, 2)],
-    embed=|p| v3(p.x, 0, p.y),
-    thickness=0.5,
-    split_seams=true
-  )
-}
-set_sharp_angle_threshold(179)
-mesh = f()
-"#,
+      &format!("{EMBED_PLATE}\nset_sharp_angle_threshold(179)"),
     );
-    assert_eq!(direct, via_closure);
+    assert_eq!(leading, trailing);
+    assert!(leading < plate_vert_count(&ctx, EMBED_PLATE));
   }
 
   /// Mirrors `geoscript_repl_eval`: per-run reset, optimize, then eval against the ambient scope.

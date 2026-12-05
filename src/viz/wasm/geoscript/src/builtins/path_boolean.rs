@@ -515,8 +515,8 @@ pub fn path_boolean_impl(
       })?;
       Ok(boolean_result_value(result, &source_anchors))
     }
-    // n-ary union of a whole sequence: one boolean pass instead of a pairwise chain that
-    // re-samples and re-analyzes the growing accumulator at every step
+    // n-ary op over a whole sequence, avoiding a pairwise chain that re-samples and
+    // re-analyzes the growing accumulator at every step
     1 => {
       let seq = arg_refs[0].resolve(args, kwargs).as_sequence().unwrap();
       let opts = parse_boolean_opts(ctx, &arg_refs[1..], args, kwargs, fn_name)?;
@@ -535,57 +535,70 @@ pub fn path_boolean_impl(
       }
 
       let fill_rule = opts.fill_rule.to_clipper2_u32();
-      let result = match opts.engine {
-        BooleanEngine::Clipper => {
-          let mut coords = Vec::new();
-          let mut lengths = Vec::new();
-          for (c, l) in &inputs {
+      let single_pass = opts.engine == BooleanEngine::Clipper
+        && matches!(op, BooleanOp::Union | BooleanOp::Difference);
+      let result = if single_pass {
+        // Clipper resolves a whole set of paths per side in one sweep: a union is every input
+        // as the subject, a difference is the first input minus all of the rest as the clip.
+        let n_subject = if op == BooleanOp::Union {
+          inputs.len()
+        } else {
+          inputs.len().min(1)
+        };
+        let concat = |inputs: &[(Vec<f32>, Vec<u32>)]| {
+          let (mut coords, mut lengths) = (Vec::new(), Vec::new());
+          for (c, l) in inputs {
             coords.extend_from_slice(c);
             lengths.extend_from_slice(l);
           }
-          let cache_key = bool_result_cache::build_key(16, fill_rule, &coords, &lengths, &[], &[]);
-          cached_boolean(cache_key, || {
-            Ok(run_clipper_self_union(&coords, &lengths, fill_rule))
-          })?
-        }
-        // CGAL has no n-ary entry point, so fold pairwise; a lone input still goes through the
-        // op so it gets normalized like the clipper path does
-        BooleanEngine::Cgal => {
-          // Vertices created in an early fold are still operation-created in the final
-          // n-ary result, even if the final pairwise pass sees them in its accumulator.
-          let pre_op_vertices: VertexSet = inputs
-            .iter()
-            .flat_map(|(coords, _)| collect_vertex_set(coords))
-            .collect();
-          let mut inputs = inputs.into_iter();
-          let (mut acc_coords, mut acc_lengths) = inputs.next().unwrap_or_default();
-          let mut result = None;
-          for (coords, lengths) in inputs {
-            let r = run_cgal_boolean(
-              &acc_coords,
-              &acc_lengths,
-              &coords,
-              &lengths,
-              BooleanOp::Union,
-              fn_name,
-            )?;
-            (acc_coords, acc_lengths) = paths_to_flat(&r.paths);
-            result = Some(r);
+          (coords, lengths)
+        };
+        let (subject, clip) = (concat(&inputs[..n_subject]), concat(&inputs[n_subject..]));
+        let cache_key = bool_result_cache::build_key(
+          16 + op as u32,
+          fill_rule,
+          &subject.0,
+          &subject.1,
+          &clip.0,
+          &clip.1,
+        );
+        cached_boolean(cache_key, || {
+          Ok(match op {
+            BooleanOp::Union => run_clipper_self_union(&subject.0, &subject.1, fill_rule),
+            _ => run_clipper_boolean(&subject.0, &subject.1, &clip.0, &clip.1, fill_rule, op),
+          })
+        })?
+      } else {
+        // No n-ary entry point for these, so fold pairwise over the flat coords; that still
+        // skips rebuilding and re-sampling an intermediate path at every step.
+        let run = |a: &(Vec<f32>, Vec<u32>), b: &(Vec<f32>, Vec<u32>), op| match opts.engine {
+          BooleanEngine::Clipper => Ok(run_clipper_boolean(&a.0, &a.1, &b.0, &b.1, fill_rule, op)),
+          BooleanEngine::Cgal => run_cgal_boolean(&a.0, &a.1, &b.0, &b.1, op, fn_name),
+        };
+        // Vertices created in an early fold are still operation-created in the final
+        // n-ary result, even if the final pairwise pass sees them in its accumulator.
+        let pre_op_vertices: VertexSet = inputs
+          .iter()
+          .flat_map(|(coords, _)| collect_vertex_set(coords))
+          .collect();
+        let mut inputs = inputs.into_iter();
+        let mut acc = inputs.next().unwrap_or_default();
+        let mut result = None;
+        for input in inputs {
+          let r = run(&acc, &input, op)?;
+          acc = paths_to_flat(&r.paths);
+          result = Some(r);
+          if acc.1.is_empty() && matches!(op, BooleanOp::Intersect | BooleanOp::Difference) {
+            break;
           }
-          let mut result = match result {
-            Some(r) => r,
-            None => run_cgal_boolean(
-              &acc_coords,
-              &acc_lengths,
-              &acc_coords,
-              &acc_lengths,
-              BooleanOp::Union,
-              fn_name,
-            )?,
-          };
-          result.anchors = path_anchors(&result.paths, &pre_op_vertices);
-          result
         }
+        // a lone input still goes through an op so it gets normalized like the others
+        let mut result = match result {
+          Some(r) => r,
+          None => run(&acc, &acc, BooleanOp::Union)?,
+        };
+        result.anchors = path_anchors(&result.paths, &pre_op_vertices);
+        result
       };
       Ok(boolean_result_value(result, &source_anchors))
     }
@@ -752,16 +765,66 @@ pub fn path_intersects_impl(
   }
 }
 
-/// `path_union` over a whole sequence with default options; the `fold`/`reduce` fast path.
-pub fn path_union_seq(ctx: &EvalCtx, seq: Rc<dyn Sequence>) -> Result<Value, ErrorStack> {
-  let arg_refs = [
-    ArgRef::Positional(0),
+impl BooleanOp {
+  pub fn from_fn_name(name: &str) -> Option<Self> {
+    Some(match name {
+      "path_union" => Self::Union,
+      "path_intersect" => Self::Intersect,
+      "path_difference" => Self::Difference,
+      "path_xor" => Self::Xor,
+      _ => return None,
+    })
+  }
+
+  fn fn_name(self) -> &'static str {
+    match self {
+      Self::Union => "path_union",
+      Self::Intersect => "path_intersect",
+      Self::Difference => "path_difference",
+      Self::Xor => "path_xor",
+    }
+  }
+}
+
+fn default_opt_refs() -> [ArgRef; 4] {
+  [
     ArgRef::Default(Value::Nil),
     ArgRef::Default(Value::Nil),
     ArgRef::Default(Value::Int(64)),
     ArgRef::Default(Value::Nil),
-  ];
-  path_union_impl(ctx, 1, &arg_refs, &[Value::Sequence(seq)], EMPTY_KWARGS)
+  ]
+}
+
+/// A path boolean over a whole sequence with default options; the `fold`/`reduce` fast path.
+pub fn path_boolean_seq(
+  ctx: &EvalCtx,
+  seq: Rc<dyn Sequence>,
+  op: BooleanOp,
+) -> Result<Value, ErrorStack> {
+  let [a, b, c, d] = default_opt_refs();
+  let arg_refs = [ArgRef::Positional(0), a, b, c, d];
+  let args = [Value::Sequence(seq)];
+  path_boolean_impl(ctx, 1, &arg_refs, &args, EMPTY_KWARGS, op, op.fn_name())
+}
+
+/// The `-` / `&` / `|` operators on two paths: the named builtin with default options.
+pub fn path_binop(
+  ctx: &EvalCtx,
+  lhs: Value,
+  rhs: Value,
+  op: BooleanOp,
+) -> Result<Value, ErrorStack> {
+  let [a, b, c, d] = default_opt_refs();
+  let arg_refs = [ArgRef::Positional(0), ArgRef::Positional(1), a, b, c, d];
+  path_boolean_impl(
+    ctx,
+    0,
+    &arg_refs,
+    &[lhs, rhs],
+    EMPTY_KWARGS,
+    op,
+    op.fn_name(),
+  )
 }
 
 #[cfg(target_arch = "wasm32")]

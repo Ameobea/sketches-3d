@@ -256,6 +256,12 @@ export interface RunGeoscriptOptions {
    */
   tabAmbients?: { tabId: string; preludeKind: TreeKind | ''; globalsSource: string }[];
   /**
+   * Root node of the composition's main tab: the one place `set_*_angle_threshold` may
+   * appear. Scanned before anything evaluates so the thresholds hold for the whole run, even
+   * when that tab isn't the entry (or isn't in the run at all). Omitted = the entry program.
+   */
+  thresholdSource?: { module: string; source: string };
+  /**
    * Gizmo handle values to inject, keyed `moduleName → handleId`. Always sent before
    * eval (the runner defaults to `{}`) so a prior run's values can't leak.
    */
@@ -407,6 +413,7 @@ export interface WorkerRunJob {
   /** Omitted = left untouched; `[]` clears. `tabAmbients` takes precedence. */
   ambientSources?: string[];
   tabAmbients?: { tabId: string; preludeKind: string; globalsSource: string }[];
+  thresholdSource?: { module: string; source: string };
   gizmoValues: GizmoValuesByModule;
   textureParams: TextureParamsEntry[];
   vectorize: VectorizeFlags;
