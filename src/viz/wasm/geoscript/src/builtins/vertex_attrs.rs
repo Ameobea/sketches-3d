@@ -554,6 +554,20 @@ pub(crate) fn sdf_impl(
     .ok_or_else(|| ErrorStack::new("`sdf` needs a mesh with at least one face"))
 }
 
+pub(crate) fn closest_point_impl(
+  arg_refs: &[ArgRef],
+  args: &[Value],
+  kwargs: &FxHashMap<Sym, Value>,
+) -> Result<Value, ErrorStack> {
+  let mesh = arg_refs[0].resolve(args, kwargs).as_mesh().unwrap();
+  let p = *arg_refs[1].resolve(args, kwargs).as_vec3().unwrap();
+  mesh
+    .get_or_create_bvh()
+    .closest_position(&p)
+    .map(Value::Vec3)
+    .ok_or_else(|| ErrorStack::new("`closest_point` needs a mesh with at least one face"))
+}
+
 enum Src<'a> {
   Mesh(Rc<TriBvh>),
   Cb(VertexCb<'a>),

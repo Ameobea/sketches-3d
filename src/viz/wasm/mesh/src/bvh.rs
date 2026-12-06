@@ -549,6 +549,19 @@ impl TriBvh {
 
   /// `closest_point` restricted to squared distances below `max_sq`.
   pub fn closest_point_within(&self, p: &Vec3, max_sq: f32) -> Option<(u32, [f32; 3], f32)> {
+    let (slot, bary, dd) = self.closest_slot_within(p, max_sq)?;
+    Some((self.prim[slot as usize], bary, dd))
+  }
+
+  /// Position of the closest surface point to `p`.
+  pub fn closest_position(&self, p: &Vec3) -> Option<Vec3> {
+    let (slot, [u, v, w], _) = self.closest_slot_within(p, f32::INFINITY)?;
+    let [a, b, c] = self.tris[slot as usize];
+    Some(a * u + b * v + c * w)
+  }
+
+  /// `closest_point_within` with the triangle's slot in `tris` instead of its input index.
+  fn closest_slot_within(&self, p: &Vec3, max_sq: f32) -> Option<(u32, [f32; 3], f32)> {
     if self.nodes.is_empty() {
       return None;
     }
@@ -582,7 +595,7 @@ impl TriBvh {
           let (bary, q) = closest_point_on_triangle(p, t);
           let dd = (q - p).norm_squared();
           if dd < best.2 {
-            best = (self.prim[start + i], bary, dd);
+            best = ((start + i) as u32, bary, dd);
           }
         }
       }

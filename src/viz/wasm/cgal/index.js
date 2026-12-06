@@ -485,7 +485,7 @@ var UTF8ToString_cache = {};
    */ var UTF8ToString = (ptr, maxBytesToRead, ignoreNul) => {
   // Only cache full string reads (when maxBytesToRead is omitted).
   // We use `== null` here since its shorter than `=== undefined`
-  var useCache = maxBytesToRead == null && ptr >= 1024 && ptr < 135980;
+  var useCache = maxBytesToRead == null && ptr >= 1024 && ptr < 151536;
   if (useCache) {
     var rtn = UTF8ToString_cache[ptr];
     if (rtn != null) {
@@ -527,7 +527,7 @@ var AsciiToString_cache = {};
 
 var AsciiToString = ptr => {
   var origPtr = ptr;
-  var useCache = ptr >= 1024 && ptr < 135980;
+  var useCache = ptr >= 1024 && ptr < 151536;
   if (useCache) {
     var rtn = AsciiToString_cache[origPtr];
     if (rtn != null) {
@@ -2403,13 +2403,13 @@ init_RegisteredPointer();
 // End JS library exports
 // end include: postlibrary.js
 // Imports from the Wasm binary.
-var ___getTypeName, _malloc, __emscripten_timeout, _free, ___trap, __emscripten_stack_restore, _emscripten_stack_get_current, memory, __indirect_function_table, wasmMemory, wasmTable;
+var ___getTypeName, _free, _malloc, __emscripten_timeout, ___trap, __emscripten_stack_restore, _emscripten_stack_get_current, memory, __indirect_function_table, wasmMemory, wasmTable;
 
 function assignWasmExports(wasmExports) {
   ___getTypeName = wasmExports["G"];
-  _malloc = wasmExports["I"];
-  __emscripten_timeout = wasmExports["J"];
-  _free = wasmExports["K"];
+  _free = wasmExports["I"];
+  _malloc = wasmExports["J"];
+  __emscripten_timeout = wasmExports["K"];
   ___trap = wasmExports["L"];
   __emscripten_stack_restore = wasmExports["M"];
   _emscripten_stack_get_current = wasmExports["N"];
@@ -2424,8 +2424,8 @@ var wasmImports = {
   /** @export */ v: __abort_js,
   /** @export */ k: __embind_register_bigint,
   /** @export */ u: __embind_register_bool,
-  /** @export */ f: __embind_register_class,
-  /** @export */ e: __embind_register_class_constructor,
+  /** @export */ e: __embind_register_class,
+  /** @export */ f: __embind_register_class_constructor,
   /** @export */ a: __embind_register_class_function,
   /** @export */ t: __embind_register_emval,
   /** @export */ j: __embind_register_float,

@@ -19,7 +19,7 @@ pub(crate) struct RemeshInput {
 }
 
 /// Unclamped barycentrics of `p` projected onto the triangle's plane.
-fn plane_bary(p: &Vec3, [a, b, c]: &[Vec3; 3]) -> [f32; 3] {
+pub(super) fn plane_bary(p: &Vec3, [a, b, c]: &[Vec3; 3]) -> [f32; 3] {
   let (v0, v1, v2) = (b - a, c - a, p - a);
   let (d00, d01, d11) = (v0.dot(&v0), v0.dot(&v1), v1.dot(&v1));
   let (d20, d21) = (v2.dot(&v0), v2.dot(&v1));

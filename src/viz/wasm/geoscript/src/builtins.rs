@@ -28,7 +28,7 @@ use crate::mesh_ops::compute_uvs::{compute_uvs, UvParams, UvType};
 use crate::mesh_ops::extrude_pipe::PipeRadius;
 use crate::mesh_ops::mesh_ops::{
   alpha_wrap_mesh, alpha_wrap_points, baked_model_mesh, delaunay_remesh, get_cached_svg_path_str,
-  get_geodesics_loaded, isotropic_remesh, remesh_planar_patches, smooth_mesh,
+  get_geodesics_loaded, isotropic_remesh, remesh_planar_patches, self_union, smooth_mesh,
   tessellate_svg_path_with_lyon, SmoothType,
 };
 use crate::mesh_ops::primitive_uvs;
@@ -95,6 +95,7 @@ pub(crate) mod ramp;
 pub(crate) mod sampling;
 pub(crate) mod sdf2d;
 pub(crate) mod simplify_path;
+pub(crate) mod smooth_path;
 pub(crate) mod sort;
 pub(crate) mod spectral_noise;
 pub(crate) mod tex_kernels;
@@ -5193,6 +5194,39 @@ fn isotropic_remesh_impl(
         ctx.read_sharp_angle_threshold_degrees(),
       )
       .map_err(|err| err.wrap("Error in `isotropic_remesh` function"))?;
+      Ok(Value::Mesh(Rc::new(out)))
+    }
+    _ => unimplemented!(),
+  }
+}
+
+fn self_union_impl(
+  ctx: &EvalCtx,
+  def_ix: usize,
+  arg_refs: &[ArgRef],
+  args: &[Value],
+  kwargs: &FxHashMap<Sym, Value>,
+) -> Result<Value, ErrorStack> {
+  match def_ix {
+    0 => {
+      let mesh = arg_refs[0].resolve(args, kwargs).as_mesh().unwrap();
+      let nonzero = match arg_refs[1].resolve(args, kwargs).as_str().unwrap() {
+        "positive" => false,
+        "nonzero" => true,
+        other => {
+          return Err(ErrorStack::new(format!(
+            "Invalid `fill` for `self_union`: \"{other}\"; expected \"positive\" or \"nonzero\""
+          )))
+        }
+      };
+      let split_seams = arg_refs[2].resolve(args, kwargs).as_bool().unwrap();
+      let out = self_union(
+        mesh,
+        nonzero,
+        split_seams,
+        ctx.read_sharp_angle_threshold_degrees(),
+      )
+      .map_err(|err| err.wrap("Error in `self_union` function"))?;
       Ok(Value::Mesh(Rc::new(out)))
     }
     _ => unimplemented!(),
@@ -10502,6 +10536,18 @@ pub(crate) static BUILTIN_FN_IMPLS: phf::Map<
   "fillet_path" => builtin_fn!(fillet_path, |def_ix, arg_refs, args, kwargs, ctx| {
     fillet_path::fillet_path_impl(ctx, def_ix, arg_refs, args, kwargs)
   }),
+  "smooth_path_3d" => builtin_fn!(smooth_path_3d, |def_ix, arg_refs, args, kwargs, ctx| {
+    smooth_path::smooth_path_3d_impl(ctx, def_ix, arg_refs, args, kwargs)
+  }),
+  "smooth_path" => builtin_fn!(smooth_path, |def_ix, arg_refs, args, kwargs, ctx| {
+    smooth_path::smooth_path_impl(ctx, def_ix, arg_refs, args, kwargs)
+  }),
+  "resample_path" => builtin_fn!(resample_path, |def_ix, arg_refs, args, kwargs, ctx| {
+    smooth_path::resample_path_impl(ctx, def_ix, arg_refs, args, kwargs)
+  }),
+  "resample_path_3d" => builtin_fn!(resample_path_3d, |def_ix, arg_refs, args, kwargs, ctx| {
+    smooth_path::resample_path_3d_impl(ctx, def_ix, arg_refs, args, kwargs)
+  }),
   "fillet_path_3d" => builtin_fn!(fillet_path_3d, |def_ix, arg_refs, args, kwargs, ctx| {
     fillet_path::fillet_path_3d_impl(ctx, def_ix, arg_refs, args, kwargs)
   }),
@@ -11047,6 +11093,9 @@ pub(crate) static BUILTIN_FN_IMPLS: phf::Map<
   "bake_ao" => builtin_fn!(bake_ao, |_def_ix, arg_refs, args, kwargs, ctx| {
     vertex_attrs::bake_ao_impl(ctx, arg_refs, args, kwargs)
   }),
+  "closest_point" => builtin_fn!(closest_point, |_def_ix, arg_refs, args, kwargs, _ctx| {
+    vertex_attrs::closest_point_impl(arg_refs, args, kwargs)
+  }),
   "sdf" => builtin_fn!(sdf, |def_ix, arg_refs, args, kwargs, ctx| match def_ix {
     sdf2d::SDF_PATH_DEF_IX => sdf2d::sdf_impl(ctx, arg_refs, args, kwargs),
     _ => vertex_attrs::sdf_impl(arg_refs, args, kwargs),
@@ -11297,6 +11346,9 @@ pub(crate) static BUILTIN_FN_IMPLS: phf::Map<
   }),
   "isotropic_remesh" => builtin_fn!(isotropic_remesh, |def_ix, arg_refs, args, kwargs, ctx| {
     isotropic_remesh_impl(ctx, def_ix, arg_refs, args, kwargs)
+  }),
+  "self_union" => builtin_fn!(self_union, |def_ix, arg_refs, args, kwargs, ctx| {
+    self_union_impl(ctx, def_ix, arg_refs, args, kwargs)
   }),
   "delaunay_remesh" => builtin_fn!(delaunay_remesh, |def_ix, arg_refs, args, kwargs, ctx| {
     delaunay_remesh_impl(ctx, def_ix, arg_refs, args, kwargs)

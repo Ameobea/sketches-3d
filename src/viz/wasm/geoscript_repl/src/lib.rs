@@ -272,6 +272,7 @@ pub fn geoscript_repl_get_async_dependencies(ctx: *mut GeoscriptReplCtx) -> Stri
         || name == "remesh"
         || name == "remesh_isotropic"
         || name == "delaunay_remesh"
+        || name == "self_union"
         || name == "remesh_delaunay"
       {
         deps.cgal = true;

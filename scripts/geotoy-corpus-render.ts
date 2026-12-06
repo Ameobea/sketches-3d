@@ -7,6 +7,9 @@
  *                                        [--concurrency <n>]   (default 6)
  *   bun scripts/geotoy-corpus-render.ts --out <dir> --eval [--expr <geoscript>] [--meshes <fmt>] [--only ...]
  *
+ * `--service <url>` posts straight to a render service's `/render_transient` instead of the
+ * backend proxy (no token), e.g. a second thumbnail_generator pointed at a worktree's dev server.
+ *
  * `KNOWN_TIMEOUT_IDS` are excluded by default (`--include-timeouts` to keep them, or name
  * one in `--only`); the other known-bad comps fail in milliseconds and stay in for signal.
  *
@@ -81,7 +84,9 @@ function die(msg: string): never {
   process.exit(1);
 }
 
+const service = optVal('--service');
 const token =
+  service ??
   process.env.GEOTOY_CLI_TOKEN ??
   /cli_token:\s*'([^']+)'/.exec(readFileSync(join(ROOT, 'geoscript_backend', 'config.yml'), 'utf8'))?.[1] ??
   die('no CLI token (config.yml cli_token or $GEOTOY_CLI_TOKEN)');
@@ -182,9 +187,9 @@ const renderRow = async (row: Row) => {
   };
   const started = Date.now();
   try {
-    const res = await fetch('http://localhost:5810/render/transient', {
+    const res = await fetch(service ?? 'http://localhost:5810/render/transient', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-CLI-Token': token },
+      headers: { 'Content-Type': 'application/json', ...(service ? {} : { 'X-CLI-Token': token }) },
       body: JSON.stringify(payload),
     });
     if (!res.ok) {

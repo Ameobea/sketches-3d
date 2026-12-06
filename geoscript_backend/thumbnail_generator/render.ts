@@ -7,7 +7,7 @@ import { gzipSync } from 'node:zlib';
 import { POLICY_ARGS } from './policy.ts';
 
 const app = express();
-const port = 5812;
+const port = Number(process.env.PORT ?? 5812);
 
 // macOS (dev) can't create a WebGL2 context under SwiftShader, so use ANGLE's Metal backend
 // (real GPU); Linux servers use software SwiftShader, which Chrome 130+ only allows behind
@@ -64,7 +64,8 @@ const TRACE_CATEGORIES = [
 ];
 
 const PROD_TRANSIENT_URL = 'https://3d.ameo.design/geotoy/render';
-const DEV_TRANSIENT_URL = 'http://localhost:4800/geotoy/render';
+// Overridable so a second instance can render a worktree's dev server.
+const DEV_TRANSIENT_URL = (process.env.GEOTOY_DEV_URL ?? 'http://localhost:4800') + '/geotoy/render';
 
 
 interface TransientRenderOptions {

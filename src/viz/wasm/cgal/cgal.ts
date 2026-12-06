@@ -297,6 +297,38 @@ export const cgal_remesh_isotropic = (
   mesh.delete();
 };
 
+export const cgal_self_union = (verts: Float32Array, indices: Uint32Array, nonzero: boolean) => {
+  const CGAL = CGALWasm.getSync();
+  const vecVerts = newVecF32(verts);
+  const vecIndices = new CGAL.vector$uint32_t$();
+  vecIndices.resize(indices.length, 0);
+  (CGAL.HEAPU32 as Uint32Array).set(indices, vecIndices.data() / 4);
+  // Up to 8 resolve/round passes; cells thinner than 1e-5 of the bounding box diagonal are merged
+  // into their neighbor.
+  const res = CGAL.selfUnion(vecVerts, vecIndices, nonzero, 8, 1e-5);
+  vecVerts.delete();
+  vecIndices.delete();
+
+  const err: string = res.getError();
+  if (err) {
+    LastBuildPolymeshError = err;
+  } else {
+    LastBuildPolymeshError = null;
+    const residual: number = res.getResidualIntersections();
+    if (residual > 0) {
+      console.warn(`self_union: ${residual} intersecting triangle pairs remain after rounding to f32`);
+    }
+    const [outVerts, outIndices] = [res.getVertices(), res.getIndices()];
+    OutputMesh = { verts: readVecF32(outVerts), indices: readVecU32(outIndices) };
+    outVerts.delete();
+    outIndices.delete();
+    if (OutputMesh.indices.length === 0) {
+      LastBuildPolymeshError = 'self_union result is empty; the mesh encloses no positive volume (is it inside-out?)';
+    }
+  }
+  res.delete();
+};
+
 export const cgal_remesh_delaunay = (
   verts: Float32Array,
   indices: Uint32Array,

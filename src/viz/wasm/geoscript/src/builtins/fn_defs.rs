@@ -12323,6 +12323,39 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
       },
     ],
   },
+  "self_union" => FnDef {
+    module: "mesh",
+    examples: &[],
+    signatures: &[
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "mesh",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Mesh),
+            default_value: DefaultValue::Required,
+            description: "A closed, consistently oriented mesh.  It may intersect itself and may consist of several overlapping components."
+          },
+          ArgDef {
+            name: "fill",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::String),
+            default_value: DefaultValue::Optional(|| Value::String("positive".to_owned())),
+            description: "Which regions count as inside, by winding number: `positive` keeps regions wound at least once the right way round (inside-out pockets are dropped); `nonzero` also keeps inside-out regions."
+          },
+          ArgDef {
+            name: "split_seams",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Bool),
+            default_value: DefaultValue::Optional(|| Value::Bool(false)),
+            description: "Per-vertex attributes (UVs, colors, ...) have two values wherever two parts of the surface were cut through each other.  By default the mesh stays welded and each such vertex takes one of them, so attributes blend across one ring of faces along the cut.  When true, those vertices are duplicated so both sides keep their exact values; the result is then no longer topologically 2-manifold and is intended for final render meshes."
+          },
+        ],
+        description: "Resolves every self-intersection of a mesh and returns the outer boundary of the volume it encloses: a 2-manifold mesh with no self-intersections, safe to use with booleans and other operations that require a valid solid.  Overlapping regions merge and interior faces are removed; fully enclosed voids are preserved.\n\nUseful for cleaning up geometry that overlaps itself by construction, such as an `extrude_pipe` along a path that crosses itself or bends tighter than the pipe radius.\n\nIntersections are resolved exactly (CGAL autorefinement), regions are classified by winding number (libigl mesh arrangements), and the result is rounded back to 32-bit floats, snapping features too fine for them to represent.  Where the solid only touched itself at a point or along an edge, the sheets are nudged apart by a tiny amount.\n\nThe curves where parts of the surface were cut through each other are marked as sharp edges, and vertex attributes are carried over from the input triangle each output face came from (exactly, for vertices the input already had).  Runtime grows with the number of intersecting triangles and can reach a few seconds for meshes with tens of thousands of faces that overlap heavily.",
+        return_type: &[ArgType::Mesh],
+      }
+    ],
+  },
   "delaunay_remesh" => FnDef {
     module: "mesh",
     examples: &[],
@@ -14590,6 +14623,32 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
       },
     ],
   },
+  "closest_point" => FnDef {
+    module: "mesh",
+    examples: &[],
+    signatures: &[
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "mesh",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Mesh),
+            default_value: DefaultValue::Required,
+            description: "Mesh to project onto, in world space (its transform applies)."
+          },
+          ArgDef {
+            name: "pos",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Vec3),
+            default_value: DefaultValue::Required,
+            description: "Query point, in world space."
+          },
+        ],
+        description: "The point on the surface of `mesh` closest to `pos`: `pos` projected onto the mesh.  `distance(pos, closest_point(mesh, pos))` is the unsigned `sdf`.  Map it over a sequence to snap a path back onto a surface, e.g. `path | smooth_path_3d(0.3) -> closest_point(mesh)`.  Each call is one BVH closest-point query.",
+        return_type: &[ArgType::Vec3],
+      },
+    ],
+  },
   "bake_texture" => FnDef {
     module: "mesh",
     examples: &[],
@@ -15845,6 +15904,194 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
           },
         ],
         description: "Smooths the interior corners of a 3D polyline by replacing each corner with a true circular-arc fillet of the requested radius (lying in the plane of the bend).  Collinear vertices, U-turns, and zero-length segments pass through unmodified.  Returns a new sequence of `vec3` points (the original endpoints are preserved when `closed=false`).  Designed to be piped directly into `extrude_pipe` or other path-consuming builtins.",
+        return_type: &[ArgType::Sequence],
+      },
+    ],
+  },
+  "smooth_path_3d" => FnDef {
+    module: "path",
+    examples: &[],
+    signatures: &[
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "radius",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Numeric),
+            default_value: DefaultValue::Required,
+            description: "Strength of the smoothing, as a distance along the path: detail smaller than roughly this (kinks, zigzags, wobble) is averaged away while larger shapes are kept.  `0` disables the smoothing and only resamples."
+          },
+          ArgDef {
+            name: "path",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sequence),
+            default_value: DefaultValue::Required,
+            description: "Sequence of `vec3` points defining a polyline."
+          },
+          ArgDef {
+            name: "spacing",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Numeric, ArgType::Nil),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Distance between output points, measured along the path.  Defaults to half of the larger of `radius` and `min_bend_radius`."
+          },
+          ArgDef {
+            name: "min_bend_radius",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Numeric),
+            default_value: DefaultValue::Optional(|| Value::Float(0.)),
+            description: "If non-zero, bends tighter than this radius are relaxed until none remain.  Set it to the radius of a pipe (or half the width of a stroke) that will follow the path to keep it from folding over itself on the inside of bends."
+          },
+          ArgDef {
+            name: "amount",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Numeric),
+            default_value: DefaultValue::Optional(|| Value::Float(1.)),
+            description: "Blend between the resampled input (`0`) and the fully smoothed path (`1`)."
+          },
+          ArgDef {
+            name: "closed",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Bool),
+            default_value: DefaultValue::Optional(|| Value::Bool(false)),
+            description: "If true, the path is treated as a closed loop."
+          },
+          ArgDef {
+            name: "pin_ends",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Bool),
+            default_value: DefaultValue::Optional(|| Value::Bool(true)),
+            description: "For open paths: if true, the two endpoints stay exactly where they are; if false, they are smoothed along with the rest and the path gets slightly shorter."
+          },
+        ],
+        description: "Cleans up a noisy polyline of `vec3` points: resamples it to evenly spaced points (which removes tiny segments and duplicate points), low-pass filters it along its length, and optionally limits how tightly it may bend.  Returns a new sequence of `vec3` points.\n\nMeant for paths such as the output of `trace_geodesic_path`, which kink at every face of the mesh they cross and so make `extrude_pipe` fold over itself.  Smoothing pulls the path toward the inside of curves; map `closest_point(mesh)` over the result to put it back on the surface.",
+        return_type: &[ArgType::Sequence],
+      },
+    ],
+  },
+  "smooth_path" => FnDef {
+    module: "path",
+    examples: &[],
+    signatures: &[
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "radius",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Numeric),
+            default_value: DefaultValue::Required,
+            description: "Strength of the smoothing, as a distance along the path: detail smaller than roughly this (kinks, zigzags, wobble) is averaged away while larger shapes are kept.  `0` disables the smoothing and only resamples."
+          },
+          ArgDef {
+            name: "path",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sequence),
+            default_value: DefaultValue::Required,
+            description: "Sequence of `vec2` points defining a polyline."
+          },
+          ArgDef {
+            name: "spacing",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Numeric, ArgType::Nil),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Distance between output points, measured along the path.  Defaults to half of the larger of `radius` and `min_bend_radius`."
+          },
+          ArgDef {
+            name: "min_bend_radius",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Numeric),
+            default_value: DefaultValue::Optional(|| Value::Float(0.)),
+            description: "If non-zero, bends tighter than this radius are relaxed until none remain.  Set it to the radius of a pipe (or half the width of a stroke) that will follow the path to keep it from folding over itself on the inside of bends."
+          },
+          ArgDef {
+            name: "amount",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Numeric),
+            default_value: DefaultValue::Optional(|| Value::Float(1.)),
+            description: "Blend between the resampled input (`0`) and the fully smoothed path (`1`)."
+          },
+          ArgDef {
+            name: "closed",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Bool),
+            default_value: DefaultValue::Optional(|| Value::Bool(false)),
+            description: "If true, the path is treated as a closed loop."
+          },
+          ArgDef {
+            name: "pin_ends",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Bool),
+            default_value: DefaultValue::Optional(|| Value::Bool(true)),
+            description: "For open paths: if true, the two endpoints stay exactly where they are; if false, they are smoothed along with the rest and the path gets slightly shorter."
+          },
+        ],
+        description: "Cleans up a noisy polyline of `vec2` points: resamples it to evenly spaced points (which removes tiny segments and duplicate points), low-pass filters it along its length, and optionally limits how tightly it may bend.  Returns a new sequence of `vec2` points.  See `smooth_path_3d` for the 3D version.",
+        return_type: &[ArgType::Sequence],
+      },
+    ],
+  },
+  "resample_path_3d" => FnDef {
+    module: "path",
+    examples: &[],
+    signatures: &[
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "spacing",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Numeric),
+            default_value: DefaultValue::Required,
+            description: "Target distance between output points, measured along the path.  Adjusted slightly so a whole number of steps fits its length."
+          },
+          ArgDef {
+            name: "path",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sequence),
+            default_value: DefaultValue::Required,
+            description: "Sequence of `vec3` points defining a polyline."
+          },
+          ArgDef {
+            name: "closed",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Bool),
+            default_value: DefaultValue::Optional(|| Value::Bool(false)),
+            description: "If true, the path is treated as a closed loop and the closing segment is resampled too."
+          },
+        ],
+        description: "Resamples a polyline of `vec3` points to evenly spaced points along its length, dropping duplicate points.  The first and last points of an open path are kept.  Corners between the new sample points are cut, so pick a `spacing` smaller than the detail that should survive.",
+        return_type: &[ArgType::Sequence],
+      },
+    ],
+  },
+  "resample_path" => FnDef {
+    module: "path",
+    examples: &[],
+    signatures: &[
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "spacing",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Numeric),
+            default_value: DefaultValue::Required,
+            description: "Target distance between output points, measured along the path.  Adjusted slightly so a whole number of steps fits its length."
+          },
+          ArgDef {
+            name: "path",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sequence),
+            default_value: DefaultValue::Required,
+            description: "Sequence of `vec2` points defining a polyline."
+          },
+          ArgDef {
+            name: "closed",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Bool),
+            default_value: DefaultValue::Optional(|| Value::Bool(false)),
+            description: "If true, the path is treated as a closed loop and the closing segment is resampled too."
+          },
+        ],
+        description: "Resamples a polyline of `vec2` points to evenly spaced points along its length, dropping duplicate points.  The first and last points of an open path are kept.  Corners between the new sample points are cut, so pick a `spacing` smaller than the detail that should survive.",
         return_type: &[ArgType::Sequence],
       },
     ],

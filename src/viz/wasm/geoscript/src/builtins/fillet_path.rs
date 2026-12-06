@@ -6,8 +6,9 @@ use mesh::linked_mesh::Vec3;
 
 use crate::{seq::EagerSeq, ArgRef, ErrorStack, EvalCtx, Sym, Value, Vec2, EMPTY_KWARGS};
 
-trait FilletVec:
+pub(crate) trait FilletVec:
   Copy
+  + PartialEq
   + Add<Output = Self>
   + Sub<Output = Self>
   + Mul<f32, Output = Self>
@@ -178,7 +179,7 @@ fn fillet_polyline<V: FilletVec>(
   Ok(out)
 }
 
-fn collect_points<V: FilletVec>(
+pub(crate) fn collect_points<V: FilletVec>(
   ctx: &EvalCtx,
   seq: &Rc<dyn crate::Sequence>,
   fn_name: &str,

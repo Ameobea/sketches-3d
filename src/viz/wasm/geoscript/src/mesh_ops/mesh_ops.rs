@@ -1,6 +1,8 @@
 use std::rc::Rc;
 use std::str::FromStr;
 
+#[cfg(target_arch = "wasm32")]
+use fxhash::FxHashMap;
 use mesh::linked_mesh::Mat4;
 use mesh::linked_mesh::Vec3;
 use mesh::linked_mesh::{Channel, FaceKey, VertexKey};
@@ -204,6 +206,7 @@ extern "C" {
     auto_sharp_edges: bool,
     sharp_angle_threshold_degrees: f32,
   );
+  pub fn cgal_self_union(mesh_verts: &[f32], mesh_indices: &[u32], nonzero: bool);
   pub fn cgal_get_is_loaded() -> bool;
 }
 
@@ -855,6 +858,137 @@ pub fn delaunay_remesh(
 ) -> Result<MeshHandle, ErrorStack> {
   Err(ErrorStack::new(
     "Delaunay remeshing is not supported outside of wasm",
+  ))
+}
+
+/// The source triangle under each face of `out`, a self-union of `src` in `src`'s local space.
+/// Along the way, edges where two of `src`'s sheets were cut through each other are marked sharp
+/// (they are creases by construction, whatever their dihedral angle), and edges that are pieces
+/// of one of `src`'s own edges take that edge's flag.
+#[cfg(target_arch = "wasm32")]
+fn mark_cut_curves(src: &MeshHandle, out: &mut LinkedMesh<()>) -> FxHashMap<FaceKey, FaceKey> {
+  let bvh = src.get_or_create_bvh();
+  let src_faces: Vec<FaceKey> = src.mesh.faces.keys().collect();
+  let world = |p: Vec3| (src.transform * p.push(1.)).xyz();
+  let pos = |m: &LinkedMesh<()>, vk: VertexKey| m.vertices[vk].position;
+
+  let (mut lo, mut hi) = (Vec3::repeat(f32::INFINITY), Vec3::repeat(f32::NEG_INFINITY));
+  let mut face_src = FxHashMap::default();
+  for (fk, face) in out.faces.iter() {
+    let [a, b, c] = face.vertices.map(|vk| pos(out, vk));
+    (lo, hi) = (lo.inf(&a).inf(&b).inf(&c), hi.sup(&a).sup(&b).sup(&c));
+    let (tri, ..) = bvh.closest_point(&world((a + b + c) / 3.)).unwrap();
+    face_src.insert(fk, src_faces[tri as usize]);
+  }
+  // Slack for the snap rounding and pinch separation the union applies to vertices.
+  let tol_sq = (5e-5 * (hi - lo).magnitude()).powi(2);
+
+  let sharp: Vec<_> = out
+    .edges
+    .iter()
+    .filter(|(_, e)| e.faces.len() == 2)
+    .filter_map(|(ek, e)| {
+      let (sa, sb) = (face_src[&e.faces[0]], face_src[&e.faces[1]]);
+      if sa == sb {
+        return None;
+      }
+      let shared = src.mesh.faces[sa]
+        .edges
+        .into_iter()
+        .find(|k| src.mesh.faces[sb].edges.contains(k))
+        .map(|k| &src.mesh.edges[k])
+        .filter(|se| {
+          let [a, b] = se.vertices.map(|vk| pos(&src.mesh, vk));
+          let ab = b - a;
+          e.vertices.iter().all(|&vk| {
+            let p = pos(out, vk);
+            let t = ((p - a).dot(&ab) / ab.norm_squared()).clamp(0., 1.);
+            (a + ab * t - p).norm_squared() <= tol_sq
+          })
+        });
+      Some((ek, shared.is_none_or(|se| se.sharp)))
+    })
+    .collect();
+  for (ek, sharp) in sharp {
+    out.edges[ek].sharp = sharp;
+  }
+  face_src
+}
+
+/// Gives each vertex of `out` the channel values of `src` at that point of the source triangle
+/// under one of its faces. Exact for vertices `src` already had; on a cut curve, where the two
+/// sheets disagree, the first face's sheet wins.
+#[cfg(target_arch = "wasm32")]
+fn transfer_attrs_by_source(
+  src: &LinkedMesh<()>,
+  out: &mut LinkedMesh<()>,
+  face_src: &FxHashMap<FaceKey, FaceKey>,
+) {
+  let mut channels: Vec<_> = src
+    .vertex_channels
+    .iter()
+    .map(|(name, ch)| (name, ch, ch.empty_like()))
+    .collect();
+  let mut done = fxhash::FxHashSet::default();
+  for (fk, face) in out.faces.iter() {
+    let keys = src.faces[face_src[&fk]].vertices;
+    let tri = keys.map(|vk| src.vertices[vk].position);
+    for vk in face.vertices {
+      if !done.insert(vk) {
+        continue;
+      }
+      let p = out.vertices[vk].position;
+      let bary = match tri.iter().position(|q| *q == p) {
+        Some(ix) => std::array::from_fn(|i| (i == ix) as u8 as f32),
+        None => super::attr_remesh::plane_bary(&p, &tri),
+      };
+      let srcs = [(keys[0], bary[0]), (keys[1], bary[1]), (keys[2], bary[2])];
+      for (_, src_ch, dst_ch) in channels.iter_mut() {
+        if let Some(v) = src_ch.blend(&srcs) {
+          dst_ch.set(vk, v);
+        }
+      }
+    }
+  }
+  for (name, _, ch) in channels {
+    out.vertex_channels.insert(name.clone(), ch);
+  }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn self_union(
+  mesh: &MeshHandle,
+  nonzero: bool,
+  split_seams: bool,
+  shading_sharp_angle_degrees: f32,
+) -> Result<MeshHandle, ErrorStack> {
+  verify_cgal_loaded()?;
+  let (verts, indices) = cgal_input(&mesh.mesh);
+  cgal_self_union(&verts, &indices, nonzero);
+  let mut out = read_cgal_output_mesh(mesh.transform, mesh.material.clone())?;
+  if split_seams {
+    return with_corner_attrs(mesh, out, shading_sharp_angle_degrees, |out| {
+      mark_cut_curves(mesh, out);
+    });
+  }
+  let face_src = mark_cut_curves(mesh, Rc::make_mut(&mut out.mesh));
+  if !mesh.mesh.vertex_channels.is_empty() {
+    transfer_attrs_by_source(&mesh.mesh, Rc::make_mut(&mut out.mesh), &face_src);
+    // A handle built before the transfer has no lanes for the new channels.
+    out.manifold_handle = Rc::new(crate::ManifoldHandle::new_empty());
+  }
+  Ok(out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn self_union(
+  _mesh: &MeshHandle,
+  _nonzero: bool,
+  _split_seams: bool,
+  _shading_sharp_angle_degrees: f32,
+) -> Result<MeshHandle, ErrorStack> {
+  Err(ErrorStack::new(
+    "self_union is not supported outside of wasm",
   ))
 }
 
