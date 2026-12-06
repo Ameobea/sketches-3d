@@ -341,6 +341,10 @@ pub(crate) fn add_impl(def_ix: usize, lhs: Value, rhs: Value) -> Result<Value, E
       let (v, n) = as_vec_comps(&lhs);
       texture::texture_zip_vec_owned(rhs.into_texture().unwrap(), &v[..n], "+", |a, b| a + b)
     }
+    ADD_PATH_DEF_IX => Ok(apply_path_transform(
+      lhs.as_path().unwrap(),
+      Matrix3::new_translation(rhs.as_vec2().unwrap()),
+    )),
     _ => sdf2d::add(def_ix, &lhs, &rhs),
   }
 }
@@ -382,6 +386,9 @@ fn as_vec_comps(v: &Value) -> ([f32; 4], usize) {
 
 /// Signature indices of the `path, path` overloads of `sub` and of `bit_and` / `bit_or`.
 pub(crate) const SUB_PATH_DEF_IX: usize = 20;
+/// Signature indices of the `path, vec2` overloads of `add` / `sub`.
+const ADD_PATH_DEF_IX: usize = 23;
+const SUB_PATH_VEC2_DEF_IX: usize = 24;
 pub(crate) const BIT_PATH_DEF_IX: usize = 2;
 
 pub(crate) fn sub_impl(
@@ -490,6 +497,10 @@ pub(crate) fn sub_impl(
       texture::texture_zip_vec_owned(rhs.into_texture().unwrap(), &v[..n], "-", |a, b| b - a)
     }
     SUB_PATH_DEF_IX => path_boolean::path_binop(ctx, lhs, rhs, BooleanOp::Difference),
+    SUB_PATH_VEC2_DEF_IX => Ok(apply_path_transform(
+      lhs.as_path().unwrap(),
+      Matrix3::new_translation(&-rhs.as_vec2().unwrap()),
+    )),
     _ => sdf2d::sub(def_ix, &lhs, &rhs),
   }
 }
@@ -612,6 +623,17 @@ pub(crate) fn mul_impl(def_ix: usize, lhs: Value, rhs: Value) -> Result<Value, E
     20 | 22 | 24 => {
       let (v, n) = as_vec_comps(&lhs);
       texture::texture_zip_vec_owned(rhs.into_texture().unwrap(), &v[..n], "*", |a, b| a * b)
+    }
+    // path * num, path * vec2
+    25 | 26 => {
+      let s = match &rhs {
+        Value::Vec2(s) => *s,
+        _ => Vec2::repeat(rhs.as_float().unwrap()),
+      };
+      Ok(apply_path_transform(
+        lhs.as_path().unwrap(),
+        Matrix3::new_nonuniform_scaling(&s),
+      ))
     }
     _ => unimplemented!(),
   }
@@ -9585,7 +9607,21 @@ fn join_impl(
         .consume(ctx)
         .peekable();
 
-      join_meshes(&mut iter)
+      if !matches!(iter.peek(), Some(Ok(Value::Path(_)))) {
+        return join_meshes(&mut iter);
+      }
+      let mut items = Vec::new();
+      for val in iter {
+        match val? {
+          Value::Path(p) => items.push(p),
+          other => {
+            return Err(ErrorStack::new(format!(
+              "Non-path value produced in sequence of paths passed to join: {other:?}"
+            )))
+          }
+        }
+      }
+      Ok(Value::Path(Rc::new(Path::group_items(items, None, ctx)?)))
     }
     1 => {
       let separator = arg_refs[0].resolve(args, kwargs).as_str().unwrap();

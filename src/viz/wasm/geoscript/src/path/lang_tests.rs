@@ -165,10 +165,22 @@ rv = rvp(0.125)
 og = rect(v2(5, 5), 2) | origin_to_geometry | at0
 ev = fill_rule('evenodd', r)
 rl = len(r)
+j = join([r, r + v2(10, 0), path([r, r])])
+jl = len(j)
+oa = (r + v2(5, 1)) | at0
+os = (r - v2(5, 1)) | at0
+om = (r * 2) | at0
+omv = (r * v2(2, 3)) | at0
 "#,
   )
   .unwrap();
   assert!(close(v(&ctx, "t1"), Vec2::new(7., 1.)));
+  assert_eq!(subpath_count(&ctx, "j"), 4);
+  assert!((f(&ctx, "jl") - 4. * f(&ctx, "rl")).abs() < 1e-3);
+  assert!(close(v(&ctx, "oa"), Vec2::new(7., 2.)));
+  assert!(close(v(&ctx, "os"), Vec2::new(-3., 0.)));
+  assert!(close(v(&ctx, "om"), Vec2::new(4., 2.)));
+  assert!(close(v(&ctx, "omv"), Vec2::new(4., 3.)));
   assert!(close(v(&ctx, "t2"), Vec2::new(7., 2.)));
   assert!(close(v(&ctx, "rt"), Vec2::new(-1., 2.)));
   assert!(close(v(&ctx, "s1"), Vec2::new(4., 2.)));

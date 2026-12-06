@@ -2857,11 +2857,11 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
             interned_name: Sym(0),
             valid_types: argtype_flags!(ArgType::Sequence),
             default_value: DefaultValue::Required,
-            description: ""
+            description: "Sequence of meshes, or of 2D paths"
           },
         ],
-        description: "Combines a sequence of meshes into one mesh containing all geometry from the inputs.\n\nThis does NOT perform a boolean union; for that, use the `union` function or the `|` operator to create a union over a sequence of meshes.",
-        return_type: &[ArgType::Mesh],
+        description: "Combines a sequence of meshes into one mesh containing all geometry from the inputs.\n\nThis does NOT perform a boolean union; for that, use the `union` function or the `|` operator to create a union over a sequence of meshes.\n\nA sequence of 2D paths is instead grouped into one path holding all of their subpaths in order, exactly like `path(seq)`.  Overlaps and winding are left as they are; use `path_union` for a true union.",
+        return_type: &[ArgType::Mesh, ArgType::Path],
       },
       FnSignature {
         arg_defs: &[
@@ -4561,6 +4561,26 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
         description: "Shrinks the field's shape by `a`.",
         return_type: &[ArgType::Sdf2d],
       },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "path",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Path),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+          ArgDef {
+            name: "offset",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Vec2),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+        ],
+        description: "Translates the given path by a Vec2 offset",
+        return_type: &[ArgType::Path],
+      },
     ],
   },
   "sub" => FnDef {
@@ -5046,6 +5066,26 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
         ],
         description: "Difference: the shape of `a` with `b` cut out of it.",
         return_type: &[ArgType::Sdf2d],
+      },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "path",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Path),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+          ArgDef {
+            name: "offset",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Vec2),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+        ],
+        description: "Translates the given path by the negation of a Vec2 offset",
+        return_type: &[ArgType::Path],
       },
     ],
   },
@@ -5552,6 +5592,46 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
         ],
         description: "Per-channel `vec4 * texture` (vec length must match the channel count)",
         return_type: &[ArgType::Texture],
+      },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "path",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Path),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+          ArgDef {
+            name: "factor",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Numeric),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+        ],
+        description: "Uniformly scales a path about the origin by a scalar factor",
+        return_type: &[ArgType::Path],
+      },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "path",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Path),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+          ArgDef {
+            name: "factor",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Vec2),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+        ],
+        description: "Scales `path` about the origin by `factor` along each axis. A non-uniform scale converts arcs to cubic Béziers.",
+        return_type: &[ArgType::Path],
       },
     ],
   },
