@@ -516,6 +516,53 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
         description: "Translates a path.",
         return_type: &[ArgType::Path],
       },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "offset",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Vec2),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+          ArgDef {
+            name: "sdf",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sdf2d),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+        ],
+        description: "Moves a field.",
+        return_type: &[ArgType::Sdf2d],
+      },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "x",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Numeric),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+          ArgDef {
+            name: "y",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Numeric),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+          ArgDef {
+            name: "sdf",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sdf2d),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+        ],
+        description: "Moves a field.",
+        return_type: &[ArgType::Sdf2d],
+      },
     ],
   },
   "translate_global" => FnDef {
@@ -964,6 +1011,26 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
         ],
         description: "Rotates a path counter-clockwise about the origin.",
         return_type: &[ArgType::Path],
+      },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "angle",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Numeric),
+            default_value: DefaultValue::Required,
+            description: "Rotation angle in radians."
+          },
+          ArgDef {
+            name: "sdf",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sdf2d),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+        ],
+        description: "Rotates a field about the origin.",
+        return_type: &[ArgType::Sdf2d],
       },
     ],
   },
@@ -1813,6 +1880,26 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
         ],
         description: "Scales a path about the origin. A non-uniform scale converts arcs to cubic Béziers.",
         return_type: &[ArgType::Path],
+      },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "scale",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Numeric, ArgType::Vec2),
+            default_value: DefaultValue::Required,
+            description: "Uniform scale factor. A `vec2` is accepted only when its components have equal magnitude (a mirror)."
+          },
+          ArgDef {
+            name: "sdf",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sdf2d),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+        ],
+        description: "Scales a field about the origin. Only uniform scaling keeps the values true distances, so a non-uniform scale is an error.",
+        return_type: &[ArgType::Sdf2d],
       },
     ],
   },
@@ -2851,7 +2938,7 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
             interned_name: Sym(0),
             valid_types: argtype_flags!(ArgType::Sequence),
             default_value: DefaultValue::Required,
-            description: "Sequence of meshes to union"
+            description: "Sequence of meshes, combined left to right. A sequence of paths or of `sdf2d` fields is accepted too and gives the matching 2D operation."
           },
           ArgDef {
             name: "split_seams",
@@ -2876,7 +2963,116 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
           },
         ],
         description: "Returns the boolean union of a sequence of meshes (`meshes[0] | meshes[1] | ...`)",
-        return_type: &[ArgType::Mesh],
+        return_type: &[ArgType::Mesh, ArgType::Path, ArgType::Sdf2d],
+      },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "a",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sdf2d),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+          ArgDef {
+            name: "b",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sdf2d),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+        ],
+        description: "Union of two fields: inside wherever either is. Same as `min(a, b)`. The result stays an exact `sdf2d`.",
+        return_type: &[ArgType::Sdf2d],
+      },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "a",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Path),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+          ArgDef {
+            name: "b",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Path),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+          ArgDef {
+            name: "fill_rule",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::String, ArgType::Numeric, ArgType::Nil),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Fill rule for the inputs: evenodd, nonzero, positive, negative (or numeric enum 0-3)."
+          },
+          ArgDef {
+            name: "curve_angle_degrees",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Numeric),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Max turning angle (degrees) per segment when flattening curves; defaults to the ambient curve angle."
+          },
+          ArgDef {
+            name: "sample_count",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Int),
+            default_value: DefaultValue::Optional(|| Value::Int(64)),
+            description: "Initial probe density for lazy paths."
+          },
+          ArgDef {
+            name: "engine",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::String, ArgType::Nil),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Boolean engine override; see `path_union`."
+          },
+        ],
+        description: "Union of two 2D paths; identical to `path_union(a, b)`.",
+        return_type: &[ArgType::Path],
+      },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "paths",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sequence),
+            default_value: DefaultValue::Required,
+            description: "Sequence of paths, combined left to right."
+          },
+          ArgDef {
+            name: "fill_rule",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::String, ArgType::Numeric, ArgType::Nil),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Fill rule for the inputs: evenodd, nonzero, positive, negative (or numeric enum 0-3)."
+          },
+          ArgDef {
+            name: "curve_angle_degrees",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Numeric),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Max turning angle (degrees) per segment when flattening curves; defaults to the ambient curve angle."
+          },
+          ArgDef {
+            name: "sample_count",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Int),
+            default_value: DefaultValue::Optional(|| Value::Int(64)),
+            description: "Initial probe density for lazy paths."
+          },
+          ArgDef {
+            name: "engine",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::String, ArgType::Nil),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Boolean engine override; see `path_union`."
+          },
+        ],
+        description: "Union of a sequence of 2D paths; identical to `path_union(paths)`. The plain `union(sequence)` form also accepts paths or fields and picks the operation from the items; this signature is the one reached when a path option is passed.",
+        return_type: &[ArgType::Path],
       },
     ],
   },
@@ -2932,7 +3128,7 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
             interned_name: Sym(0),
             valid_types: argtype_flags!(ArgType::Sequence),
             default_value: DefaultValue::Required,
-            description: "Sequence of meshes to subtract in order"
+            description: "Sequence of meshes, combined left to right. A sequence of paths or of `sdf2d` fields is accepted too and gives the matching 2D operation."
           },
           ArgDef {
             name: "split_seams",
@@ -2957,7 +3153,116 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
           },
         ],
         description: "Returns the boolean difference of a sequence of meshes (`meshes[0] - meshes[1] - ...`)",
-        return_type: &[ArgType::Mesh],
+        return_type: &[ArgType::Mesh, ArgType::Path, ArgType::Sdf2d],
+      },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "a",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sdf2d),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+          ArgDef {
+            name: "b",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sdf2d),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+        ],
+        description: "Difference of two fields: `a` with `b` cut out of it. Same as `a - b`. The result stays an exact `sdf2d`.",
+        return_type: &[ArgType::Sdf2d],
+      },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "a",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Path),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+          ArgDef {
+            name: "b",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Path),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+          ArgDef {
+            name: "fill_rule",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::String, ArgType::Numeric, ArgType::Nil),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Fill rule for the inputs: evenodd, nonzero, positive, negative (or numeric enum 0-3)."
+          },
+          ArgDef {
+            name: "curve_angle_degrees",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Numeric),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Max turning angle (degrees) per segment when flattening curves; defaults to the ambient curve angle."
+          },
+          ArgDef {
+            name: "sample_count",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Int),
+            default_value: DefaultValue::Optional(|| Value::Int(64)),
+            description: "Initial probe density for lazy paths."
+          },
+          ArgDef {
+            name: "engine",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::String, ArgType::Nil),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Boolean engine override; see `path_difference`."
+          },
+        ],
+        description: "Difference of two 2D paths; identical to `path_difference(a, b)`.",
+        return_type: &[ArgType::Path],
+      },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "paths",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sequence),
+            default_value: DefaultValue::Required,
+            description: "Sequence of paths, combined left to right."
+          },
+          ArgDef {
+            name: "fill_rule",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::String, ArgType::Numeric, ArgType::Nil),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Fill rule for the inputs: evenodd, nonzero, positive, negative (or numeric enum 0-3)."
+          },
+          ArgDef {
+            name: "curve_angle_degrees",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Numeric),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Max turning angle (degrees) per segment when flattening curves; defaults to the ambient curve angle."
+          },
+          ArgDef {
+            name: "sample_count",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Int),
+            default_value: DefaultValue::Optional(|| Value::Int(64)),
+            description: "Initial probe density for lazy paths."
+          },
+          ArgDef {
+            name: "engine",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::String, ArgType::Nil),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Boolean engine override; see `path_difference`."
+          },
+        ],
+        description: "Difference of a sequence of 2D paths; identical to `path_difference(paths)`. The plain `difference(sequence)` form also accepts paths or fields and picks the operation from the items; this signature is the one reached when a path option is passed.",
+        return_type: &[ArgType::Path],
       },
     ],
   },
@@ -3013,7 +3318,7 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
             interned_name: Sym(0),
             valid_types: argtype_flags!(ArgType::Sequence),
             default_value: DefaultValue::Required,
-            description: "Sequence of meshes to intersect"
+            description: "Sequence of meshes, combined left to right. A sequence of paths or of `sdf2d` fields is accepted too and gives the matching 2D operation."
           },
           ArgDef {
             name: "split_seams",
@@ -3038,7 +3343,116 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
           },
         ],
         description: "Returns the boolean intersection of a sequence of meshes (`meshes[0] & meshes[1] & ...`)",
-        return_type: &[ArgType::Mesh],
+        return_type: &[ArgType::Mesh, ArgType::Path, ArgType::Sdf2d],
+      },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "a",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sdf2d),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+          ArgDef {
+            name: "b",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sdf2d),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+        ],
+        description: "Intersection of two fields: inside only where both are. Same as `max(a, b)`. The result stays an exact `sdf2d`.",
+        return_type: &[ArgType::Sdf2d],
+      },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "a",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Path),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+          ArgDef {
+            name: "b",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Path),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+          ArgDef {
+            name: "fill_rule",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::String, ArgType::Numeric, ArgType::Nil),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Fill rule for the inputs: evenodd, nonzero, positive, negative (or numeric enum 0-3)."
+          },
+          ArgDef {
+            name: "curve_angle_degrees",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Numeric),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Max turning angle (degrees) per segment when flattening curves; defaults to the ambient curve angle."
+          },
+          ArgDef {
+            name: "sample_count",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Int),
+            default_value: DefaultValue::Optional(|| Value::Int(64)),
+            description: "Initial probe density for lazy paths."
+          },
+          ArgDef {
+            name: "engine",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::String, ArgType::Nil),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Boolean engine override; see `path_intersect`."
+          },
+        ],
+        description: "Intersection of two 2D paths; identical to `path_intersect(a, b)`.",
+        return_type: &[ArgType::Path],
+      },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "paths",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sequence),
+            default_value: DefaultValue::Required,
+            description: "Sequence of paths, combined left to right."
+          },
+          ArgDef {
+            name: "fill_rule",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::String, ArgType::Numeric, ArgType::Nil),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Fill rule for the inputs: evenodd, nonzero, positive, negative (or numeric enum 0-3)."
+          },
+          ArgDef {
+            name: "curve_angle_degrees",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Numeric),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Max turning angle (degrees) per segment when flattening curves; defaults to the ambient curve angle."
+          },
+          ArgDef {
+            name: "sample_count",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Int),
+            default_value: DefaultValue::Optional(|| Value::Int(64)),
+            description: "Initial probe density for lazy paths."
+          },
+          ArgDef {
+            name: "engine",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::String, ArgType::Nil),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Boolean engine override; see `path_intersect`."
+          },
+        ],
+        description: "Intersection of a sequence of 2D paths; identical to `path_intersect(paths)`. The plain `intersect(sequence)` form also accepts paths or fields and picks the operation from the items; this signature is the one reached when a path option is passed.",
+        return_type: &[ArgType::Path],
       },
     ],
   },
@@ -3325,6 +3739,19 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
         ],
         description: "Negates every channel of a texture",
         return_type: &[ArgType::Texture],
+      },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "value",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sdf2d),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+        ],
+        description: "Complement of a field: inside and outside swap.",
+        return_type: &[ArgType::Sdf2d],
       },
     ],
   },
@@ -4094,6 +4521,46 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
         description: "Per-channel `vec4 + texture` (vec length must match the channel count)",
         return_type: &[ArgType::Texture],
       },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "a",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sdf2d),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+          ArgDef {
+            name: "b",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Numeric),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+        ],
+        description: "Shrinks the field's shape by `b` (insets its outline with rounded inner corners).",
+        return_type: &[ArgType::Sdf2d],
+      },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "a",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Numeric),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+          ArgDef {
+            name: "b",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sdf2d),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+        ],
+        description: "Shrinks the field's shape by `a`.",
+        return_type: &[ArgType::Sdf2d],
+      },
     ],
   },
   "sub" => FnDef {
@@ -4519,6 +4986,66 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
         ],
         description: "Returns the boolean difference of two 2D paths (`a - b`).  Equivalent to `path_difference(a, b)` with default options.",
         return_type: &[ArgType::Path],
+      },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "a",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sdf2d),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+          ArgDef {
+            name: "b",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Numeric),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+        ],
+        description: "Grows the field's shape by `b` (offsets its outline outward with rounded corners).",
+        return_type: &[ArgType::Sdf2d],
+      },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "a",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Numeric),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+          ArgDef {
+            name: "b",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sdf2d),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+        ],
+        description: "Complement of the field grown by `a`.",
+        return_type: &[ArgType::Sdf2d],
+      },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "a",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sdf2d),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+          ArgDef {
+            name: "b",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sdf2d),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+        ],
+        description: "Difference: the shape of `a` with `b` cut out of it.",
+        return_type: &[ArgType::Sdf2d],
       },
     ],
   },
@@ -5684,6 +6211,26 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
         description: "Returns the element of the sequence with the largest key, or `nil` if the sequence is empty.  The first of several equal-key elements wins.",
         return_type: &[ArgType::Any],
       },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "a",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sdf2d),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+          ArgDef {
+            name: "b",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sdf2d),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+        ],
+        description: "Intersection: inside only where both fields are.",
+        return_type: &[ArgType::Sdf2d],
+      },
     ],
   },
   "min" => FnDef {
@@ -5869,6 +6416,26 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
         ],
         description: "Returns the element of the sequence with the smallest key, or `nil` if the sequence is empty.  The first of several equal-key elements wins.",
         return_type: &[ArgType::Any],
+      },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "a",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sdf2d),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+          ArgDef {
+            name: "b",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sdf2d),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+        ],
+        description: "Union: inside wherever either field is.",
+        return_type: &[ArgType::Sdf2d],
       },
     ],
   },
@@ -6258,6 +6825,26 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
         description: "Returns the boolean intersection of two 2D paths (`a & b`).  Equivalent to `path_intersect(a, b)` with default options.",
         return_type: &[ArgType::Path],
       },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "a",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sdf2d),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+          ArgDef {
+            name: "b",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sdf2d),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+        ],
+        description: "Intersection of two fields (`a & b`).",
+        return_type: &[ArgType::Sdf2d],
+      },
     ],
   },
   "bit_or" => FnDef {
@@ -6323,6 +6910,26 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
         ],
         description: "Returns the boolean union of two 2D paths (`a | b`).  Equivalent to `path_union(a, b)` with default options.",
         return_type: &[ArgType::Path],
+      },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "a",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sdf2d),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+          ArgDef {
+            name: "b",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sdf2d),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+        ],
+        description: "Union of two fields (`a | b`).",
+        return_type: &[ArgType::Sdf2d],
       },
     ],
   },
@@ -9155,6 +9762,33 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
         ],
         description: "Texture lerp with constants mixed in: each operand is a texture (matching dims; 1-channel broadcasts) or a constant (a vecN sets N channels, a number broadcasts) — `lerp(mask, 0.85, 0.6)` maps a mask to a roughness range, `lerp(mask, albedo, vec3(0.2, 0.36, 0.12))` tints toward a color, `lerp(0.3, tex, vec3(1.))` fades toward white.",
         return_type: &[ArgType::Texture],
+      },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "t",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Numeric),
+            default_value: DefaultValue::Required,
+            description: "Blend factor, clamped to [0, 1]. 0 gives `a`, 1 gives `b`."
+          },
+          ArgDef {
+            name: "a",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sdf2d),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+          ArgDef {
+            name: "b",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sdf2d),
+            default_value: DefaultValue::Required,
+            description: ""
+          },
+        ],
+        description: "Blends one shape into another by interpolating their distance fields. Unlike `lerp_paths` it never produces a self-intersecting outline and does not depend on where the paths start; features retract and grow instead of sliding. The shapes must overlap, and at particular `t` values the blend can split into several pieces or change abruptly.",
+        return_type: &[ArgType::Sdf2d],
       },
     ],
   },
@@ -13927,6 +14561,33 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
         description: "Signed distance from `pos` to the surface of `mesh`: negative inside, positive outside, zero on the surface.  Turns any mesh into a spatial field, so regions of another mesh can be selected by modeling them — `set_attr(\"t\", |p| 1 - smoothstep(0, 0.3, sdf(band, p)))` is 1 inside `band`, fading to 0 over 0.3 units outside it; combine fields with `min` (union) / `max` (intersection) / `-sdf` (complement), and pair with `set_attr(refine=)` so a hard edge crossing a big triangle still resolves.  Each call is one BVH closest-point query plus (when signed) three ray casts.",
         return_type: &[ArgType::Float],
       },
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "path",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Path),
+            default_value: DefaultValue::Required,
+            description: "Path to measure against. Curves are flattened first; lazy paths are discretized."
+          },
+          ArgDef {
+            name: "fill_rule",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::String, ArgType::Numeric, ArgType::Nil),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Which regions count as inside: evenodd, nonzero, positive, negative (or numeric enum 0-3). Defaults to the path's own fill rule, else `nonzero`."
+          },
+          ArgDef {
+            name: "curve_angle_degrees",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Numeric, ArgType::Nil),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Max turning angle (degrees) per segment when flattening curves; defaults to the ambient curve angle."
+          },
+        ],
+        description: "Signed distance field of a 2D path as an `sdf2d`: a function of position that is negative inside the path's filled area, positive outside, and zero on its outline. Open subpaths have no inside, so they contribute plain (unsigned) distance; subtract a radius to give them a thickness (`sdf(p) - 0.1` is a round-capped stroke).\n\nAn `sdf2d` is called like a function, `f(v2(x, y))`, and can be passed anywhere a `|p: vec2|: float` function is expected. Fields combine without losing exactness: `min(a, b)` / `union(a, b)`, `max(a, b)` / `intersect(a, b)`, `a - b` / `difference(a, b)`, `-f` (complement), `f - r` / `f + r` (grow / shrink by `r`), `lerp(t, a, b)` (blend one shape into another), and `translate` / `rot` / `scale`. `sdf_to_path` turns the result back into a path with sharp corners intact.\n\nWriting `|p| min(a(p), b(p))` instead gives an ordinary function: usable for textures or masks, but it can no longer be turned back into a path.",
+        return_type: &[ArgType::Sdf2d],
+      },
     ],
   },
   "bake_texture" => FnDef {
@@ -14967,6 +15628,65 @@ pub(crate) static mut FN_SIGNATURE_DEFS: phf::Map<&'static str, FnDef> = phf::ph
         description: "Interpolates between two paths, returning a new path. At each `t`, the output point is `lerp(path_a(t), path_b(t), mix)`. Critical points from both input paths are merged to preserve sharp features during interpolation. Multi-subpath inputs are lerped pairwise, subpath by subpath, into a group; their subpath counts must match.",
         return_type: &[ArgType::Path],
       }
+    ]
+  },
+  "align_start" => FnDef {
+    module: "path",
+    examples: &[],
+    signatures: &[
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "reference",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Path),
+            default_value: DefaultValue::Required,
+            description: "Path to align against. Only sampled; it is not modified."
+          },
+          ArgDef {
+            name: "path",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Path),
+            default_value: DefaultValue::Required,
+            description: "Closed path whose start point is moved. Open subpaths are returned unchanged."
+          },
+        ],
+        description: "Returns `path` with its start point (`t = 0`) moved to wherever it best lines up with `reference`: the cyclic shift minimizing the squared distance between `path(t)` and `reference(t)`. The shape is unchanged; only its parameterization moves.\n\nUse it before `lerp_paths`, which pairs points at equal `t`: two closed paths that start at unrelated points (a `circle` vs. the output of `offset_path` or a boolean) otherwise fold over themselves partway through the blend. For a chain of keyframes align each to the previous one (`b = b | align_start(a)`, `c = c | align_start(b)`) so every pair agrees on where `b` starts.\n\nThe new start snaps to a nearby corner (critical point) when there is one; otherwise one segment is split there and the new joint is not a critical point. Concrete paths keep their exact segments; lazy paths get a `t`-offset wrapper. Paths are compared as placed, so winding direction matters: `reverse` one first if they wind opposite ways. Multi-subpath inputs are aligned pairwise and their subpath counts must match.",
+        return_type: &[ArgType::Path],
+      }
+    ]
+  },
+  "sdf_to_path" => FnDef {
+    module: "path",
+    examples: &[],
+    signatures: &[
+      FnSignature {
+        arg_defs: &[
+          ArgDef {
+            name: "sdf",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Sdf2d),
+            default_value: DefaultValue::Required,
+            description: "Field whose outline to extract."
+          },
+          ArgDef {
+            name: "crease_angle_degrees",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Numeric),
+            default_value: DefaultValue::Optional(|| Value::Float(8.)),
+            description: "Turns sharper than this become corners (critical points) of the result; gentler ones are treated as smooth."
+          },
+          ArgDef {
+            name: "curve_angle_degrees",
+            interned_name: Sym(0),
+            valid_types: argtype_flags!(ArgType::Numeric, ArgType::Nil),
+            default_value: DefaultValue::Optional(|| Value::Nil),
+            description: "Max turning angle (degrees) per segment along smooth stretches; defaults to the ambient curve angle."
+          },
+        ],
+        description: "Outline of an `sdf2d` as a path: the curve where the field is zero. The outline is followed directly rather than sampled on a grid, so corners land exactly where they are and become critical points.\n\nThe result has one closed subpath per loop, largest first, outer boundaries counter-clockwise and holes clockwise; use `subpaths` to pick one. Each loop starts at an arbitrary point, so pipe through `align_start` when several results need consistent start points (e.g. one per ring of a `rail_sweep`).\n\nErrors when there is no outline (the field is never negative), when the inside is unbounded (a bare complement), or when the outline touches itself, which happens at the exact value where a shape splits in two or merges.",
+        return_type: &[ArgType::Path],
+      },
     ]
   },
   "catmull_rom" => FnDef {

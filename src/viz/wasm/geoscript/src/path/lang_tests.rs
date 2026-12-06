@@ -347,3 +347,54 @@ p1 = m(0.75)
   .unwrap_err();
   assert!(format!("{err}").contains("subpath counts differ"), "{err}");
 }
+
+#[test]
+fn align_start_reseats_closed_paths() {
+  let ctx = parse_and_eval_program(
+    r#"
+a = rect(v2(0), 2)
+b = polygon([v2(-1, -1), v2(1, -1), v2(1, 1), v2(-1, 1)])
+c = b | align_start(a)
+corner = c(0)
+corner_segs = len(path_segments(c))
+blend_len = len(discretize_path(lerp_paths(a, c, 0.5)))
+folded_len = len(discretize_path(lerp_paths(a, b, 0.5)))
+
+mid_ref = polygon([v2(1, 0), v2(1, 1), v2(-1, 1), v2(-1, -1), v2(1, -1)])
+m = a | align_start(mid_ref)
+mid = m(0)
+mid_segs = len(path_segments(m))
+mid_crit = len(critical_points(m))
+mid_len = len(m)
+
+lazy = lerp_paths(b, b, 0.5) | align_start(a)
+lazy_start = lazy(0)
+lazy_end = lazy(1)
+lazy_crit = critical_points(lazy)
+lazy_first = lazy_crit[0]
+lazy_segs = len(path_segments(discretize_path(lazy)))
+
+same = circle(v2(0), 1) | align_start(circle(v2(0), 1))
+same_start = same(0)
+"#,
+  )
+  .unwrap();
+  assert!(close(v(&ctx, "corner"), Vec2::new(1., 1.)));
+  assert_eq!(ctx.get_global("corner_segs").unwrap().as_int().unwrap(), 4);
+  assert!((f(&ctx, "blend_len") - 8.).abs() < 1e-3);
+  assert!(f(&ctx, "folded_len") < 1e-3);
+  assert!(close(v(&ctx, "mid"), Vec2::new(1., 0.)));
+  assert_eq!(ctx.get_global("mid_segs").unwrap().as_int().unwrap(), 5);
+  assert_eq!(ctx.get_global("mid_crit").unwrap().as_int().unwrap(), 4);
+  assert!((f(&ctx, "mid_len") - 8.).abs() < 1e-4);
+  assert!(close(v(&ctx, "lazy_start"), Vec2::new(1., 1.)));
+  assert!(close(v(&ctx, "lazy_end"), Vec2::new(1., 1.)));
+  assert_eq!(f(&ctx, "lazy_first"), 0.);
+  assert_eq!(ctx.get_global("lazy_segs").unwrap().as_int().unwrap(), 4);
+  assert!(close(v(&ctx, "same_start"), Vec2::new(1., 0.)));
+  let err = parse_and_eval_program(
+    "align_start(path([circle(v2(0), 1), circle(v2(5, 0), 1)]), circle(v2(0), 2))",
+  )
+  .unwrap_err();
+  assert!(format!("{err}").contains("subpath counts differ"), "{err}");
+}

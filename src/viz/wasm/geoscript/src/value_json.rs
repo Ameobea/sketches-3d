@@ -175,6 +175,11 @@ fn write_value(out: &mut String, ctx: &EvalCtx, val: &Value, sample_count: usize
       write_json_string(out, &mat.id());
       out.push('}');
     }
+    Value::Sdf2d(sdf) => {
+      out.push_str("{\"t\":\"sdf2d\",\"v\":");
+      write_json_string(out, &format!("{sdf:?}"));
+      out.push('}');
+    }
     Value::Sampler(sampler) => {
       out.push_str("{\"t\":\"sampler\",\"handle\":");
       write_json_string(out, &sampler.handle());

@@ -69,6 +69,7 @@ impl FromStr for ArgType {
       "light" => Ok(ArgType::Light),
       "path" => Ok(ArgType::Path),
       "sampler" => Ok(ArgType::Sampler),
+      "sdf2d" | "sdf2" => Ok(ArgType::Sdf2d),
       _ => Err(format!("Unknown type name: {s}")),
     }
   }
@@ -97,6 +98,8 @@ impl ArgType {
       (ArgType::Light, Value::Light(_)) => Ok(()),
       (ArgType::Path, Value::Path(_)) => Ok(()),
       (ArgType::Sampler, Value::Sampler(_)) => Ok(()),
+      (ArgType::Sdf2d, Value::Sdf2d(_)) => Ok(()),
+      (ArgType::Callable, Value::Path(_) | Value::Sdf2d(_)) => Ok(()),
       _ => Err(ErrorStack::new(format!(
         "Value {val:?} does not match type {self:?}"
       ))),
@@ -909,7 +912,14 @@ impl BinOp {
     match *self {
       BinOp::Pipeline => {
         // eval as a pipeline operator if the rhs is a callable
-        if let Some(callable) = rhs.as_callable() {
+        // `t | path` and `p | field` are calls; path | path and field | field stay unions
+        let callee = match (&lhs, &rhs) {
+          (_, Value::Callable(callable)) => Some(callable),
+          (Value::Int(_) | Value::Float(_), Value::Path(path)) => Some(path.as_callable()),
+          (Value::Vec2(_), Value::Sdf2d(sdf)) => Some(sdf.as_callable()),
+          _ => None,
+        };
+        if let Some(callable) = callee {
           return ctx
             .invoke_callable(callable, &[lhs], EMPTY_KWARGS)
             .map_err(|err| err.wrap("Error invoking callable in pipeline"));

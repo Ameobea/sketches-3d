@@ -1176,6 +1176,7 @@ fn hash_value(value: &Value, hasher: &mut SipHasher, uses: &mut Uses) -> Option<
     }
     Value::Material(material) => material.hash(hasher),
     Value::Sampler(sampler) => sampler.hash(hasher),
+    Value::Sdf2d(sdf) => sdf.content_hash(hasher),
     Value::Light(light) => {
       (light.as_ref() as *const _ as usize).hash(hasher);
     }
@@ -1944,7 +1945,7 @@ fn fold_constants<'a>(
               Value::Callable(callable) => {
                 *target = FunctionCallTarget::Literal(callable.clone());
               }
-              Value::Path(_) => (),
+              Value::Path(_) | Value::Sdf2d(_) => (),
               other => {
                 let (line, col) = ctx.resolve_loc(*loc);
                 return ctx.with_resolved_sym(*name, |name| {
@@ -2081,6 +2082,12 @@ fn fold_constants<'a>(
                 })?,
                 Value::Path(path) => {
                   Some(ctx.call_path(path, &arg_vals, &kwarg_vals).map_err(|err| {
+                    let (line, col) = ctx.resolve_loc(*loc);
+                    err.with_loc(line, col)
+                  })?)
+                }
+                Value::Sdf2d(sdf) => {
+                  Some(ctx.call_sdf2d(sdf, &arg_vals, &kwarg_vals).map_err(|err| {
                     let (line, col) = ctx.resolve_loc(*loc);
                     err.with_loc(line, col)
                   })?)

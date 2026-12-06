@@ -218,22 +218,30 @@ fn resolve_builtin(
   let mut possible_partial = false;
   let mut proven_complete = false;
   let mut matched_signature = None;
-  for (ix, sig) in sigs.iter().enumerate() {
-    let Some(binding) = bind_signature(
+  let bind = |sig, flags: fn(u32) -> u32| {
+    bind_signature(
       sig,
       args.len(),
-      |ix| args[ix].possible_type_flags(),
+      |ix| flags(args[ix].possible_type_flags()),
       kwargs.iter().map(|(name, _)| *name),
       |name| {
         kwargs
           .iter()
           .find(|(key, _)| *key == name)
-          .map(|(_, ty)| ty.possible_type_flags())
+          .map(|(_, ty)| flags(ty.possible_type_flags()))
       },
       allow_excess,
       true,
       |_, _| {},
-    ) else {
+    )
+  };
+  let flags: fn(u32) -> u32 = if sigs.iter().all(|sig| bind(sig, |f| f).is_none()) {
+    crate::as_fn_flags
+  } else {
+    |f| f
+  };
+  for (ix, sig) in sigs.iter().enumerate() {
+    let Some(binding) = bind(sig, flags) else {
       continue;
     };
     if binding.partial {
@@ -353,8 +361,29 @@ pub fn resolve_call(
         CallResolution::invalid("paths take exactly one numeric argument `t`".to_owned())
       }
     }
+    AbstractType::Concrete(ArgType::Sdf2d) => {
+      let arg = match (args, kwargs) {
+        ([arg], []) => Some(arg),
+        ([], [(name, arg)])
+          if ctx
+            .interned_symbols
+            .with_resolved(*name, |name| name == "p")
+            == Some(true) =>
+        {
+          Some(arg)
+        }
+        _ => None,
+      };
+      if arg.is_some_and(|ty| ty.possible_type_flags() & ArgType::Vec2.as_bitflags() != 0) {
+        CallResolution::inferred(AbstractType::Concrete(ArgType::Float))
+      } else {
+        CallResolution::invalid("an sdf2d takes exactly one `vec2` argument `p`".to_owned())
+      }
+    }
     _ if target.possible_type_flags()
-      & (ArgType::Callable.as_bitflags() | ArgType::Path.as_bitflags())
+      & (ArgType::Callable.as_bitflags()
+        | ArgType::Path.as_bitflags()
+        | ArgType::Sdf2d.as_bitflags())
       != 0 =>
     {
       CallResolution::inferred(AbstractType::Unknown)
@@ -375,6 +404,20 @@ pub fn resolve_pipeline(ctx: &EvalCtx, lhs: &AbstractType, rhs: &AbstractType) -
     | AbstractType::OpaqueCallable(_) => resolve_call(ctx, rhs, std::slice::from_ref(lhs), &[]),
     _ if rhs.possible_type_flags() & ArgType::Callable.as_bitflags() != 0 => {
       CallResolution::inferred(AbstractType::Unknown)
+    }
+    // piping its argument into a path or field calls it; anything else is the `|` operator
+    AbstractType::Concrete(ty @ (ArgType::Path | ArgType::Sdf2d))
+      if lhs.possible_type_flags() & ty.as_bitflags() == 0 =>
+    {
+      let arg = match ty {
+        ArgType::Path => ArgType::Numeric,
+        _ => ArgType::Vec2,
+      };
+      if lhs.possible_type_flags() & !arg.as_bitflags() == 0 {
+        resolve_call(ctx, rhs, std::slice::from_ref(lhs), &[])
+      } else {
+        CallResolution::inferred(AbstractType::Unknown)
+      }
     }
     _ => resolve_builtin(
       &AbstractType::Builtin("bit_or".to_owned()),

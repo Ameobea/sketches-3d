@@ -1,0 +1,252 @@
+use crate::{parse_and_eval_program, EvalCtx, Vec2};
+
+fn f(ctx: &EvalCtx, name: &str) -> f32 {
+  ctx.get_global(name).unwrap().as_float().unwrap()
+}
+
+fn i(ctx: &EvalCtx, name: &str) -> i64 {
+  ctx.get_global(name).unwrap().as_int().unwrap()
+}
+
+#[test]
+fn field_values_and_ops() {
+  let ctx = parse_and_eval_program(
+    r#"
+sq = sdf(rect(v2(0), 2))
+inside = sq(v2(0))
+edge = sq(v2(1, 0.3))
+outside = sq(p=v2(3, 0))
+corner = sq(v2(2, 2))
+grown_f = sq - 0.5
+grown = grown_f(v2(3, 0))
+shrunk_f = sq + 0.25
+shrunk = shrunk_f(v2(0))
+comp_f = -sq
+comp = comp_f(v2(0))
+moved_f = sq | translate(5, 0)
+moved = moved_f(v2(5, 0))
+turned_f = sq | rot(pi / 4)
+turned = turned_f(v2(1.2, 0))
+big_f = sq | scale(3)
+big = big_f(v2(0))
+c = sdf(circle(v2(1, 0), 1))
+u_f = min(sq, c)
+u = u_f(v2(1.9, 0))
+n_f = max(sq, c)
+n = n_f(v2(-0.5, 0))
+d_f = sq - c
+d = d_f(v2(0.5, 0))
+blend_f = lerp(0.25, sq, c)
+blend = blend_f(v2(0))
+stroke = sdf(polyline([v2(0), v2(4, 0)]))
+stroke_d = stroke(v2(2, 1))
+vals = [v2(0), v2(3, 0)] -> sq
+mapped = vals | reduce(add)
+"#,
+  )
+  .unwrap();
+  let close = |name: &str, want: f32| {
+    let got = f(&ctx, name);
+    assert!((got - want).abs() < 1e-4, "{name}: {got} vs {want}");
+  };
+  close("inside", -1.);
+  close("edge", 0.);
+  close("outside", 2.);
+  close("corner", 2f32.sqrt());
+  close("grown", 1.5);
+  close("shrunk", -0.75);
+  close("comp", 1.);
+  close("moved", -1.);
+  close("turned", (1.2 - 2f32.sqrt()) / 2f32.sqrt());
+  close("big", -3.);
+  close("u", -0.1);
+  close("n", 0.5);
+  close("d", 0.5);
+  close("blend", -0.75);
+  close("stroke_d", 1.);
+  close("mapped", 1.);
+  let err = parse_and_eval_program("sdf(rect(v2(0), 2)) | scale(v2(1, 2))").unwrap_err();
+  assert!(format!("{err}").contains("uniformly scaled"), "{err}");
+}
+
+#[test]
+fn outline_round_trip_and_blend() {
+  let ctx = parse_and_eval_program(
+    r#"
+sq = rect(v2(0), 2)
+back = sdf(sq) | sdf_to_path
+back_len = len(back)
+back_corners = len(critical_points(back))
+back_loops = len(subpaths(back))
+
+grown = sdf(sq) - 0.5 | sdf2path
+grown_len = len(grown)
+grown_corners = len(critical_points(grown))
+
+a = sdf(rect(v2(0), v2(6, 2)))
+b = sdf(circle(v2(0), 2), curve_angle_degrees=6)
+mid = lerp(0.5, a, b) | sdf_to_path
+mid_loops = len(subpaths(mid))
+mid_corners = len(critical_points(mid))
+mid_f = lerp(0.5, a, b)
+worst = path_segments(discretize_path(mid)) -> (|s| abs(mid_f(s.start))) | reduce(max)
+
+ring = sdf(circle(v2(0), 2), curve_angle_degrees=6) - sdf(circle(v2(0), 1), curve_angle_degrees=6) | sdf_to_path
+ring_loops = len(subpaths(ring))
+ring_outer = len(subpaths(ring)[0])
+ring_inner = len(subpaths(ring)[1])
+
+two = min(sdf(rect(v2(-3, 0), 1)), sdf(rect(v2(3, 0), 1))) | sdf_to_path
+two_loops = len(subpaths(two))
+
+stroke = sdf(polyline([v2(0), v2(4, 0)])) - 0.5 | sdf_to_path
+stroke_len = len(stroke)
+"#,
+  )
+  .unwrap();
+  let near = |name: &str, want: f32, tol: f32| {
+    let got = f(&ctx, name);
+    assert!((got - want).abs() < tol, "{name}: {got} vs {want}");
+  };
+  near("back_len", 8., 1e-3);
+  assert_eq!(i(&ctx, "back_loops"), 1);
+  assert!(i(&ctx, "back_corners") >= 4);
+  near("grown_len", 8. + std::f32::consts::PI, 2e-2);
+  assert_eq!(i(&ctx, "grown_corners"), 0);
+  assert_eq!(i(&ctx, "mid_loops"), 1);
+  assert!(i(&ctx, "mid_corners") >= 4);
+  assert!(f(&ctx, "worst") < 1e-4);
+  assert_eq!(i(&ctx, "ring_loops"), 2);
+  near("ring_outer", 4. * std::f32::consts::PI, 5e-2);
+  near("ring_inner", 2. * std::f32::consts::PI, 5e-2);
+  assert_eq!(i(&ctx, "two_loops"), 2);
+  near("stroke_len", 8. + std::f32::consts::PI, 2e-2);
+
+  for (src, want) in [
+    (
+      "sdf(polyline([v2(0), v2(4, 0)])) | sdf_to_path",
+      "never negative",
+    ),
+    ("-sdf(rect(v2(0), 2)) | sdf_to_path", "unbounded"),
+    (
+      "lerp(0.5, sdf(rect(v2(0), 2)), sdf(rect(v2(2, 0), 2))) | sdf_to_path",
+      "exactly zero over a whole region",
+    ),
+    (
+      "min(sdf(rect(v2(-1, -1), 2) | rot(pi / 4)), sdf(rect(v2(1, 1), 2) | rot(pi / 4))) | \
+       sdf_to_path",
+      "touches itself",
+    ),
+  ] {
+    let err = parse_and_eval_program(src).unwrap_err();
+    assert!(format!("{err}").contains(want), "{src}: {err}");
+  }
+}
+
+#[test]
+fn booleans_operators_and_callable_coercion() {
+  let ctx = parse_and_eval_program(
+    r#"
+a = sdf(circle(v2(-0.5, 0), 1))
+b = sdf(circle(v2(0.5, 0), 1))
+p = v2(0.9, 0)
+u1 = union(a, b)
+u2 = a | b
+u3 = union([a, b])
+n1 = intersect(a, b)
+n2 = a & b
+d1 = difference(a, b)
+d2 = difference([a, b])
+u = [u1(p), u2(p), u3(p)]
+n = [n1(p), n2(p)]
+d = [d1(p), d2(p)]
+
+typed = |f: fn, x: v2| f(x)
+via_closure = typed(a, v2(-0.5, 0))
+field_arg = |f: sdf2| f(v2(-0.5, 0))
+via_alias = field_arg(a)
+path_fn = [0, 0.5] -> circle(v2(0), 2) | collect
+path_x = path_fn[1]
+piped = p | u1
+piped_dyn = [p] -> (|q| q | u1) | reduce(add)
+piped_path = 0.5 | circle(v2(0), 2)
+piped_expr = p | (a - 0.5)
+"#,
+  )
+  .unwrap();
+  let seq = |name: &str| -> Vec<f32> {
+    let val = ctx.get_global(name).unwrap();
+    val
+      .as_sequence()
+      .unwrap()
+      .consume(&ctx)
+      .map(|v| v.unwrap().as_float().unwrap())
+      .collect()
+  };
+  for (name, want) in [("u", -0.6), ("n", 0.4), ("d", 0.6)] {
+    for got in seq(name) {
+      assert!((got - want).abs() < 1e-3, "{name}: {got} vs {want}");
+    }
+  }
+  assert!((f(&ctx, "via_closure") + 1.).abs() < 1e-3);
+  assert!((f(&ctx, "via_alias") + 1.).abs() < 1e-3);
+  assert!((f(&ctx, "piped") + 0.6).abs() < 1e-3);
+  assert!((f(&ctx, "piped_dyn") + 0.6).abs() < 1e-3);
+  assert!((f(&ctx, "piped_expr") + 0.1).abs() < 1e-3);
+  let piped = ctx.get_global("piped_path").unwrap();
+  assert!((piped.as_vec2().unwrap() - Vec2::new(-2., 0.)).norm() < 1e-3);
+  let x = ctx.get_global("path_x").unwrap();
+  assert!((x.as_vec2().unwrap() - Vec2::new(-2., 0.)).norm() < 1e-3);
+
+  for (src, want) in [
+    // reaches the builtin as a real callable, which then rejects the vec3 position
+    (
+      "box(2) | set_attr(\"m\", sdf(rect(v2(0), 1)))",
+      "an sdf2d takes exactly one `vec2`",
+    ),
+    (
+      "union([sdf(circle(v2(0), 1)), circle(v2(0), 1)])",
+      "same kind",
+    ),
+    (
+      "union([sdf(circle(v2(0), 1))], split_seams=true)",
+      "only apply to mesh",
+    ),
+    ("union([box(1)], fill_rule='evenodd')", "only apply to path"),
+    (
+      "union(circle(v2(0), 1), rect(v2(0), 1))",
+      "`path_union` is only supported in wasm",
+    ),
+    (
+      "intersect([circle(v2(0), 1), rect(v2(0), 1)])",
+      "`path_intersect` is only supported in wasm",
+    ),
+  ] {
+    let err = parse_and_eval_program(src).unwrap_err();
+    assert!(format!("{err}").contains(want), "{src}: {err}");
+  }
+}
+
+#[test]
+fn blended_profile_sweeps_into_a_manifold() {
+  let ctx = parse_and_eval_program(
+    r#"
+pa = polygon([v2(-2, -1), v2(2, -1), v2(2, 0), v2(0.5, 0), v2(0.5, 2), v2(-0.5, 2), v2(-0.5, 0), v2(-2, 0)])
+a = sdf(pa)
+b = sdf(rect(v2(0), 2) | rot(0.3))
+mesh = rail_sweep(
+  spine_resolution=9,
+  ring_resolution=48,
+  spine=|u| v3(0, 0, u * 4),
+  capped=false,
+  crease_angle_threshold_deg=8,
+  dynamic_profile=|u, u_ix| lerp(u, a, b) | sdf_to_path | align_start(pa)
+)
+"#,
+  )
+  .unwrap();
+  let val = ctx.get_global("mesh").unwrap();
+  let mesh = &val.as_mesh().unwrap().mesh;
+  mesh.check_is_manifold::<false>().unwrap();
+  assert_eq!(mesh.vertices.len(), 9 * 48);
+}

@@ -202,6 +202,9 @@ impl Walk<'_> {
       Value::Material(m) => {
         self.charge(Rc::as_ptr(m) as usize, size_of::<crate::Material>());
       }
+      Value::Sdf2d(s) => {
+        self.charge(Rc::as_ptr(s) as usize, s.retained_bytes());
+      }
       Value::Sampler(s) => {
         self.charge(
           Rc::as_ptr(s) as usize,

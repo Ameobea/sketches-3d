@@ -202,6 +202,49 @@ impl Subpath {
     local
   }
 
+  /// This closed loop with its seam moved `len` along. A mid-segment seam is an unanchored joint.
+  pub(crate) fn with_start_at(&self, len: f32) -> Subpath {
+    let (segs, lens) = (self.segments.as_slice(), self.cumulative_lengths.as_slice());
+    let anchors = self.anchors.as_slice();
+    let n = segs.len();
+    let ix = lens.partition_point(|&l| l < len).min(n - 1);
+    let seg_start = if ix == 0 { 0. } else { lens[ix - 1] };
+    let u = segs[ix].param_for_length(len - seg_start);
+    let split = (len - seg_start > LENGTH_EPSILON && lens[ix] - len > LENGTH_EPSILON)
+      .then(|| segs[ix].slice(u, 1.).zip(segs[ix].slice(0., u)))
+      .flatten();
+    let rotate = |at: usize| {
+      let at = at % n;
+      (
+        [&segs[at..], &segs[..at]].concat(),
+        [&anchors[at..], &anchors[..at]].concat(),
+      )
+    };
+    let (segments, anchors) = match split {
+      Some((tail, head)) => {
+        let (mut s, mut a) = rotate(ix + 1);
+        s.pop();
+        s.insert(0, tail);
+        s.push(head);
+        a.insert(0, false);
+        (s, a)
+      }
+      None => rotate(if len - seg_start > LENGTH_EPSILON {
+        ix + 1
+      } else {
+        ix
+      }),
+    };
+    Subpath::new(
+      segments[0].start_point(),
+      segments,
+      true,
+      anchors,
+      self.explicit_anchors,
+      None,
+    )
+  }
+
   pub(crate) fn signed_area(&self) -> f32 {
     *self.signed_area.get_or_init(|| {
       if self.closed {

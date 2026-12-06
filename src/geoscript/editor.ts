@@ -9,7 +9,6 @@ import { defaultKeymap, historyKeymap, indentWithTab } from '@codemirror/command
 import { buildResettableHistory } from './editorHistory';
 import {
   bracketMatching,
-  defaultHighlightStyle,
   foldGutter,
   foldKeymap,
   foldNodeProp,
@@ -18,14 +17,13 @@ import {
   indentOnInput,
   LRLanguage,
   LanguageSupport,
-  syntaxHighlighting,
   syntaxTree,
   type Language,
   continuedIndent,
   delimitedIndent,
 } from '@codemirror/language';
 import { lintKeymap, linter, type Diagnostic } from '@codemirror/lint';
-import { highlightSelectionMatches, searchKeymap } from '@codemirror/search';
+import { highlightSelectionMatches, search, searchKeymap } from '@codemirror/search';
 import { Compartment, EditorState, Prec, type Extension } from '@codemirror/state';
 import {
   crosshairCursor,
@@ -40,20 +38,22 @@ import {
   rectangularSelection,
   type KeyBinding,
 } from '@codemirror/view';
-import { gruvboxDark } from 'cm6-theme-gruvbox-dark';
 
+import { NodeProp } from '@lezer/common';
+
+import { buildEditorTheme } from './editorTheme';
+import { enclosingBrackets } from './enclosingBrackets';
 import { parser as geoscriptParser } from './parser/geoscript';
 import { filterNils } from '../viz/util/util';
 
 const buildGeoscriptLanguage = (): { language: Language } => {
   const parserWithMetadata = geoscriptParser.configure({
     props: [
-      indentNodeProp.add({
-        Application: context => context.column(context.node.from) + context.unit,
-      }),
-      foldNodeProp.add({
-        Application: foldInside,
-      }),
+      foldNodeProp.add({ 'BlockExpr MapExpr ArrayExpr': foldInside }),
+      // `@detectDelim` can't see the external tight-postfix tokens, so call parens and index
+      // brackets would otherwise never pair up for bracket matching.
+      NodeProp.closedBy.add({ TightLParen: [')'], TightLBrack: [']'] }),
+      NodeProp.openedBy.add({ ')': ['(', 'TightLParen'], ']': ['[', 'TightLBrack'] }),
     ],
   });
 
@@ -129,7 +129,6 @@ export const buildEditor = ({
     syntaxTree(view.state)
       .cursor()
       .iterate(({ type, from, to }) => {
-        // console.log(type.name, from, to);
         if (type.isError) {
           diagnostics.push({
             from,
@@ -151,19 +150,27 @@ export const buildEditor = ({
     highlightActiveLineGutter(),
     highlightSpecialChars(),
     resettableHistory.extension,
-    foldGutter(),
+    foldGutter({
+      markerDOM: open => {
+        const marker = document.createElement('span');
+        marker.className = open ? 'cm-fold-marker' : 'cm-fold-marker cm-fold-marker-closed';
+        marker.textContent = open ? '⌄' : '›';
+        return marker;
+      },
+    }),
     drawSelection(),
     dropCursor(),
     EditorState.allowMultipleSelections.of(true),
     indentOnInput(),
-    syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
     bracketMatching(),
+    enclosingBrackets,
     closeBrackets(),
     autocompletion(),
     rectangularSelection(),
     crosshairCursor(),
     highlightActiveLine(),
     highlightSelectionMatches(),
+    search({ top: true }),
     keymap.of([
       ...closeBracketsKeymap,
       ...defaultKeymap,
@@ -189,30 +196,10 @@ export const buildEditor = ({
       : null,
     customKeymap ? Prec.highest(keymap.of(customKeymap)) : null,
     baseExtensions,
-    gruvboxDark,
-    EditorView.theme({
-      '&.cm-focused .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection': {
-        backgroundColor: '#1b3830 !important',
-      },
-      ...(readonly
-        ? {}
-        : {
-            '.cm-activeLine': { backgroundColor: 'rgba(255, 255, 255, 0.08) !important' },
-            '.cm-activeLineGutter': { backgroundColor: 'rgba(255, 255, 255, 0.08) !important' },
-          }),
-    }),
+    buildEditorTheme(readonly),
     languageSupport,
     syntaxErrorLinter,
     readonly ? EditorView.editable.of(false) : null,
-    readonly
-      ? EditorView.theme({
-          '.cm-cursor, .cm-dropCursor': { display: 'none !important' },
-          '.cm-activeLine': { backgroundColor: 'transparent !important' },
-          '.cm-activeLineGutter': { backgroundColor: 'transparent !important' },
-          '&.cm-focused': { outline: 'none' },
-          '.cm-content': { cursor: 'text' },
-        })
-      : null,
     EditorState.allowMultipleSelections.of(true),
   ]);
 

@@ -210,7 +210,7 @@
   });
 </script>
 
-<div bind:this={codemirrorContainer} class="codemirror-wrapper" style="flex: 1; background: #222;"></div>
+<div bind:this={codemirrorContainer} class="codemirror-wrapper"></div>
 
 <style lang="css">
   .codemirror-wrapper {
@@ -219,7 +219,7 @@
     width: 100%;
     min-width: 0;
     overflow-x: auto;
-    background: #222;
+    background: #1c1c1c;
   }
 
   :global(.codemirror-wrapper > div) {
@@ -228,10 +228,6 @@
     width: 100%;
     min-width: 0;
     box-sizing: border-box;
-  }
-
-  :global(.cm-content) {
-    padding-top: 0 !important;
   }
 
   /* Set here rather than inherited from the panel root, so the editor's size is

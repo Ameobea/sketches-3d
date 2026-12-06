@@ -83,6 +83,7 @@ pub mod preprocess;
 pub(crate) mod raster2d;
 mod resolve;
 mod retained_size;
+pub mod sdf2d;
 mod seq;
 pub mod tex_stats;
 pub mod tex_vectorize;
@@ -1324,6 +1325,7 @@ pub enum Value {
   Vec4(Rc<Vec4>),
   Path(Rc<crate::path::Path>),
   Sampler(Rc<Sampler>),
+  Sdf2d(Rc<crate::sdf2d::Sdf2d>),
 }
 
 const VEC4_DISCRIMINANT: u8 = 15;
@@ -1331,6 +1333,15 @@ const VEC4_DISCRIMINANT: u8 = 15;
 // The wasm-side `maybe_init` also asserts this at runtime; this fails the build.
 #[cfg(target_arch = "wasm32")]
 const _: () = assert!(std::mem::size_of::<Value>() == 16);
+
+/// Paths and fields are callable: where no signature takes one as itself, it binds as a `fn`.
+pub(crate) const fn as_fn_flags(flags: u32) -> u32 {
+  if flags & (PATH_FLAG | SDF2D_FLAG) != 0 {
+    flags | CALLABLE_FLAG
+  } else {
+    flags
+  }
+}
 
 impl Value {
   fn discriminant(&self) -> u8 {
@@ -1352,11 +1363,14 @@ pub(crate) fn resolve_def_ix_for_flag_pair(
   rhs_flag: u32,
 ) -> Option<usize> {
   let defs = fn_sigs().entries[fn_entry_ix].1.signatures;
-  defs.iter().position(|def| {
-    def.arg_defs.len() >= 2
-      && def.arg_defs[0].valid_types & lhs_flag != 0
-      && def.arg_defs[1].valid_types & rhs_flag != 0
-  })
+  let find = |lhs: u32, rhs: u32| {
+    defs.iter().position(|def| {
+      def.arg_defs.len() >= 2
+        && def.arg_defs[0].valid_types & lhs != 0
+        && def.arg_defs[1].valid_types & rhs != 0
+    })
+  };
+  find(lhs_flag, rhs_flag).or_else(|| find(as_fn_flags(lhs_flag), as_fn_flags(rhs_flag)))
 }
 
 pub(crate) fn resolve_def_ix_for_flag(fn_entry_ix: usize, flag: u32) -> Option<usize> {
@@ -1415,6 +1429,7 @@ fn clone_value_slow(val: &Value) -> Value {
     Value::Vec4(v) => Value::Vec4(Rc::clone(v)),
     Value::Path(p) => Value::Path(Rc::clone(p)),
     Value::Sampler(s) => Value::Sampler(Rc::clone(s)),
+    Value::Sdf2d(s) => Value::Sdf2d(Rc::clone(s)),
   }
 }
 
@@ -1455,6 +1470,7 @@ impl Debug for Value {
       Value::String(s) => write!(f, "String({s})"),
       Value::Material(material) => write!(f, "Material({material:?})"),
       Value::Sampler(sampler) => write!(f, "{sampler:?}"),
+      Value::Sdf2d(sdf) => write!(f, "{sdf:?}"),
       Value::Mat4(mat) => write!(f, "Mat4({mat:?})"),
       Value::Texture(tex) => write!(f, "{tex:?}"),
       Value::Vec4(v) => write!(f, "Vec4({}, {}, {}, {})", v.x, v.y, v.z, v.w),
@@ -1693,8 +1709,9 @@ const TEXTURE_FLAG: u32 = 0b0100_0000_0000_0000;
 const VEC4_FLAG: u32 = 0b1000_0000_0000_0000;
 const PATH_FLAG: u32 = 1 << 16;
 const SAMPLER_FLAG: u32 = 1 << 17;
+const SDF2D_FLAG: u32 = 1 << 18;
 /// Number of type bits; sizes the operator dispatch tables.
-pub(crate) const TYPE_FLAG_COUNT: usize = 17;
+pub(crate) const TYPE_FLAG_COUNT: usize = 19;
 const ANY_FLAG: u32 = (1 << TYPE_FLAG_COUNT) - 1;
 
 impl Value {
@@ -1734,9 +1751,19 @@ impl Value {
     }
   }
 
+  /// Paths and fields are callable, so they stand in wherever a function is expected.
   fn as_callable(&self) -> Option<&Rc<Callable>> {
     match self {
       Value::Callable(callable) => Some(callable),
+      Value::Path(path) => Some(path.as_callable()),
+      Value::Sdf2d(sdf) => Some(sdf.as_callable()),
+      _ => None,
+    }
+  }
+
+  fn as_sdf2d(&self) -> Option<&Rc<crate::sdf2d::Sdf2d>> {
+    match self {
+      Value::Sdf2d(sdf) => Some(sdf),
       _ => None,
     }
   }
@@ -1858,6 +1885,7 @@ impl Value {
       Value::Vec4(_) => ArgType::Vec4,
       Value::Path(_) => ArgType::Path,
       Value::Sampler(_) => ArgType::Sampler,
+      Value::Sdf2d(_) => ArgType::Sdf2d,
       Value::Nil => ArgType::Nil,
     }
   }
@@ -1881,6 +1909,7 @@ impl Value {
       Value::Vec4(_) => VEC4_FLAG,
       Value::Path(_) => PATH_FLAG,
       Value::Sampler(_) => SAMPLER_FLAG,
+      Value::Sdf2d(_) => SDF2D_FLAG,
       Value::Nil => NIL_FLAG,
     }
   }
@@ -1922,6 +1951,7 @@ pub enum ArgType {
   Vec4,
   Path,
   Sampler,
+  Sdf2d,
   Nil,
   Any,
 }
@@ -1951,6 +1981,7 @@ impl ArgType {
       ArgType::Vec4 => VEC4_FLAG,
       ArgType::Path => PATH_FLAG,
       ArgType::Sampler => SAMPLER_FLAG,
+      ArgType::Sdf2d => SDF2D_FLAG,
       ArgType::Nil => NIL_FLAG,
       ArgType::Any => ANY_FLAG,
     }
@@ -1976,6 +2007,7 @@ impl ArgType {
       ArgType::Vec4 => "vec4",
       ArgType::Path => "path",
       ArgType::Sampler => "sampler",
+      ArgType::Sdf2d => "sdf2d",
       ArgType::Nil => "nil",
       ArgType::Any => "any",
     }
@@ -2003,6 +2035,7 @@ impl ArgType {
       ArgType::Texture,
       ArgType::Path,
       ArgType::Sampler,
+      ArgType::Sdf2d,
       ArgType::Nil,
     ] {
       if valid_types & arg_type.as_bitflags() != 0 {
@@ -2151,29 +2184,51 @@ pub(crate) fn get_args(
   } else {
     args.len() > max_positional_capacity(defs, kwargs.keys().copied())
   };
-  for (def_ix, def) in defs.iter().enumerate() {
-    arg_refs.clear();
-    let Some(binding) = bind_signature(
-      def,
-      args.len(),
-      |ix| args[ix].as_bitflags(),
-      kwargs.keys().copied(),
-      |name| kwargs.get(&name).map(Value::as_bitflags),
-      allow_excess,
-      true,
-      |ix, source| arg_refs.push(arg_ref(def, ix, source)),
-    ) else {
-      continue;
-    };
-    if binding.partial {
-      valid_partial = true;
-    } else {
-      return Ok(GetArgsOutput::Valid { def_ix, arg_refs });
+  let fn_like = |v: &Value| matches!(v, Value::Path(_) | Value::Sdf2d(_));
+  let widenable = args.iter().chain(kwargs.values()).any(fn_like);
+  for widen in [false, true] {
+    if widen && !widenable {
+      break;
     }
-  }
+    let flags = |v: &Value| {
+      if widen {
+        as_fn_flags(v.as_bitflags())
+      } else {
+        v.as_bitflags()
+      }
+    };
+    for (def_ix, def) in defs.iter().enumerate() {
+      arg_refs.clear();
+      let Some(binding) = bind_signature(
+        def,
+        args.len(),
+        |ix| flags(&args[ix]),
+        kwargs.keys().copied(),
+        |name| kwargs.get(&name).map(flags),
+        allow_excess,
+        true,
+        |ix, source| {
+          let bound = arg_ref(def, ix, source);
+          // hand the builtin a real callable where it only takes a `fn`
+          let shim = widen
+            .then(|| bound.resolve(args, kwargs))
+            .filter(|v| fn_like(v) && def.arg_defs[ix].valid_types & v.as_bitflags() == 0)
+            .map(|v| ArgRef::Default(Value::Callable(Rc::clone(v.as_callable().unwrap()))));
+          arg_refs.push(shim.unwrap_or(bound))
+        },
+      ) else {
+        continue;
+      };
+      if binding.partial {
+        valid_partial = true;
+      } else {
+        return Ok(GetArgsOutput::Valid { def_ix, arg_refs });
+      }
+    }
 
-  if valid_partial {
-    return Ok(GetArgsOutput::PartiallyApplied);
+    if valid_partial {
+      return Ok(GetArgsOutput::PartiallyApplied);
+    }
   }
 
   Err(build_no_fn_def_found_err(ctx, fn_name, args, kwargs, defs))
@@ -2189,11 +2244,12 @@ pub(crate) fn get_binop_def_ix(
 ) -> Result<usize, ErrorStack> {
   let fn_entry = &fn_sigs().entries[fn_entry_ix];
   let defs = fn_entry.1.signatures;
-  for (def_ix, def) in defs.iter().enumerate() {
-    let lhs_def = &def.arg_defs[0];
-    let rhs_def = &def.arg_defs[1];
-    if ArgType::any_valid(lhs_def.valid_types, lhs) && ArgType::any_valid(rhs_def.valid_types, rhs)
-    {
+  let (l, r) = (lhs.as_bitflags(), rhs.as_bitflags());
+  for (l, r) in [(l, r), (as_fn_flags(l), as_fn_flags(r))] {
+    let found = defs
+      .iter()
+      .position(|def| def.arg_defs[0].valid_types & l != 0 && def.arg_defs[1].valid_types & r != 0);
+    if let Some(def_ix) = found {
       return Ok(def_ix);
     }
   }
@@ -2259,18 +2315,48 @@ pub fn match_signature_by_arg_types(
   let allow_excess = positional_types.len()
     > max_positional_capacity(sigs, kwarg_types.iter().map(|(name, _)| *name));
   let mut arg_refs: SmallVec<[ArgRef; 6]> = SmallVec::new();
+  let fn_like = |ty: &ArgType| matches!(ty, ArgType::Path | ArgType::Sdf2d);
+  let widen = positional_types
+    .iter()
+    .chain(kwarg_types.iter().map(|(_, ty)| ty))
+    .any(fn_like)
+    && sigs.iter().all(|sig| {
+      bind_signature(
+        sig,
+        positional_types.len(),
+        |ix| positional_types[ix].as_bitflags(),
+        kwarg_types.iter().map(|(name, _)| *name),
+        |name| {
+          kwarg_types
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, ty)| ty.as_bitflags())
+        },
+        allow_excess,
+        true,
+        |_, _| {},
+      )
+      .is_none()
+    });
+  let flags = |ty: &ArgType| {
+    if widen {
+      as_fn_flags(ty.as_bitflags())
+    } else {
+      ty.as_bitflags()
+    }
+  };
   for (sig_ix, sig) in sigs.iter().enumerate() {
     arg_refs.clear();
     let Some(binding) = bind_signature(
       sig,
       positional_types.len(),
-      |ix| positional_types[ix].as_bitflags(),
+      |ix| flags(&positional_types[ix]),
       kwarg_types.iter().map(|(name, _)| *name),
       |name| {
         kwarg_types
           .iter()
           .find(|(key, _)| *key == name)
-          .map(|(_, ty)| ty.as_bitflags())
+          .map(|(_, ty)| flags(ty))
       },
       allow_excess,
       true,
@@ -3100,6 +3186,26 @@ impl EvalCtx {
     Ok(Value::Vec2(path.eval_at(t, self)?))
   }
 
+  #[cold]
+  pub(crate) fn call_sdf2d(
+    &self,
+    sdf: &crate::sdf2d::Sdf2d,
+    args: &[Value],
+    kwargs: &FxHashMap<Sym, Value>,
+  ) -> Result<Value, ErrorStack> {
+    let p = match (args, kwargs.len()) {
+      ([p], 0) => Some(p),
+      ([], 1) => kwargs.get(&self.interned_symbols.intern("p")),
+      _ => None,
+    };
+    let Some(p) = p.and_then(Value::as_vec2) else {
+      return Err(ErrorStack::new(
+        "an sdf2d takes exactly one `vec2` argument `p`",
+      ));
+    };
+    Ok(Value::Float(sdf.eval(*p)))
+  }
+
   fn eval_fn_call(&self, env: &FrameEnv, call: &FunctionCall) -> Result<Value, ErrorStack> {
     let mut args_opt = None;
     if !call.args.is_empty() {
@@ -3168,6 +3274,11 @@ impl EvalCtx {
               let ret = match &global {
                 Value::Path(path) => self.call_path(
                   path,
+                  args_opt.as_deref().unwrap_or(EMPTY_ARGS),
+                  kwargs_opt.as_ref().unwrap_or(EMPTY_KWARGS),
+                ),
+                Value::Sdf2d(sdf) => self.call_sdf2d(
+                  sdf,
                   args_opt.as_deref().unwrap_or(EMPTY_ARGS),
                   kwargs_opt.as_ref().unwrap_or(EMPTY_KWARGS),
                 ),

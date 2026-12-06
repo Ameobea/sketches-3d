@@ -93,6 +93,7 @@ pub(crate) mod path_raster;
 pub(crate) mod polyline_frames;
 pub(crate) mod ramp;
 pub(crate) mod sampling;
+pub(crate) mod sdf2d;
 pub(crate) mod simplify_path;
 pub(crate) mod sort;
 pub(crate) mod spectral_noise;
@@ -132,6 +133,7 @@ pub static FUNCTION_ALIASES: phf::Map<&'static str, &'static str> = phf::phf_map
   "worley" => "worley_noise",
   "path_render" => "render_path",
   "path_trim" => "trim_path",
+  "sdf2path" => "sdf_to_path",
   "path_sub" => "path_difference",
   "quad" => "quadratic_bezier",
   "quad_bezier" => "quadratic_bezier",
@@ -338,7 +340,7 @@ pub(crate) fn add_impl(def_ix: usize, lhs: Value, rhs: Value) -> Result<Value, E
       let (v, n) = as_vec_comps(&lhs);
       texture::texture_zip_vec_owned(rhs.into_texture().unwrap(), &v[..n], "+", |a, b| a + b)
     }
-    _ => unimplemented!(),
+    _ => sdf2d::add(def_ix, &lhs, &rhs),
   }
 }
 
@@ -487,7 +489,7 @@ pub(crate) fn sub_impl(
       texture::texture_zip_vec_owned(rhs.into_texture().unwrap(), &v[..n], "-", |a, b| b - a)
     }
     SUB_PATH_DEF_IX => path_boolean::path_binop(ctx, lhs, rhs, BooleanOp::Difference),
-    _ => unimplemented!(),
+    _ => sdf2d::sub(def_ix, &lhs, &rhs),
   }
 }
 
@@ -854,7 +856,9 @@ pub(crate) fn bit_and_impl(
     BIT_PATH_DEF_IX => {
       path_boolean::path_binop(ctx, lhs.clone(), rhs.clone(), BooleanOp::Intersect)
     }
-    _ => unimplemented!(),
+    _ => Ok(Value::Sdf2d(Rc::new(
+      lhs.as_sdf2d().unwrap().max(rhs.as_sdf2d().unwrap()),
+    ))),
   }
 }
 
@@ -897,6 +901,106 @@ fn mesh_boolean_builtin(
   )
 }
 
+const BOOLEAN_SDF_DEF_IX: usize = 2;
+const BOOLEAN_PATH_DEF_IX: usize = 3;
+const BOOLEAN_PATH_SEQ_DEF_IX: usize = 4;
+
+/// `union` / `intersect` / `difference` over meshes, paths or fields. The sequence forms pick the
+/// kind from the items, since a signature cannot see inside a sequence.
+fn boolean_builtin(
+  def_ix: usize,
+  arg_refs: &[ArgRef],
+  args: &[Value],
+  kwargs: &FxHashMap<Sym, Value>,
+  ctx: &EvalCtx,
+  op: MeshBooleanOp,
+) -> Result<Value, ErrorStack> {
+  let (name, path_impl): (&str, fn(_, _, &[ArgRef], &[Value], _) -> _) = match op {
+    MeshBooleanOp::Union => ("union", path_boolean::path_union_impl),
+    MeshBooleanOp::Intersection => ("intersect", path_boolean::path_intersect_impl),
+    MeshBooleanOp::Difference => ("difference", path_boolean::path_difference_impl),
+  };
+  let sdf_op = |a: &crate::sdf2d::Sdf2d, b: &crate::sdf2d::Sdf2d| match op {
+    MeshBooleanOp::Union => a.min(b),
+    MeshBooleanOp::Intersection => a.max(b),
+    MeshBooleanOp::Difference => a.max(&b.neg()),
+  };
+  match def_ix {
+    0 => return mesh_boolean_builtin(def_ix, arg_refs, args, kwargs, ctx, op),
+    BOOLEAN_SDF_DEF_IX => {
+      let a = arg_refs[0].resolve(args, kwargs).as_sdf2d().unwrap();
+      let b = arg_refs[1].resolve(args, kwargs).as_sdf2d().unwrap();
+      return Ok(Value::Sdf2d(Rc::new(sdf_op(a, b))));
+    }
+    BOOLEAN_PATH_DEF_IX => return path_impl(ctx, 0, arg_refs, args, kwargs),
+    _ => (),
+  }
+  let items = arg_refs[0]
+    .resolve(args, kwargs)
+    .as_sequence()
+    .unwrap()
+    .consume(ctx)
+    .collect::<Result<Vec<_>, _>>()?;
+  let kind = |v: &Value| match v {
+    Value::Path(_) => "path",
+    Value::Sdf2d(_) => "sdf2d",
+    _ => "mesh",
+  };
+  let first = items.first().map(kind).unwrap_or("mesh");
+  if let Some(odd) = items.iter().find(|v| kind(v) != first) {
+    return Err(ErrorStack::new(format!(
+      "`{name}`: every item must be the same kind; the sequence starts with a {first} but also \
+       holds {odd:?}"
+    )));
+  }
+  let explicit = arg_refs[1..]
+    .iter()
+    .any(|r| !matches!(r, ArgRef::Default(_)));
+  let (takes, options) = if def_ix == BOOLEAN_PATH_SEQ_DEF_IX {
+    (
+      "path",
+      "`fill_rule`, `curve_angle_degrees`, `sample_count` and `engine`",
+    )
+  } else {
+    ("mesh", "`split_seams`, `tag` and `tag_cut`")
+  };
+  if explicit && first != takes {
+    return Err(ErrorStack::new(format!(
+      "`{name}`: {options} only apply to {takes} inputs, but the sequence holds {first} values"
+    )));
+  }
+  let seq = [Value::Sequence(Rc::new(EagerSeq::new(items.clone())))];
+  let resolved = |refs: &[ArgRef]| {
+    std::iter::once(ArgRef::Positional(0))
+      .chain(
+        refs
+          .iter()
+          .map(|r| ArgRef::Default(r.resolve(args, kwargs).clone())),
+      )
+      .collect::<Vec<_>>()
+  };
+  match first {
+    "sdf2d" => {
+      let mut fields = items.iter().map(|v| v.as_sdf2d().unwrap());
+      let head = Rc::clone(fields.next().unwrap());
+      Ok(Value::Sdf2d(
+        fields.fold(head, |acc, f| Rc::new(sdf_op(&acc, f))),
+      ))
+    }
+    "path" if def_ix == BOOLEAN_PATH_SEQ_DEF_IX => {
+      path_impl(ctx, 1, &resolved(&arg_refs[1..]), &seq, EMPTY_KWARGS)
+    }
+    "path" => {
+      let defaults = [Value::Nil, Value::Nil, Value::Int(64), Value::Nil].map(ArgRef::Default);
+      let refs: Vec<_> = std::iter::once(ArgRef::Positional(0))
+        .chain(defaults)
+        .collect();
+      path_impl(ctx, 1, &refs, &seq, EMPTY_KWARGS)
+    }
+    _ => mesh_boolean_builtin(1, &resolved(&arg_refs[1..]), &seq, EMPTY_KWARGS, ctx, op),
+  }
+}
+
 pub(crate) fn bit_or_impl(
   ctx: &EvalCtx,
   def_ix: usize,
@@ -920,7 +1024,9 @@ pub(crate) fn bit_or_impl(
       None,
     ),
     BIT_PATH_DEF_IX => path_boolean::path_binop(ctx, lhs.clone(), rhs.clone(), BooleanOp::Union),
-    _ => unimplemented!(),
+    _ => Ok(Value::Sdf2d(Rc::new(
+      lhs.as_sdf2d().unwrap().min(rhs.as_sdf2d().unwrap()),
+    ))),
   }
 }
 
@@ -1031,7 +1137,7 @@ pub(crate) fn neg_impl(def_ix: usize, val: Value) -> Result<Value, ErrorStack> {
       Ok(Value::Vec4(Rc::new(-*value)))
     }
     6 => texture::texture_map_unary_owned(val.into_texture().unwrap(), |x| -x),
-    _ => unimplemented!(),
+    _ => sdf2d::neg(&val),
   }
 }
 
@@ -10206,6 +10312,7 @@ fn str_impl(
         Value::String(s) => s.clone(),
         Value::Material(material) => format!("{material:?}"),
         Value::Sampler(sampler) => format!("{sampler:?}"),
+        Value::Sdf2d(sdf) => format!("{sdf:?}"),
         Value::Mat4(m) => format!("{m:?}"),
         Value::Texture(tex) => format!("{tex:?}"),
         Value::Path(p) => format!("{p:?}"),
@@ -10292,13 +10399,18 @@ pub(crate) static BUILTIN_FN_IMPLS: phf::Map<
     stanford_bunny_impl(def_ix)
   }),
   "translate" => builtin_fn!(translate, |def_ix, arg_refs, args, kwargs, _ctx| {
+    if def_ix >= sdf2d::TRANSLATE_SDF_DEF_IX {
+      return sdf2d::translate(def_ix, arg_refs, args, kwargs);
+    }
     translate_impl(def_ix, arg_refs, args, kwargs)
   }),
-  "scale" => builtin_fn!(scale, |def_ix, arg_refs, args, kwargs, _ctx| {
-    scale_impl(def_ix, arg_refs, args, kwargs)
+  "scale" => builtin_fn!(scale, |def_ix, arg_refs, args, kwargs, _ctx| match def_ix {
+    sdf2d::SCALE_SDF_DEF_IX => sdf2d::scale(arg_refs, args, kwargs),
+    _ => scale_impl(def_ix, arg_refs, args, kwargs),
   }),
-  "rot" => builtin_fn!(rot, |def_ix, arg_refs, args, kwargs, _ctx| {
-    rot_impl(def_ix, arg_refs, args, kwargs)
+  "rot" => builtin_fn!(rot, |def_ix, arg_refs, args, kwargs, _ctx| match def_ix {
+    sdf2d::ROT_SDF_DEF_IX => sdf2d::rot(arg_refs, args, kwargs),
+    _ => rot_impl(def_ix, arg_refs, args, kwargs),
   }),
   "translate_global" => builtin_fn!(translate_global, |def_ix, arg_refs, args, kwargs, _ctx| {
     translate_global_impl(def_ix, arg_refs, args, kwargs)
@@ -10406,13 +10518,13 @@ pub(crate) static BUILTIN_FN_IMPLS: phf::Map<
     join_impl(ctx, def_ix, arg_refs, args, kwargs)
   }),
   "union" => builtin_fn!(union, |def_ix, arg_refs, args, kwargs, ctx| {
-    mesh_boolean_builtin(def_ix, arg_refs, args, kwargs, ctx, MeshBooleanOp::Union)
+    boolean_builtin(def_ix, arg_refs, args, kwargs, ctx, MeshBooleanOp::Union)
   }),
   "difference" => builtin_fn!(difference, |def_ix, arg_refs, args, kwargs, ctx| {
-    mesh_boolean_builtin(def_ix, arg_refs, args, kwargs, ctx, MeshBooleanOp::Difference)
+    boolean_builtin(def_ix, arg_refs, args, kwargs, ctx, MeshBooleanOp::Difference)
   }),
   "intersect" => builtin_fn!(intersect, |def_ix, arg_refs, args, kwargs, ctx| {
-    mesh_boolean_builtin(def_ix, arg_refs, args, kwargs, ctx, MeshBooleanOp::Intersection)
+    boolean_builtin(def_ix, arg_refs, args, kwargs, ctx, MeshBooleanOp::Intersection)
   }),
   "keys" => builtin_fn!(keys, |_def_ix, arg_refs, args, kwargs, _ctx| {
     map_ops::map_iter_impl::<{ MapIterMode::Keys }>(arg_refs, args, kwargs)
@@ -10558,10 +10670,12 @@ pub(crate) static BUILTIN_FN_IMPLS: phf::Map<
   }),
   "max" => builtin_fn!(max, |def_ix, arg_refs, args, kwargs, ctx| match def_ix {
     8 => sort::min_max_seq_impl::<true>(ctx, arg_refs, args, kwargs),
+    sdf2d::MIN_MAX_SDF_DEF_IX => sdf2d::min_max::<true>(arg_refs, args, kwargs),
     _ => max_impl(def_ix, arg_refs, args, kwargs),
   }),
   "min" => builtin_fn!(min, |def_ix, arg_refs, args, kwargs, ctx| match def_ix {
     8 => sort::min_max_seq_impl::<false>(ctx, arg_refs, args, kwargs),
+    sdf2d::MIN_MAX_SDF_DEF_IX => sdf2d::min_max::<false>(arg_refs, args, kwargs),
     _ => min_impl(def_ix, arg_refs, args, kwargs),
   }),
   "clamp" => builtin_fn!(clamp, |def_ix, arg_refs: &[ArgRef], args, kwargs, _ctx| {
@@ -10696,8 +10810,9 @@ pub(crate) static BUILTIN_FN_IMPLS: phf::Map<
   "deg2rad" => builtin_fn!(deg2rad, |def_ix, arg_refs, args, kwargs, _ctx| {
     deg2rad_impl(def_ix, arg_refs, args, kwargs)
   }),
-  "lerp" => builtin_fn!(lerp, |def_ix, arg_refs, args, kwargs, _ctx| {
-    lerp_impl(def_ix, arg_refs, args, kwargs)
+  "lerp" => builtin_fn!(lerp, |def_ix, arg_refs, args, kwargs, _ctx| match def_ix {
+    sdf2d::LERP_SDF_DEF_IX => sdf2d::lerp(arg_refs, args, kwargs),
+    _ => lerp_impl(def_ix, arg_refs, args, kwargs),
   }),
   "smoothstep" => builtin_fn!(smoothstep, |def_ix, arg_refs, args, kwargs, _ctx| {
     smoothstep_impl(def_ix, arg_refs, args, kwargs)
@@ -10932,8 +11047,12 @@ pub(crate) static BUILTIN_FN_IMPLS: phf::Map<
   "bake_ao" => builtin_fn!(bake_ao, |_def_ix, arg_refs, args, kwargs, ctx| {
     vertex_attrs::bake_ao_impl(ctx, arg_refs, args, kwargs)
   }),
-  "sdf" => builtin_fn!(sdf, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    vertex_attrs::sdf_impl(arg_refs, args, kwargs)
+  "sdf" => builtin_fn!(sdf, |def_ix, arg_refs, args, kwargs, ctx| match def_ix {
+    sdf2d::SDF_PATH_DEF_IX => sdf2d::sdf_impl(ctx, arg_refs, args, kwargs),
+    _ => vertex_attrs::sdf_impl(arg_refs, args, kwargs),
+  }),
+  "sdf_to_path" => builtin_fn!(sdf_to_path, |_def_ix, arg_refs, args, kwargs, ctx| {
+    sdf2d::sdf_to_path_impl(ctx, arg_refs, args, kwargs)
   }),
   "split_by_field" => builtin_fn!(split_by_field, |_def_ix, arg_refs, args, kwargs, ctx| {
     vertex_attrs::split_by_field_impl(ctx, arg_refs, args, kwargs)
@@ -11045,6 +11164,9 @@ pub(crate) static BUILTIN_FN_IMPLS: phf::Map<
   }),
   "lerp_paths" => builtin_fn!(lerp_paths, |def_ix, arg_refs, args, kwargs, ctx| {
     lerp_path::lerp_paths_impl(ctx, def_ix, arg_refs, args, kwargs)
+  }),
+  "align_start" => builtin_fn!(align_start, |def_ix, arg_refs, args, kwargs, ctx| {
+    lerp_path::align_start_impl(ctx, def_ix, arg_refs, args, kwargs)
   }),
   "critical_points" => builtin_fn!(critical_points, |def_ix, arg_refs, args, kwargs, ctx| {
     lerp_path::critical_points_impl(ctx, def_ix, arg_refs, args, kwargs)

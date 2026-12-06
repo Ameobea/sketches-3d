@@ -25,7 +25,8 @@ pub(crate) use segment::*;
 pub(crate) use subpath::Subpath;
 
 use crate::dmath;
-use crate::{ErrorStack, EvalCtx, Value, Vec2};
+use crate::{ArgType, Callable, DynamicCallable, ErrorStack, EvalCtx, Sym, Value, Vec2};
+use fxhash::FxHashMap;
 
 const LAZY_LENGTH_SAMPLES: usize = 512;
 const LAZY_CLOSED_EPSILON: f32 = 1e-4;
@@ -137,6 +138,7 @@ pub struct Path {
   pub(crate) reverse: bool,
   pub(crate) fill_rule: Option<FillRule>,
   length: OnceCell<f32>,
+  callable: OnceCell<Rc<Callable>>,
 }
 
 #[derive(Clone)]
@@ -250,6 +252,7 @@ impl Path {
       reverse: false,
       fill_rule: None,
       length: OnceCell::new(),
+      callable: OnceCell::new(),
     }
   }
 
@@ -377,6 +380,16 @@ impl Path {
     out
   }
 
+  /// The path as an ordinary `|t: float|: vec2` callable.
+  pub(crate) fn as_callable(&self) -> &Rc<Callable> {
+    self.callable.get_or_init(|| {
+      Rc::new(Callable::Dynamic {
+        name: "path".to_owned(),
+        inner: Box::new(PathFn(self.lazy_copy())),
+      })
+    })
+  }
+
   fn lazy_copy(&self) -> Path {
     Path {
       kind: self.kind.clone(),
@@ -385,6 +398,7 @@ impl Path {
       reverse: self.reverse,
       fill_rule: self.fill_rule,
       length: OnceCell::new(),
+      callable: OnceCell::new(),
     }
   }
 
@@ -1004,6 +1018,20 @@ impl Path {
     Path::concrete_group(out, self.fill_rule)
   }
 
+  /// A single closed subpath restarted at `shift` (sampling `t`): an exact seam rotation for a
+  /// concrete leaf, a lazy `Shifted` wrapper otherwise.
+  pub(crate) fn start_shifted(self: &Rc<Path>, shift: f32) -> Path {
+    let mut p = match &self.kind {
+      PathKind::Subpath(sp) => Path::leaf(sp.with_start_at(shift * sp.total_length())),
+      _ => Path::lazy(Rc::new(lazy::Shifted {
+        inner: Rc::clone(self),
+        shift,
+      })),
+    };
+    p.fill_rule = self.fill_rule;
+    p
+  }
+
   /// Trims each overlapped child separately so subpaths stay distinct.
   fn trimmed_group(&self, g: &Group, start_t: f32, end_t: f32) -> Path {
     let (lo, hi) = if self.reverse {
@@ -1118,5 +1146,39 @@ impl fmt::Debug for Path {
       PathKind::Group(g) => write!(f, "<path: {} children (lazy){mods}>", g.children.len()),
       PathKind::Subpath(_) => unreachable!(),
     }
+  }
+}
+
+struct PathFn(Path);
+
+impl DynamicCallable for PathFn {
+  fn as_any(&self) -> &dyn std::any::Any {
+    self
+  }
+
+  fn is_side_effectful(&self) -> bool {
+    self.0.closures().iter().any(|c| c.is_side_effectful())
+  }
+
+  fn is_rng_dependent(&self) -> bool {
+    self.0.closures().iter().any(|c| c.is_rng_dependent())
+  }
+
+  fn invoke(
+    &self,
+    args: &[Value],
+    kwargs: &FxHashMap<Sym, Value>,
+    ctx: &EvalCtx,
+  ) -> Result<Value, ErrorStack> {
+    // higher-order builtins pass extras such as the element index
+    ctx.call_path(&self.0, &args[..args.len().min(1)], kwargs)
+  }
+
+  fn get_return_type_hint(&self) -> Option<ArgType> {
+    Some(ArgType::Vec2)
+  }
+
+  fn content_hash(&self, hasher: &mut dyn Hasher) -> Option<()> {
+    self.0.content_hash(hasher).then_some(())
   }
 }

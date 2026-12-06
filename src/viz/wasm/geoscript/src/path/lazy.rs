@@ -275,3 +275,70 @@ impl AbstractPath for Trimmed {
     vec![&self.inner]
   }
 }
+
+/// Closed `inner` restarted at `shift`: `t ↦ inner(fract(t + shift))`.
+pub(crate) struct Shifted {
+  pub inner: Rc<Path>,
+  pub shift: f32,
+}
+
+impl Shifted {
+  fn inner_t(&self, t: f32) -> f32 {
+    (t.clamp(0., 1.) + self.shift).rem_euclid(1.)
+  }
+
+  /// Inner boundaries in shifted `t`; one on the seam reads as both `0` and `1`.
+  fn remap(&self, ts: Vec<f32>, seam: bool) -> Vec<f32> {
+    let mut out: Vec<f32> = ts
+      .into_iter()
+      .map(|t| (t - self.shift).rem_euclid(1.))
+      .filter(|&t| t > 1e-6 && t < 1. - 1e-6)
+      .collect();
+    out.sort_by(f32::total_cmp);
+    out.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    if seam {
+      out.insert(0, 0.);
+      out.push(1.);
+    }
+    out
+  }
+}
+
+impl AbstractPath for Shifted {
+  fn name(&self) -> &'static str {
+    "align_start"
+  }
+
+  fn eval_raw(&self, t: f32, ctx: &EvalCtx) -> Result<Vec2, ErrorStack> {
+    self.inner.eval_at(self.inner_t(t), ctx)
+  }
+
+  fn eval_many_raw(&self, ts: &[f32], ctx: &EvalCtx) -> Result<Vec<Vec2>, ErrorStack> {
+    let ts: Vec<f32> = ts.iter().map(|&t| self.inner_t(t)).collect();
+    self.inner.eval_many(&ts, ctx)
+  }
+
+  fn critical_t_values(&self) -> Vec<f32> {
+    let ts = self.inner.critical_t_values();
+    let seam = ts
+      .iter()
+      .any(|&t| ((t - self.shift).rem_euclid(1.) - 0.5).abs() > 0.5 - 1e-6);
+    self.remap(ts, seam)
+  }
+
+  fn sampling_t_values(&self) -> Vec<f32> {
+    self.remap(self.inner.sampling_t_values(), true)
+  }
+
+  fn is_piecewise_linear(&self) -> bool {
+    self.inner.is_piecewise_linear()
+  }
+
+  fn topology(&self) -> Option<SubpathTopology> {
+    Some(SubpathTopology { closed: true })
+  }
+
+  fn children(&self) -> Vec<&Rc<Path>> {
+    vec![&self.inner]
+  }
+}

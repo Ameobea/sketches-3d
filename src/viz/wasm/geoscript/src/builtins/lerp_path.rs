@@ -60,6 +60,84 @@ pub fn lerp_paths_impl(
   )?)))
 }
 
+/// `p` restarted where it best matches `r` at equal `t` (least squares over a cyclic shift).
+fn align_one(p: &Rc<Path>, r: &Rc<Path>, ctx: &EvalCtx) -> Result<Rc<Path>, ErrorStack> {
+  const N: usize = 256;
+  let closed = match p.subpath_topology() {
+    Some(t) => t.iter().all(|t| t.closed),
+    None => (p.eval_at(0., ctx)? - p.eval_at(1., ctx)?).norm() < 1e-4,
+  };
+  if !closed {
+    return Ok(Rc::clone(p));
+  }
+  let ts: Vec<f32> = (0..N).map(|i| i as f32 / N as f32).collect();
+  let (a, b) = (p.eval_many(&ts, ctx)?, r.eval_many(&ts, ctx)?);
+  let score: Vec<f32> = (0..N)
+    .map(|j| (0..N).map(|i| a[(i + j) % N].dot(&b[i])).sum())
+    .collect();
+  let best = (0..N)
+    .max_by(|&i, &j| score[i].total_cmp(&score[j]))
+    .unwrap();
+  let energy: f32 = a.iter().chain(&b).map(|v| v.norm_squared()).sum();
+  // near-ties (a circle onto a circle) keep the existing start
+  if score[best] - score[0] <= 1e-5 * energy {
+    return Ok(Rc::clone(p));
+  }
+  let (lo, hi) = (score[(best + N - 1) % N], score[(best + 1) % N]);
+  let curv = lo - 2. * score[best] + hi;
+  let frac = if curv < 0. {
+    0.5 * (lo - hi) / curv
+  } else {
+    0.
+  };
+  let mut shift = ((best as f32 + frac) / N as f32).rem_euclid(1.);
+  let cyclic = |c: f32| ((c - shift).abs()).min(1. - (c - shift).abs());
+  if let Some(c) = p
+    .critical_t_values()
+    .into_iter()
+    .min_by(|&x, &y| cyclic(x).total_cmp(&cyclic(y)))
+    .filter(|&c| cyclic(c) < 1. / N as f32)
+  {
+    shift = c;
+  }
+  if shift < 1e-6 || shift > 1. - 1e-6 {
+    return Ok(Rc::clone(p));
+  }
+  Ok(Rc::new(p.start_shifted(shift)))
+}
+
+pub fn align_start_impl(
+  ctx: &EvalCtx,
+  _def_ix: usize,
+  arg_refs: &[ArgRef],
+  args: &[Value],
+  kwargs: &FxHashMap<Sym, Value>,
+) -> Result<Value, ErrorStack> {
+  let reference = expect_path(arg_refs[0].resolve(args, kwargs), "align_start")?;
+  let path = expect_path(arg_refs[1].resolve(args, kwargs), "align_start")?;
+  let (subs, refs) = (path.subpaths(), reference.subpaths());
+  if subs.len() != refs.len() {
+    return Err(ErrorStack::new(format!(
+      "align_start: subpath counts differ ({} vs {}); subpaths are aligned pairwise",
+      subs.len(),
+      refs.len()
+    )));
+  }
+  if subs.len() == 1 && Rc::ptr_eq(&subs[0], path) {
+    return Ok(Value::Path(align_one(path, &refs[0], ctx)?));
+  }
+  let aligned = subs
+    .iter()
+    .zip(&refs)
+    .map(|(p, r)| align_one(p, r, ctx))
+    .collect::<Result<_, _>>()?;
+  Ok(Value::Path(Rc::new(Path::group_items(
+    aligned,
+    path.fill_rule,
+    ctx,
+  )?)))
+}
+
 pub fn critical_points_impl(
   _ctx: &EvalCtx,
   _def_ix: usize,

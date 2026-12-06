@@ -15,6 +15,7 @@ import type { AnalysisClient } from './analysisClient';
 import { getClient, lcToPos, posToLc, type GetAmbientSource, type GetIncludePrelude } from './analysisShared';
 import { renderDocsInto, renderRichText } from './builtinDocs';
 import { isNonCodePosition } from './editorContext';
+import { codeFont, uiFont as mono } from './editorTheme';
 import { buildSignatureHelpExtension } from './signatureHelp';
 
 // ---------------------------------------------------------------------------
@@ -130,7 +131,9 @@ const buildCompletionSource =
       options: items.map(item => ({
         label: item.label,
         type: item.kind, // "function" | "variable" | "keyword" — CM6 uses these for icons
-        detail: item.detail || undefined,
+        detail:
+          (item.detail.startsWith(item.label + '(') ? item.detail.slice(item.label.length) : item.detail) ||
+          undefined,
         info: item.info || undefined,
         boost: item.boost,
       })),
@@ -331,13 +334,7 @@ const buildGoToDefinition = (
 // Theme for tooltips and docs
 // ---------------------------------------------------------------------------
 
-const mono = "'IBM Plex Mono', 'Hack', 'Roboto Mono', monospace";
-
 const analysisTheme = EditorView.baseTheme({
-  '.cm-tooltip': {
-    border: '1px solid #555 !important',
-    borderRadius: '0 !important',
-  },
   // CM shrinks a tooltip that doesn't fit; the docs body scrolls inside it
   '.cm-tooltip.cm-tooltip-hover': { maxHeight: '50vh', overflowY: 'auto' },
   '.cm-tooltip.cm-tooltip-sighelp': { maxHeight: '40vh', overflowY: 'auto' },
@@ -348,7 +345,6 @@ const analysisTheme = EditorView.baseTheme({
     lineHeight: '1.45',
     maxWidth: '560px',
     color: '#ccc',
-    background: '#1a1a1a',
   },
   '.cm-docs code': {
     background: 'rgba(255,255,255,0.08)',
@@ -360,7 +356,7 @@ const analysisTheme = EditorView.baseTheme({
     fontWeight: '600',
   },
   '.cm-docs-header': { display: 'flex', alignItems: 'baseline', gap: '8px' },
-  '.cm-docs-sig': { whiteSpace: 'pre-wrap', wordBreak: 'break-word', color: '#ddd' },
+  '.cm-docs-sig': { whiteSpace: 'pre-wrap', wordBreak: 'break-word', color: '#ddd', fontFamily: codeFont },
   '.cm-docs-fn': { color: '#f0f0f0', fontWeight: '600' },
   '.cm-docs-type, .cm-docs-default, .cm-docs-ret': { color: '#8a8a8a' },
   '.cm-docs-param-name': { color: '#e8e8e8', fontWeight: '600' },
@@ -413,26 +409,6 @@ const analysisTheme = EditorView.baseTheme({
     fontSize: '12px',
   },
   '.cm-goto-link': { textDecoration: 'underline', cursor: 'pointer' },
-  '.cm-tooltip-autocomplete': {
-    borderRadius: '0 !important',
-  },
-  '.cm-tooltip-autocomplete > ul': {
-    fontFamily: mono,
-    fontSize: '13px',
-  },
-  '.cm-tooltip-autocomplete > ul > li': {
-    borderRadius: '0 !important',
-  },
-  '.cm-completionInfo': {
-    borderRadius: '0 !important',
-    borderLeft: '1px solid #555 !important',
-    padding: '4px 8px',
-    fontFamily: mono,
-    fontSize: '12px',
-  },
-  '.cm-diagnostic': {
-    borderRadius: '0 !important',
-  },
 });
 
 // ---------------------------------------------------------------------------
