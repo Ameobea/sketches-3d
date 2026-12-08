@@ -11,9 +11,7 @@ use mesh::{linked_mesh::Vec3, LinkedMesh};
 use nalgebra::{Matrix3, Matrix4};
 use point_distribute::MeshSurfaceSampler;
 
-use crate::{
-  Callable, ErrorStack, EvalCtx, ManifoldHandle, MeshHandle, Sequence, Value, EMPTY_KWARGS,
-};
+use crate::{Callable, ErrorStack, EvalCtx, MeshHandle, Sequence, Value, EMPTY_KWARGS};
 
 #[derive(Clone, Debug)]
 pub(crate) struct IntRange {
@@ -1083,14 +1081,11 @@ impl Sequence for ApplyTransformsSeq {
       }
       let mut new_mesh = (*mesh.mesh).clone();
       new_mesh.bake_transform(mesh.transform);
-      Ok(Value::Mesh(Rc::new(MeshHandle {
-        mesh: Rc::new(new_mesh),
-        transform: Matrix4::identity(),
-        manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-        aabb: RefCell::new(None),
-        bvh: RefCell::new(None),
-        material: mesh.material.clone(),
-      })))
+      Ok(Value::Mesh(Rc::new(MeshHandle::new_with(
+        Rc::new(new_mesh),
+        Matrix4::identity(),
+        mesh.material.clone(),
+      ))))
     }))
   }
 }

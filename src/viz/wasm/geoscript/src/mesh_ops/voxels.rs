@@ -1,4 +1,4 @@
-use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+use std::{collections::VecDeque, rc::Rc};
 
 use bitvec::prelude::*;
 use fxhash::FxHashMap;
@@ -8,7 +8,7 @@ use mesh::{
 };
 use smallvec::SmallVec;
 
-use crate::{materials::Material, ErrorStack, ManifoldHandle, MeshHandle};
+use crate::{materials::Material, ErrorStack, MeshHandle};
 
 /// Returns a buffer that can be indexed by [z * dims[0] * dims[1] + y * dims[0] + x].  Each
 /// voxel is represented by a byte where 0 is empty and numbers > 1 mean it is filled with material
@@ -158,14 +158,7 @@ pub fn sample_voxels(
       ));
     } else {
       let mesh = LinkedMesh::from_indexed_vertices(verts_slice, &indices, None, None);
-      let mesh = MeshHandle {
-        mesh: Rc::new(mesh),
-        transform: Mat4::identity(),
-        manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-        aabb: RefCell::new(None),
-        bvh: RefCell::new(None),
-        material: materials.get(i).cloned(),
-      };
+      let mesh = MeshHandle::new_with(Rc::new(mesh), Mat4::identity(), materials.get(i).cloned());
       out_meshes.push(mesh);
     }
   }

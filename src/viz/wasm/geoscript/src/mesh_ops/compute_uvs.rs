@@ -1,6 +1,5 @@
 use crate::ValueMap;
 use std::{
-  cell::RefCell,
   f32::consts::TAU,
   hash::{Hash, Hasher},
   rc::Rc,
@@ -19,7 +18,7 @@ use nalgebra::Matrix3;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::wasm_bindgen;
 
-use crate::{ErrorStack, ManifoldHandle, MeshHandle, Value};
+use crate::{ErrorStack, MeshHandle, Value};
 
 pub(crate) fn orthonormal_basis(normal: Vec3) -> (Vec3, Vec3) {
   Plane { normal, w: 0. }.compute_basis()
@@ -582,14 +581,7 @@ fn rebuild_split_mesh(
   out.separate_vertices_and_compute_normals();
   out.flags |= mesh_flags::NO_WELD;
 
-  MeshHandle {
-    mesh: Rc::new(out),
-    transform: src.transform,
-    manifold_handle: Rc::new(ManifoldHandle::new(0)),
-    aabb: RefCell::new(None),
-    bvh: RefCell::new(None),
-    material: src.material.clone(),
-  }
+  MeshHandle::new_with(Rc::new(out), src.transform, src.material.clone())
 }
 
 struct TubeOptions {
@@ -891,14 +883,11 @@ fn planar_uvs(mesh: &MeshHandle, scale: f32) -> Result<MeshHandle, ErrorStack> {
     .vertex_channels
     .insert(attrs::TANGENT.to_owned(), tan_ch);
 
-  Ok(MeshHandle {
-    mesh: Rc::new(out),
-    transform: mesh.transform,
-    manifold_handle: Rc::new(ManifoldHandle::new(0)),
-    aabb: RefCell::new(None),
-    bvh: RefCell::new(None),
-    material: mesh.material.clone(),
-  })
+  Ok(MeshHandle::new_with(
+    Rc::new(out),
+    mesh.transform,
+    mesh.material.clone(),
+  ))
 }
 
 pub(super) fn attach_uv_tangent(

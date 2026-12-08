@@ -1,17 +1,15 @@
 use super::prelude::*;
 use crate::builtins::*;
 
-const WORLEY_NOISE_DOC_1: &str = r#"Distance function used to sample the noise.  Must be one of the following: "euclidean" (default), "euclidean_squared", "manhattan", "chebyshev", or "quadratic"."#;
+const WORLEY_RANGE_FN_DOC: &str = r#"Distance function used to sample the noise.  Must be one of the following: "euclidean" (default), "euclidean_squared", "manhattan", "chebyshev", or "quadratic"."#;
 
-const WORLEY_NOISE_DOC_2: &str = r#"Flag to control whether distances or values are returned.  Must be either "distance" (default) or "value"."#;
-
-const WORLEY_NOISE_DOC_3: &str = r#"Distance function used to sample the noise.  Must be one of the following: "euclidean" (default), "euclidean_squared", "manhattan", "chebyshev", or "quadratic"."#;
-
-const WORLEY_NOISE_DOC_4: &str = r#"Flag to control whether distances or values are returned.  Must be either "distance" (default) or "value"."#;
+const WORLEY_RETURN_TYPE_DOC: &str = r#"Flag to control whether distances or values are returned.  Must be either "distance" (default) or "value"."#;
 
 pub const DEFS: &[FnDef] = &[
   def("randf")
-    .imp(imp!(randf_impl(ctx, def_ix, arg_refs, args, kwargs)))
+    .imp(builtin_fn!(randf, |c| {
+      randf_impl(c.ctx.rng(), c.def_ix, c.arg_refs, c.args, c.kwargs)
+    }))
     .sigs(sigs![
       sig(
         "float",
@@ -21,7 +19,10 @@ pub const DEFS: &[FnDef] = &[
       sig("float", "Returns a random float between 0. and 1.", args![]),
     ]),
   def("srandf")
-    .imp(imp!(srandf_impl(def_ix, arg_refs, args, kwargs)))
+    .imp(builtin_fn!(srandf, |c| {
+      let mut rng = rng_from_i64_seed(c.arg(0).as_int().unwrap());
+      randf_impl(&mut rng, c.def_ix, &c.arg_refs[1..], c.args, c.kwargs)
+    }))
     .sigs(sigs![
       sig(
         "float",
@@ -35,7 +36,9 @@ pub const DEFS: &[FnDef] = &[
       ),
     ]),
   def("randi")
-    .imp(imp!(randi_impl(ctx, def_ix, arg_refs, args, kwargs)))
+    .imp(builtin_fn!(randi, |c| {
+      randi_impl(c.ctx.rng(), c.def_ix, c.arg_refs, c.args, c.kwargs)
+    }))
     .sigs(sigs![
       sig(
         "int",
@@ -49,7 +52,10 @@ pub const DEFS: &[FnDef] = &[
       ),
     ]),
   def("srandi")
-    .imp(imp!(srandi_impl(def_ix, arg_refs, args, kwargs)))
+    .imp(builtin_fn!(srandi, |c| {
+      let mut rng = rng_from_i64_seed(c.arg(0).as_int().unwrap());
+      randi_impl(&mut rng, c.def_ix, &c.arg_refs[1..], c.args, c.kwargs)
+    }))
     .sigs(sigs![
       sig(
         "int",
@@ -65,7 +71,9 @@ pub const DEFS: &[FnDef] = &[
       ),
     ]),
   def("randv")
-    .imp(imp!(randv_impl(ctx, def_ix, arg_refs, args, kwargs)))
+    .imp(builtin_fn!(randv, |c| {
+      randv_impl(c.ctx.rng(), c.def_ix, c.arg_refs, c.args, c.kwargs)
+    }))
     .aliases(&["randv3"])
     .sigs(sigs![
       sig(
@@ -86,7 +94,10 @@ pub const DEFS: &[FnDef] = &[
       ),
     ]),
   def("srandv")
-    .imp(imp!(srandv_impl(def_ix, arg_refs, args, kwargs)))
+    .imp(builtin_fn!(srandv, |c| {
+      let mut rng = rng_from_i64_seed(c.arg(0).as_int().unwrap());
+      randv_impl(&mut rng, c.def_ix, &c.arg_refs[1..], c.args, c.kwargs)
+    }))
     .sigs(sigs![
       sig(
         "vec3",
@@ -273,10 +284,10 @@ pub const DEFS: &[FnDef] = &[
           arg("seed", "int").default(|| Value::Int(0)),
           arg("range_fn", "str")
             .default(|| Value::String("euclidean".to_owned()))
-            .doc(WORLEY_NOISE_DOC_1),
+            .doc(WORLEY_RANGE_FN_DOC),
           arg("return_type", "str")
             .default(|| Value::String("distance".to_owned()))
-            .doc(WORLEY_NOISE_DOC_2),
+            .doc(WORLEY_RETURN_TYPE_DOC),
         ]
       ),
       sig(
@@ -287,10 +298,10 @@ pub const DEFS: &[FnDef] = &[
           arg("seed", "int").default(|| Value::Int(0)),
           arg("range_fn", "str")
             .default(|| Value::String("euclidean".to_owned()))
-            .doc(WORLEY_NOISE_DOC_3),
+            .doc(WORLEY_RANGE_FN_DOC),
           arg("return_type", "str")
             .default(|| Value::String("distance".to_owned()))
-            .doc(WORLEY_NOISE_DOC_4),
+            .doc(WORLEY_RETURN_TYPE_DOC),
         ]
       ),
     ]),

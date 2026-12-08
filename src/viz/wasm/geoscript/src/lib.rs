@@ -749,13 +749,21 @@ impl MeshHandle {
   }
 
   fn new(mesh: Rc<LinkedMesh<()>>) -> Self {
+    Self::new_with(mesh, Matrix4::identity(), None)
+  }
+
+  fn new_with(
+    mesh: Rc<LinkedMesh<()>>,
+    transform: Matrix4<f32>,
+    material: Option<Rc<Material>>,
+  ) -> Self {
     Self {
       mesh,
-      transform: Matrix4::identity(),
-      manifold_handle: Rc::new(ManifoldHandle::new(0)),
+      transform,
+      manifold_handle: Rc::new(ManifoldHandle::new_empty()),
       aabb: RefCell::new(None),
       bvh: RefCell::new(None),
-      material: None,
+      material,
     }
   }
 

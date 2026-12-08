@@ -154,7 +154,7 @@ pub const DEFS: &[FnDef] = &[
     ]),
   def("neg")
     .imp(builtin_fn!(neg, |c| {
-      let val = c.arg_refs[0].resolve(c.args, c.kwargs);
+      let val = c.arg(0);
       neg_impl(c.def_ix, val.clone())
     }))
     .sigs(sigs![
@@ -193,7 +193,7 @@ pub const DEFS: &[FnDef] = &[
     ]),
   def("pos")
     .imp(builtin_fn!(pos, |c| {
-      let val = c.arg_refs[0].resolve(c.args, c.kwargs);
+      let val = c.arg(0);
       pos_impl(c.def_ix, val)
     }))
     .sigs(sigs![
@@ -270,33 +270,31 @@ pub const DEFS: &[FnDef] = &[
         args![arg("x", "vec3"),]
       ),
     ]),
-  def("sqrt")
-    .imp(imp!(sqrt_impl(def_ix, arg_refs, args, kwargs)))
-    .sigs(sigs![
-      sig("float", "Square Root", args![arg("value", "num"),]),
-      sig(
-        "vec3",
-        "Component-wise square root of a Vec3",
-        args![arg("value", "vec3"),]
-      ),
-      sig(
-        "vec2",
-        "Component-wise square root of a Vec2",
-        args![arg("value", "vec2"),]
-      ),
-      sig(
-        "texture",
-        "Applies the square root to every channel of a texture",
-        args![arg("value", "texture"),]
-      ),
-      sig(
-        "vec4",
-        "Component-wise square root of a Vec4",
-        args![arg("value", "vec4"),]
-      ),
-    ]),
+  def("sqrt").imp(componentwise!(sqrt, f32::sqrt)).sigs(sigs![
+    sig("float", "Square Root", args![arg("value", "num"),]),
+    sig(
+      "vec3",
+      "Component-wise square root of a Vec3",
+      args![arg("value", "vec3"),]
+    ),
+    sig(
+      "vec2",
+      "Component-wise square root of a Vec2",
+      args![arg("value", "vec2"),]
+    ),
+    sig(
+      "texture",
+      "Applies the square root to every channel of a texture",
+      args![arg("value", "texture"),]
+    ),
+    sig(
+      "vec4",
+      "Component-wise square root of a Vec4",
+      args![arg("value", "vec4"),]
+    ),
+  ]),
   def("sigmoid")
-    .imp(imp!(sigmoid_impl(def_ix, arg_refs, args, kwargs)))
+    .imp(componentwise!(sigmoid, dmath::sigmoid))
     .sigs(sigs![
       sig("float", "Sigmoid function", args![arg("value", "num"),]),
       sig(
@@ -322,8 +320,8 @@ pub const DEFS: &[FnDef] = &[
     ]),
   def("add")
     .imp(builtin_fn!(add, |c| {
-      let lhs = c.arg_refs[0].resolve(c.args, c.kwargs);
-      let rhs = c.arg_refs[1].resolve(c.args, c.kwargs);
+      let lhs = c.arg(0);
+      let rhs = c.arg(1);
       add_impl(c.def_ix, lhs.clone(), rhs.clone())
     }))
     .sigs(sigs![
@@ -439,8 +437,8 @@ pub const DEFS: &[FnDef] = &[
     ]),
   def("sub")
     .imp(builtin_fn!(sub, |c| {
-      let lhs = c.arg_refs[0].resolve(c.args, c.kwargs);
-      let rhs = c.arg_refs[1].resolve(c.args, c.kwargs);
+      let lhs = c.arg(0);
+      let rhs = c.arg(1);
       sub_impl(c.ctx, c.def_ix, lhs.clone(), rhs.clone())
     }))
     .sigs(sigs![
@@ -565,8 +563,8 @@ pub const DEFS: &[FnDef] = &[
     ]),
   def("mul")
     .imp(builtin_fn!(mul, |c| {
-      let lhs = c.arg_refs[0].resolve(c.args, c.kwargs);
-      let rhs = c.arg_refs[1].resolve(c.args, c.kwargs);
+      let lhs = c.arg(0);
+      let rhs = c.arg(1);
       mul_impl(c.def_ix, lhs.clone(), rhs.clone())
     }))
     .sigs(sigs![
@@ -704,8 +702,8 @@ pub const DEFS: &[FnDef] = &[
     ]),
   def("div")
     .imp(builtin_fn!(div, |c| {
-      let lhs = c.arg_refs[0].resolve(c.args, c.kwargs);
-      let rhs = c.arg_refs[1].resolve(c.args, c.kwargs);
+      let lhs = c.arg(0);
+      let rhs = c.arg(1);
       div_impl(c.def_ix, lhs.clone(), rhs.clone())
     }))
     .sigs(sigs![
@@ -795,9 +793,9 @@ pub const DEFS: &[FnDef] = &[
       ),
     ]),
   def("mod")
-    .imp(builtin_fn!(max, |c| {
-      let lhs = c.arg_refs[0].resolve(c.args, c.kwargs);
-      let rhs = c.arg_refs[1].resolve(c.args, c.kwargs);
+    .imp(builtin_fn!(mod, |c| {
+      let lhs = c.arg(0);
+      let rhs = c.arg(1);
       mod_impl(c.def_ix, lhs.clone(), rhs.clone())
     }))
     .sigs(sigs![
@@ -827,7 +825,7 @@ pub const DEFS: &[FnDef] = &[
     .imp(builtin_fn!(max, |c| match c.def_ix {
       8 => sort::min_max_seq_impl::<true>(c.ctx, c.arg_refs, c.args, c.kwargs),
       sdf2d::MIN_MAX_SDF_DEF_IX => sdf2d::min_max::<true>(c.arg_refs, c.args, c.kwargs),
-      _ => max_impl(c.def_ix, c.arg_refs, c.args, c.kwargs),
+      _ => min_max_impl(c.def_ix, c.arg(0), c.arg(1), "max", i64::max, f32::max),
     }))
     .sigs(sigs![
       sig(
@@ -896,7 +894,7 @@ pub const DEFS: &[FnDef] = &[
     .imp(builtin_fn!(min, |c| match c.def_ix {
       8 => sort::min_max_seq_impl::<false>(c.ctx, c.arg_refs, c.args, c.kwargs),
       sdf2d::MIN_MAX_SDF_DEF_IX => sdf2d::min_max::<false>(c.arg_refs, c.args, c.kwargs),
-      _ => min_impl(c.def_ix, c.arg_refs, c.args, c.kwargs),
+      _ => min_max_impl(c.def_ix, c.arg(0), c.arg(1), "min", i64::min, f32::min),
     }))
     .sigs(sigs![
       sig(
@@ -962,7 +960,15 @@ pub const DEFS: &[FnDef] = &[
       ),
     ]),
   def("clamp")
-    .imp(imp!(clamp_impl(def_ix, arg_refs, args, kwargs)))
+    .imp(builtin_fn!(clamp, |c| {
+      let (min, max, value) = (c.arg(0), c.arg(1), c.arg(2));
+      if c.def_ix == 0 {
+        let (min, max) = (min.as_int().unwrap(), max.as_int().unwrap());
+        return Ok(Value::Int(clampi(value.as_int().unwrap(), min, max)));
+      }
+      let (min, max) = (min.as_float().unwrap(), max.as_float().unwrap());
+      map_components(c.def_ix - 1, value, |x| clampf(x, min, max))
+    }))
     .sigs(sigs![
       sig(
         "int",
@@ -999,87 +1005,81 @@ pub const DEFS: &[FnDef] = &[
         args![arg("min", "num"), arg("max", "num"), arg("value", "vec4"),]
       ),
     ]),
-  def("sin")
-    .imp(imp!(sin_impl(def_ix, arg_refs, args, kwargs)))
-    .sigs(sigs![
-      sig(
-        "float",
-        "Returns the sine of a numeric value",
-        args![arg("value", "num"),]
-      ),
-      sig(
-        "vec3",
-        "Returns the sine of each component of a Vec3",
-        args![arg("value", "vec3"),]
-      ),
-      sig(
-        "vec2",
-        "Returns a Vec2 with the sine of each component",
-        args![arg("value", "vec2"),]
-      ),
-      sig(
-        "texture",
-        "Applies sine to every channel of a texture",
-        args![arg("value", "texture"),]
-      ),
-      sig(
-        "vec4",
-        "Returns the sine of each component of a Vec4",
-        args![arg("value", "vec4"),]
-      ),
-    ]),
-  def("cos")
-    .imp(imp!(cos_impl(def_ix, arg_refs, args, kwargs)))
-    .sigs(sigs![
-      sig("float", "Cosine", args![arg("value", "num"),]),
-      sig(
-        "vec3",
-        "Returns a Vec3 with the cosine of each component",
-        args![arg("value", "vec3"),]
-      ),
-      sig(
-        "vec2",
-        "Returns a Vec2 with the cosine of each component",
-        args![arg("value", "vec2"),]
-      ),
-      sig(
-        "texture",
-        "Applies cosine to every channel of a texture",
-        args![arg("value", "texture"),]
-      ),
-      sig(
-        "vec4",
-        "Returns a Vec4 with the cosine of each component",
-        args![arg("value", "vec4"),]
-      ),
-    ]),
-  def("tan")
-    .imp(imp!(tan_impl(def_ix, arg_refs, args, kwargs)))
-    .sigs(sigs![
-      sig("float", "Tangent", args![arg("value", "num"),]),
-      sig(
-        "vec3",
-        "Returns the tangent of each component of a Vec3",
-        args![arg("value", "vec3"),]
-      ),
-      sig(
-        "vec2",
-        "Returns a Vec2 with the tangent of each component",
-        args![arg("value", "vec2"),]
-      ),
-      sig(
-        "texture",
-        "Applies tangent to every channel of a texture",
-        args![arg("value", "texture"),]
-      ),
-      sig(
-        "vec4",
-        "Returns the tangent of each component of a Vec4",
-        args![arg("value", "vec4"),]
-      ),
-    ]),
+  def("sin").imp(componentwise!(sin, dmath::sin)).sigs(sigs![
+    sig(
+      "float",
+      "Returns the sine of a numeric value",
+      args![arg("value", "num"),]
+    ),
+    sig(
+      "vec3",
+      "Returns the sine of each component of a Vec3",
+      args![arg("value", "vec3"),]
+    ),
+    sig(
+      "vec2",
+      "Returns a Vec2 with the sine of each component",
+      args![arg("value", "vec2"),]
+    ),
+    sig(
+      "texture",
+      "Applies sine to every channel of a texture",
+      args![arg("value", "texture"),]
+    ),
+    sig(
+      "vec4",
+      "Returns the sine of each component of a Vec4",
+      args![arg("value", "vec4"),]
+    ),
+  ]),
+  def("cos").imp(componentwise!(cos, dmath::cos)).sigs(sigs![
+    sig("float", "Cosine", args![arg("value", "num"),]),
+    sig(
+      "vec3",
+      "Returns a Vec3 with the cosine of each component",
+      args![arg("value", "vec3"),]
+    ),
+    sig(
+      "vec2",
+      "Returns a Vec2 with the cosine of each component",
+      args![arg("value", "vec2"),]
+    ),
+    sig(
+      "texture",
+      "Applies cosine to every channel of a texture",
+      args![arg("value", "texture"),]
+    ),
+    sig(
+      "vec4",
+      "Returns a Vec4 with the cosine of each component",
+      args![arg("value", "vec4"),]
+    ),
+  ]),
+  def("tan").imp(componentwise!(tan, dmath::tan)).sigs(sigs![
+    sig("float", "Tangent", args![arg("value", "num"),]),
+    sig(
+      "vec3",
+      "Returns the tangent of each component of a Vec3",
+      args![arg("value", "vec3"),]
+    ),
+    sig(
+      "vec2",
+      "Returns a Vec2 with the tangent of each component",
+      args![arg("value", "vec2"),]
+    ),
+    sig(
+      "texture",
+      "Applies tangent to every channel of a texture",
+      args![arg("value", "texture"),]
+    ),
+    sig(
+      "vec4",
+      "Returns the tangent of each component of a Vec4",
+      args![arg("value", "vec4"),]
+    ),
+  ]),
   def("sinh")
-    .imp(imp!(sinh_impl(def_ix, arg_refs, args, kwargs)))
+    .imp(componentwise!(sinh, dmath::sinh))
     .sigs(sigs![
       sig(
         "float",
@@ -1098,7 +1098,7 @@ pub const DEFS: &[FnDef] = &[
       ),
     ]),
   def("cosh")
-    .imp(imp!(cosh_impl(def_ix, arg_refs, args, kwargs)))
+    .imp(componentwise!(cosh, dmath::cosh))
     .sigs(sigs![
       sig(
         "float",
@@ -1117,7 +1117,7 @@ pub const DEFS: &[FnDef] = &[
       ),
     ]),
   def("tanh")
-    .imp(imp!(tanh_impl(def_ix, arg_refs, args, kwargs)))
+    .imp(componentwise!(tanh, dmath::tanh))
     .sigs(sigs![
       sig(
         "float",
@@ -1136,7 +1136,7 @@ pub const DEFS: &[FnDef] = &[
       ),
     ]),
   def("acos")
-    .imp(imp!(acos_impl(def_ix, arg_refs, args, kwargs)))
+    .imp(componentwise!(acos, dmath::acos))
     .sigs(sigs![
       sig(
         "float",
@@ -1165,7 +1165,7 @@ pub const DEFS: &[FnDef] = &[
       ),
     ]),
   def("asin")
-    .imp(imp!(asin_impl(def_ix, arg_refs, args, kwargs)))
+    .imp(componentwise!(asin, dmath::asin))
     .sigs(sigs![
       sig(
         "float",
@@ -1194,7 +1194,7 @@ pub const DEFS: &[FnDef] = &[
       ),
     ]),
   def("atan")
-    .imp(imp!(atan_impl(def_ix, arg_refs, args, kwargs)))
+    .imp(componentwise!(atan, dmath::atan))
     .sigs(sigs![
       sig(
         "float",
@@ -1254,7 +1254,10 @@ pub const DEFS: &[FnDef] = &[
       ),
     ]),
   def("pow")
-    .imp(imp!(pow_impl(def_ix, arg_refs, args, kwargs)))
+    .imp(builtin_fn!(pow, |c| {
+      let exponent = c.arg(1).as_float().unwrap();
+      map_components(c.def_ix, c.arg(0), |x| dmath::powf(x, exponent))
+    }))
     .sigs(sigs![
       // TODO: should split into int and float versions
       sig(
@@ -1283,37 +1286,35 @@ pub const DEFS: &[FnDef] = &[
         args![arg("base", "vec4"), arg("exponent", "num"),]
       ),
     ]),
-  def("exp")
-    .imp(imp!(exp_impl(def_ix, arg_refs, args, kwargs)))
-    .sigs(sigs![
-      sig(
-        "float",
-        "Returns the exponential of a numeric value",
-        args![arg("value", "num"),]
-      ),
-      sig(
-        "vec3",
-        "Returns a Vec3 with the exponential of each component",
-        args![arg("value", "vec3"),]
-      ),
-      sig(
-        "vec2",
-        "Returns a Vec2 with the exponential of each component",
-        args![arg("value", "vec2"),]
-      ),
-      sig(
-        "texture",
-        "Applies e^x to every channel of a texture",
-        args![arg("value", "texture"),]
-      ),
-      sig(
-        "vec4",
-        "Returns a Vec4 with the exponential of each component",
-        args![arg("value", "vec4"),]
-      ),
-    ]),
+  def("exp").imp(componentwise!(exp, dmath::exp)).sigs(sigs![
+    sig(
+      "float",
+      "Returns the exponential of a numeric value",
+      args![arg("value", "num"),]
+    ),
+    sig(
+      "vec3",
+      "Returns a Vec3 with the exponential of each component",
+      args![arg("value", "vec3"),]
+    ),
+    sig(
+      "vec2",
+      "Returns a Vec2 with the exponential of each component",
+      args![arg("value", "vec2"),]
+    ),
+    sig(
+      "texture",
+      "Applies e^x to every channel of a texture",
+      args![arg("value", "texture"),]
+    ),
+    sig(
+      "vec4",
+      "Returns a Vec4 with the exponential of each component",
+      args![arg("value", "vec4"),]
+    ),
+  ]),
   def("log10")
-    .imp(imp!(log10_impl(def_ix, arg_refs, args, kwargs)))
+    .imp(componentwise!(log10, dmath::log10))
     .sigs(sigs![
       sig(
         "float",
@@ -1332,7 +1333,7 @@ pub const DEFS: &[FnDef] = &[
       ),
     ]),
   def("log2")
-    .imp(imp!(log2_impl(def_ix, arg_refs, args, kwargs)))
+    .imp(componentwise!(log2, dmath::log2))
     .sigs(sigs![
       sig(
         "float",
@@ -1360,27 +1361,25 @@ pub const DEFS: &[FnDef] = &[
         args![arg("value", "vec4"),]
       ),
     ]),
-  def("ln")
-    .imp(imp!(ln_impl(def_ix, arg_refs, args, kwargs)))
-    .sigs(sigs![
-      sig(
-        "float",
-        "Returns the natural logarithm of a numeric value",
-        args![arg("value", "num"),]
-      ),
-      sig(
-        "vec3",
-        "Returns a Vec3 with the natural logarithm of each component",
-        args![arg("value", "vec3"),]
-      ),
-      sig(
-        "vec2",
-        "Returns a Vec2 with the natural logarithm of each component",
-        args![arg("value", "vec2"),]
-      ),
-    ]),
+  def("ln").imp(componentwise!(ln, dmath::ln)).sigs(sigs![
+    sig(
+      "float",
+      "Returns the natural logarithm of a numeric value",
+      args![arg("value", "num"),]
+    ),
+    sig(
+      "vec3",
+      "Returns a Vec3 with the natural logarithm of each component",
+      args![arg("value", "vec3"),]
+    ),
+    sig(
+      "vec2",
+      "Returns a Vec2 with the natural logarithm of each component",
+      args![arg("value", "vec2"),]
+    ),
+  ]),
   def("trunc")
-    .imp(imp!(trunc_impl(def_ix, arg_refs, args, kwargs)))
+    .imp(componentwise!(trunc, f32::trunc))
     .sigs(sigs![
       sig(
         "float",
@@ -1409,7 +1408,7 @@ pub const DEFS: &[FnDef] = &[
       ),
     ]),
   def("fract")
-    .imp(imp!(fract_impl(def_ix, arg_refs, args, kwargs)))
+    .imp(componentwise!(fract, f32::fract))
     .sigs(sigs![
       sig(
         "float",
@@ -1438,7 +1437,7 @@ pub const DEFS: &[FnDef] = &[
       ),
     ]),
   def("round")
-    .imp(imp!(round_impl(def_ix, arg_refs, args, kwargs)))
+    .imp(componentwise!(round, f32::round))
     .sigs(sigs![
       sig(
         "float",
@@ -1466,37 +1465,35 @@ pub const DEFS: &[FnDef] = &[
         args![arg("value", "vec4"),]
       ),
     ]),
-  def("ceil")
-    .imp(imp!(ceil_impl(def_ix, arg_refs, args, kwargs)))
-    .sigs(sigs![
-      sig(
-        "float",
-        "Rounds a numeric value up to the nearest integer",
-        args![arg("value", "num"),]
-      ),
-      sig(
-        "vec3",
-        "Rounds each component of a Vec3 up to the nearest integer",
-        args![arg("value", "vec3"),]
-      ),
-      sig(
-        "vec2",
-        "Rounds each component of a Vec2 up to the nearest integer",
-        args![arg("value", "vec2"),]
-      ),
-      sig(
-        "texture",
-        "Applies ceil to every channel of a texture",
-        args![arg("value", "texture"),]
-      ),
-      sig(
-        "vec4",
-        "Rounds each component of a Vec4 up to the nearest integer",
-        args![arg("value", "vec4"),]
-      ),
-    ]),
+  def("ceil").imp(componentwise!(ceil, f32::ceil)).sigs(sigs![
+    sig(
+      "float",
+      "Rounds a numeric value up to the nearest integer",
+      args![arg("value", "num"),]
+    ),
+    sig(
+      "vec3",
+      "Rounds each component of a Vec3 up to the nearest integer",
+      args![arg("value", "vec3"),]
+    ),
+    sig(
+      "vec2",
+      "Rounds each component of a Vec2 up to the nearest integer",
+      args![arg("value", "vec2"),]
+    ),
+    sig(
+      "texture",
+      "Applies ceil to every channel of a texture",
+      args![arg("value", "texture"),]
+    ),
+    sig(
+      "vec4",
+      "Rounds each component of a Vec4 up to the nearest integer",
+      args![arg("value", "vec4"),]
+    ),
+  ]),
   def("floor")
-    .imp(imp!(floor_impl(def_ix, arg_refs, args, kwargs)))
+    .imp(componentwise!(floor, f32::floor))
     .sigs(sigs![
       sig(
         "float",
@@ -1525,7 +1522,9 @@ pub const DEFS: &[FnDef] = &[
       ),
     ]),
   def("fix_float")
-    .imp(imp!(fix_float_impl(def_ix, arg_refs, args, kwargs)))
+    .imp(builtin_fn!(fix_float, |c| {
+      map_components(c.def_ix, c.arg(0), |x| if x.is_normal() { x } else { 0. })
+    }))
     .sigs(sigs![
       sig(
         "float",
@@ -1562,7 +1561,7 @@ pub const DEFS: &[FnDef] = &[
     ),]),
   def("gte")
     .imp(builtin_fn!(gte, |c| {
-      eval_numeric_bool_op(c.def_ix, c.arg_refs, c.args, c.kwargs, BoolOp::Gte)
+      numeric_bool_op_impl::<{ BoolOp::Gte }>(c.def_ix, c.arg(0), c.arg(1))
     }))
     .sigs(sigs![
       sig("bool", "`a >= b`", args![arg("a", "int"), arg("b", "int"),]),
@@ -1570,7 +1569,7 @@ pub const DEFS: &[FnDef] = &[
     ]),
   def("lte")
     .imp(builtin_fn!(lte, |c| {
-      eval_numeric_bool_op(c.def_ix, c.arg_refs, c.args, c.kwargs, BoolOp::Lte)
+      numeric_bool_op_impl::<{ BoolOp::Lte }>(c.def_ix, c.arg(0), c.arg(1))
     }))
     .sigs(sigs![
       sig("bool", "`a <= b`", args![arg("a", "int"), arg("b", "int"),]),
@@ -1578,7 +1577,7 @@ pub const DEFS: &[FnDef] = &[
     ]),
   def("gt")
     .imp(builtin_fn!(gt, |c| {
-      eval_numeric_bool_op(c.def_ix, c.arg_refs, c.args, c.kwargs, BoolOp::Gt)
+      numeric_bool_op_impl::<{ BoolOp::Gt }>(c.def_ix, c.arg(0), c.arg(1))
     }))
     .sigs(sigs![
       sig("bool", "`a > b`", args![arg("a", "int"), arg("b", "int"),]),
@@ -1586,7 +1585,7 @@ pub const DEFS: &[FnDef] = &[
     ]),
   def("lt")
     .imp(builtin_fn!(lt, |c| {
-      eval_numeric_bool_op(c.def_ix, c.arg_refs, c.args, c.kwargs, BoolOp::Lt)
+      numeric_bool_op_impl::<{ BoolOp::Lt }>(c.def_ix, c.arg(0), c.arg(1))
     }))
     .sigs(sigs![
       sig("bool", "`a < b`", args![arg("a", "int"), arg("b", "int"),]),
@@ -1594,8 +1593,8 @@ pub const DEFS: &[FnDef] = &[
     ]),
   def("eq")
     .imp(builtin_fn!(eq, |c| {
-      let lhs = c.arg_refs[0].resolve(c.args, c.kwargs);
-      let rhs = c.arg_refs[1].resolve(c.args, c.kwargs);
+      let lhs = c.arg(0);
+      let rhs = c.arg(1);
       eq_impl(c.def_ix, lhs, rhs)
     }))
     .sigs(sigs![
@@ -1612,8 +1611,8 @@ pub const DEFS: &[FnDef] = &[
     ]),
   def("neq")
     .imp(builtin_fn!(neq, |c| {
-      let lhs = c.arg_refs[0].resolve(c.args, c.kwargs);
-      let rhs = c.arg_refs[1].resolve(c.args, c.kwargs);
+      let lhs = c.arg(0);
+      let rhs = c.arg(1);
       neq_impl(c.def_ix, lhs, rhs)
     }))
     .sigs(sigs![

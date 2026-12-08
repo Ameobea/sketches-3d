@@ -847,14 +847,11 @@ pub(crate) fn split_by_field_impl(
     usize::from(!out.faces[fk].vertices.iter().any(|k| vals[k] < thr))
   });
   let wrap = |m: LinkedMesh<()>| {
-    Value::Mesh(Rc::new(MeshHandle {
-      mesh: Rc::new(m),
-      transform: mesh.transform,
-      manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-      aabb: Default::default(),
-      bvh: Default::default(),
-      material: mesh.material.clone(),
-    }))
+    Value::Mesh(Rc::new(MeshHandle::new_with(
+      Rc::new(m),
+      mesh.transform,
+      mesh.material.clone(),
+    )))
   };
   let outside = wrap(parts.pop().unwrap());
   let inside = wrap(parts.pop().unwrap());

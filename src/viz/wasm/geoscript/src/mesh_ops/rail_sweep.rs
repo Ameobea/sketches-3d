@@ -1,5 +1,5 @@
 use crate::ValueMap;
-use std::{cell::RefCell, f32::consts::PI, rc::Rc};
+use std::{f32::consts::PI, rc::Rc};
 
 use fxhash::FxHashMap;
 use mesh::{
@@ -8,15 +8,14 @@ use mesh::{
   slotmap_utils::vkey,
   LinkedMesh,
 };
-use nalgebra::Matrix4;
 
 use crate::{
   builtins::trace_path::{
     build_topology_samples, callable_path, normalize_guides, normalize_path_sampler_guides,
     path_or_callable,
   },
-  ArgRef, Callable, DynamicCallable, ErrorStack, EvalCtx, ManifoldHandle, MeshHandle, Sym, Value,
-  Vec2, EMPTY_KWARGS,
+  ArgRef, Callable, DynamicCallable, ErrorStack, EvalCtx, MeshHandle, Sym, Value, Vec2,
+  EMPTY_KWARGS,
 };
 
 use super::adaptive_sampler::{adaptive_sample_batched, adaptive_sample_fallible};
@@ -2742,14 +2741,7 @@ pub(crate) fn rail_sweep_impl(
         crease_angle_threshold,
       )?;
 
-      Ok(Value::Mesh(Rc::new(MeshHandle {
-        mesh: Rc::new(mesh),
-        transform: Matrix4::identity(),
-        manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-        aabb: RefCell::new(None),
-        bvh: RefCell::new(None),
-        material: None,
-      })))
+      Ok(Value::Mesh(Rc::new(MeshHandle::new(Rc::new(mesh)))))
     }
     _ => unimplemented!(),
   }

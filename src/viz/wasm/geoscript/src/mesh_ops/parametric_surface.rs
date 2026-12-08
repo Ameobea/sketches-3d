@@ -1,10 +1,9 @@
-use std::{cell::RefCell, rc::Rc};
+use std::rc::Rc;
 
 use fxhash::FxHashMap;
 use mesh::{linked_mesh::Vec3, LinkedMesh};
-use nalgebra::Matrix4;
 
-use crate::{ArgRef, ErrorStack, EvalCtx, ManifoldHandle, MeshHandle, Sym, Value, EMPTY_KWARGS};
+use crate::{ArgRef, ErrorStack, EvalCtx, MeshHandle, Sym, Value, EMPTY_KWARGS};
 
 use super::adaptive_sampler::adaptive_sample_fallible;
 use super::fku_stitch::{
@@ -429,14 +428,7 @@ pub(crate) fn parametric_surface_impl(
         },
       )?;
 
-      Ok(Value::Mesh(Rc::new(MeshHandle {
-        mesh: Rc::new(mesh),
-        transform: Matrix4::identity(),
-        manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-        aabb: RefCell::new(None),
-        bvh: RefCell::new(None),
-        material: None,
-      })))
+      Ok(Value::Mesh(Rc::new(MeshHandle::new(Rc::new(mesh)))))
     }
     _ => unimplemented!(),
   }

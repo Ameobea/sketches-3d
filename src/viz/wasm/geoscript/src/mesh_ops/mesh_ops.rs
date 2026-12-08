@@ -70,19 +70,9 @@ pub(crate) fn read_cgal_output_mesh(
   transform: Mat4,
   material: Option<Rc<crate::Material>>,
 ) -> Result<MeshHandle, ErrorStack> {
-  use crate::ManifoldHandle;
-  use std::cell::RefCell;
-
   let out_mesh = read_raw_cgal_output_mesh()?;
 
-  Ok(MeshHandle {
-    mesh: Rc::new(out_mesh),
-    transform,
-    manifold_handle: Rc::new(ManifoldHandle::new(0)),
-    aabb: RefCell::new(None),
-    bvh: RefCell::new(None),
-    material,
-  })
+  Ok(MeshHandle::new_with(Rc::new(out_mesh), transform, material))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -521,14 +511,7 @@ pub fn split_mesh_by_plane(
       ch.set(k, [n.x, n.y, n.z, 0.]);
     }
     m.vertex_channels.insert(NORMALS.to_owned(), ch);
-    carrier = MeshHandle {
-      mesh: Rc::new(m),
-      transform: mesh.transform,
-      manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-      aabb: Default::default(),
-      bvh: Default::default(),
-      material: mesh.material.clone(),
-    };
+    carrier = MeshHandle::new_with(Rc::new(m), mesh.transform, mesh.material.clone());
     &carrier
   } else {
     mesh

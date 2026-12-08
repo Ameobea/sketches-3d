@@ -2196,7 +2196,7 @@ pub const DEFS: &[FnDef] = &[
       ]
     ),]),
   def("text_to_mesh")
-    .imp(imp!(text_to_mesh_impl(def_ix, arg_refs, args, kwargs)))
+    .imp(imp!(text_to_mesh_impl(arg_refs, args, kwargs)))
     .examples(&[ex(69)])
     .sigs(sigs![sig(
       "mesh",
@@ -4087,7 +4087,7 @@ pub const DEFS: &[FnDef] = &[
     ),]),
   def("library_texture")
     .imp(builtin_fn!(library_texture, |c| {
-      let id = c.arg_refs[0].resolve(c.args, c.kwargs).as_int().unwrap();
+      let id = c.arg(0).as_int().unwrap();
       let id =
         u32::try_from(id).map_err(|_| ErrorStack::new(format!("Invalid texture id: {id}")))?;
       Ok(Value::Sampler(Rc::new(Sampler::Library(id))))
@@ -4100,7 +4100,7 @@ pub const DEFS: &[FnDef] = &[
     ),]),
   def("material")
     .imp(builtin_fn!(material, |c| {
-      let props = c.arg_refs[0].resolve(c.args, c.kwargs).as_map().unwrap();
+      let props = c.arg(0).as_map().unwrap();
       Ok(Value::Material(Rc::new(Material::define(c.ctx, props)?)))
     }))
     .sigs(sigs![sig(
@@ -4115,7 +4115,7 @@ pub const DEFS: &[FnDef] = &[
     ),]),
   def("with")
     .imp(builtin_fn!(with, |c| {
-      let overrides = c.arg_refs[0].resolve(c.args, c.kwargs).as_map().unwrap();
+      let overrides = c.arg(0).as_map().unwrap();
       let material = c.arg_refs[1]
         .resolve(c.args, c.kwargs)
         .as_material(c.ctx)

@@ -13,8 +13,6 @@ use mesh::slotmap_utils::vkey;
 #[cfg(any(target_arch = "wasm32", test))]
 use mesh::LinkedMesh;
 
-#[cfg(target_arch = "wasm32")]
-use crate::ManifoldHandle;
 use crate::{ErrorStack, MeshHandle};
 
 #[cfg(target_arch = "wasm32")]
@@ -326,14 +324,11 @@ fn simplify_impl(
       vertex_locks.fill(1);
       continue;
     }
-    let out = MeshHandle {
-      mesh: Rc::new(rebuild(source, &keys, &result, preserve_normals)),
-      transform: mesh.transform,
-      manifold_handle: Rc::new(ManifoldHandle::new(0)),
-      aabb: RefCell::new(None),
-      bvh: RefCell::new(None),
-      material: mesh.material.clone(),
-    };
+    let out = MeshHandle::new_with(
+      Rc::new(rebuild(source, &keys, &result, preserve_normals)),
+      mesh.transform,
+      mesh.material.clone(),
+    );
     // Closed outputs are validated through the solid importer, which also catches pinched
     // vertices; open ones can't be imported, so only their edge incidence is checked.
     let bad = if open {

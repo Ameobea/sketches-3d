@@ -135,7 +135,7 @@ pub const DEFS: &[FnDef] = &[
       ]
     ),]),
   def("text_to_svg")
-    .imp(imp!(text_to_svg_impl(def_ix, arg_refs, args, kwargs)))
+    .imp(imp!(text_to_svg_impl(arg_refs, args, kwargs)))
     .sigs(sigs![sig(
       "str",
       "Fetches the SVG path data string for the given text in the specified font. Requires an \
@@ -1434,7 +1434,7 @@ pub const DEFS: &[FnDef] = &[
     ),]),
   def("close_all")
     .imp(builtin_fn!(close_all, |c| {
-      let path = c.arg_refs[0].resolve(c.args, c.kwargs).as_path().unwrap();
+      let path = c.arg(0).as_path().unwrap();
       Ok(Value::Path(Rc::new(path.close_all()?)))
     }))
     .sigs(sigs![sig(

@@ -26,18 +26,15 @@ use crate::{
     tessellate_polygon::clear_straddle,
   },
   vertex_cb::VertexCb,
-  ArgRef, Callable, ErrorStack, EvalCtx, ManifoldHandle, MeshHandle, Sym, Value,
+  ArgRef, Callable, ErrorStack, EvalCtx, MeshHandle, Sym, Value,
 };
 
 fn handle(src: &MeshHandle, mesh: LinkedMesh<()>) -> Value {
-  Value::Mesh(Rc::new(MeshHandle {
-    mesh: Rc::new(mesh),
-    transform: src.transform,
-    manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-    aabb: Default::default(),
-    bvh: Default::default(),
-    material: src.material.clone(),
-  }))
+  Value::Mesh(Rc::new(MeshHandle::new_with(
+    Rc::new(mesh),
+    src.transform,
+    src.material.clone(),
+  )))
 }
 
 fn wrap(ctx: &EvalCtx, src: &MeshHandle, mut mesh: LinkedMesh<()>) -> Value {
@@ -1226,14 +1223,7 @@ fn emboss_solid(
   };
 
   const MARK: &str = "__emboss_mask";
-  let handle = |mesh, transform| MeshHandle {
-    mesh,
-    transform,
-    manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-    aabb: Default::default(),
-    bvh: Default::default(),
-    material: None,
-  };
+  let handle = |mesh, transform| MeshHandle::new_with(mesh, transform, None);
   let xf = if transformed {
     mesh.transform
   } else {
@@ -1495,12 +1485,9 @@ pub(crate) fn surface_chart_impl(
     ch.set(k, [uv.x, uv.y, 0., 0.]);
   }
   out.vertex_channels.insert(name.to_owned(), ch);
-  Ok(Value::Mesh(Rc::new(MeshHandle {
-    mesh: Rc::new(out),
-    transform: mesh.transform,
-    manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-    aabb: Default::default(),
-    bvh: Default::default(),
-    material: mesh.material.clone(),
-  })))
+  Ok(Value::Mesh(Rc::new(MeshHandle::new_with(
+    Rc::new(out),
+    mesh.transform,
+    mesh.material.clone(),
+  ))))
 }

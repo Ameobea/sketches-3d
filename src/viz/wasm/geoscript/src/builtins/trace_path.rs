@@ -698,77 +698,7 @@ pub fn text_to_path_impl(
 ) -> Result<Value, ErrorStack> {
   match def_ix {
     0 => {
-      let text = arg_refs[0].resolve(args, kwargs).as_str().unwrap();
-      let font_family = arg_refs[1].resolve(args, kwargs).as_str().unwrap();
-      let font_size = arg_refs[2].resolve(args, kwargs).as_float().unwrap();
-      let font_weight_val = arg_refs[3].resolve(args, kwargs);
-      let font_weight = match font_weight_val {
-        Value::Int(i) => {
-          if *i < 100 || *i > 900 {
-            return Err(ErrorStack::new(format!(
-              "Invalid font_weight argument for `text_to_path`; expected value in range [100, \
-               900], found: {i}"
-            )));
-          }
-          Some(i.to_string())
-        }
-        Value::String(s) => Some(s.as_str().to_string()),
-        Value::Nil => None,
-        _ => {
-          return Err(ErrorStack::new(format!(
-            "Invalid font_weight argument for `text_to_path`; expected Int, String, or Nil, \
-             found: {font_weight_val:?}"
-          )));
-        }
-      };
-      let font_style_val = arg_refs[4].resolve(args, kwargs);
-      let font_style = match font_style_val {
-        Value::String(s) => Some(s.as_str().to_string()),
-        Value::Nil => None,
-        _ => {
-          return Err(ErrorStack::new(format!(
-            "Invalid font_style argument for `text_to_path`; expected String or Nil, found: \
-             {font_style_val:?}"
-          )));
-        }
-      };
-      let letter_spacing = match arg_refs[5].resolve(args, kwargs) {
-        Value::Float(f) => *f,
-        Value::Int(i) => *i as f32,
-        Value::Nil => 0.,
-        other => {
-          return Err(ErrorStack::new(format!(
-            "Invalid letter_spacing argument for `text_to_path`; expected Float, Int, or Nil, \
-             found: {other:?}"
-          )));
-        }
-      };
-
-      #[cfg(target_arch = "wasm32")]
-      crate::or_async_dep_bit(crate::DEP_BIT_TEXT2PATH);
-      let svg_path = crate::mesh_ops::mesh_ops::get_cached_svg_path_str(
-        &text,
-        &font_family,
-        font_size,
-        font_weight.as_deref().unwrap_or(""),
-        font_style.as_deref().unwrap_or(""),
-        letter_spacing,
-      )?;
-      let Some(svg_path) = svg_path else {
-        let args = [
-          text.to_owned(),
-          font_family.to_owned(),
-          font_size.to_string(),
-          font_weight.unwrap_or_default(),
-          font_style.unwrap_or_default(),
-          letter_spacing.to_string(),
-        ];
-        return Err(ErrorStack::new_uninitialized_module_with_args(
-          "text_to_path",
-          args.into_iter(),
-        ));
-      };
-
+      let svg_path = super::text_svg_path("text_to_path", arg_refs, args, kwargs)?;
       let draw_cmds = parse_svg_path_to_draw_commands(&svg_path)
         .map_err(|e| e.wrap("Error parsing SVG path from text_to_path"))?;
       Ok(Value::Path(Rc::new(Path::from_draw_commands(

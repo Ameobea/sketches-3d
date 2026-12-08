@@ -4,8 +4,8 @@ use crate::builtins::*;
 pub const DEFS: &[FnDef] = &[
   def("bit_and")
     .imp(builtin_fn!(bit_and, |c| {
-      let lhs = c.arg_refs[0].resolve(c.args, c.kwargs);
-      let rhs = c.arg_refs[1].resolve(c.args, c.kwargs);
+      let lhs = c.arg(0);
+      let rhs = c.arg(1);
       bit_and_impl(c.ctx, c.def_ix, lhs, rhs)
     }))
     .sigs(sigs![
@@ -33,8 +33,8 @@ pub const DEFS: &[FnDef] = &[
     ]),
   def("bit_or")
     .imp(builtin_fn!(bit_or, |c| {
-      let lhs = c.arg_refs[0].resolve(c.args, c.kwargs);
-      let rhs = c.arg_refs[1].resolve(c.args, c.kwargs);
+      let lhs = c.arg(0);
+      let rhs = c.arg(1);
       bit_or_impl(c.ctx, c.def_ix, lhs, rhs)
     }))
     .sigs(sigs![

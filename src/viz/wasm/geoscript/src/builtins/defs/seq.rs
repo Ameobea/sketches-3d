@@ -4,7 +4,7 @@ use crate::builtins::*;
 pub const DEFS: &[FnDef] = &[
   def("fold")
     .imp(builtin_fn!(fold, |c| {
-      let initial_val = c.arg_refs[0].resolve(c.args, c.kwargs).clone();
+      let initial_val = c.arg(0).clone();
       let fn_value = c.arg_refs[1]
         .resolve(c.args, c.kwargs)
         .as_callable()
@@ -130,8 +130,8 @@ pub const DEFS: &[FnDef] = &[
     ),]),
   def("map")
     .imp(builtin_fn!(map, |c| {
-      let fn_value = c.arg_refs[0].resolve(c.args, c.kwargs);
-      let seq = c.arg_refs[1].resolve(c.args, c.kwargs);
+      let fn_value = c.arg(0);
+      let seq = c.arg(1);
       map_impl(c.ctx, c.def_ix, fn_value, seq)
     }))
     .sigs(sigs![

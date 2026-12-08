@@ -120,65 +120,20 @@ pub(crate) fn numeric_bool_op_impl<const OP: BoolOp>(
   a: &Value,
   b: &Value,
 ) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      let a = a.as_int().unwrap();
-      let b = b.as_int().unwrap();
-      let result = match OP {
-        BoolOp::Gte => a >= b,
-        BoolOp::Lte => a <= b,
-        BoolOp::Gt => a > b,
-        BoolOp::Lt => a < b,
-      };
-      Ok(Value::Bool(result))
+  fn compare<T: PartialOrd, const OP: BoolOp>(a: T, b: T) -> bool {
+    match OP {
+      BoolOp::Gte => a >= b,
+      BoolOp::Lte => a <= b,
+      BoolOp::Gt => a > b,
+      BoolOp::Lt => a < b,
     }
-    1 => {
-      let a = a.as_float().unwrap();
-      let b = b.as_float().unwrap();
-      let result = match OP {
-        BoolOp::Gte => a >= b,
-        BoolOp::Lte => a <= b,
-        BoolOp::Gt => a > b,
-        BoolOp::Lt => a < b,
-      };
-      Ok(Value::Bool(result))
-    }
-    _ => unimplemented!(),
   }
-}
 
-fn eval_numeric_bool_op(
-  def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-  op: BoolOp,
-) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      let a = arg_refs[0].resolve(args, kwargs).as_int().unwrap();
-      let b = arg_refs[1].resolve(args, kwargs).as_int().unwrap();
-      let result = match op {
-        BoolOp::Gte => a >= b,
-        BoolOp::Lte => a <= b,
-        BoolOp::Gt => a > b,
-        BoolOp::Lt => a < b,
-      };
-      Ok(Value::Bool(result))
-    }
-    1 => {
-      let a = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      let b = arg_refs[1].resolve(args, kwargs).as_float().unwrap();
-      let result = match op {
-        BoolOp::Gte => a >= b,
-        BoolOp::Lte => a <= b,
-        BoolOp::Gt => a > b,
-        BoolOp::Lt => a < b,
-      };
-      Ok(Value::Bool(result))
-    }
+  Ok(Value::Bool(match def_ix {
+    0 => compare::<_, OP>(a.as_int().unwrap(), b.as_int().unwrap()),
+    1 => compare::<_, OP>(a.as_float().unwrap(), b.as_float().unwrap()),
     _ => unimplemented!(),
-  }
+  }))
 }
 
 pub(crate) fn add_impl(def_ix: usize, lhs: Value, rhs: Value) -> Result<Value, ErrorStack> {
@@ -326,6 +281,64 @@ fn clampi(x: i64, lo: i64, hi: i64) -> i64 {
     hi
   } else {
     x
+  }
+}
+
+/// `f` over every component of `v`.  `def_ix` follows the signature order shared by the
+/// componentwise math builtins: float, vec3, vec2, texture, vec4.
+pub(crate) fn map_components(
+  def_ix: usize,
+  v: &Value,
+  f: impl Fn(f32) -> f32,
+) -> Result<Value, ErrorStack> {
+  match def_ix {
+    0 => Ok(Value::Float(f(v.as_float().unwrap()))),
+    1 => Ok(Value::Vec3(v.as_vec3().unwrap().map(f))),
+    2 => Ok(Value::Vec2(v.as_vec2().unwrap().map(f))),
+    3 => texture::texture_map_unary(v.as_texture().unwrap(), f),
+    4 => Ok(Value::Vec4(Rc::new(v.as_vec4().unwrap().map(f)))),
+    _ => unimplemented!(),
+  }
+}
+
+/// Shared by `min` and `max`, whose signatures line up: (int, int), (num, num), (vec3, vec3),
+/// (vec2, vec2), (texture, texture), (texture, num), (num, texture), (vec4, vec4).
+pub(crate) fn min_max_impl(
+  def_ix: usize,
+  a: &Value,
+  b: &Value,
+  op: &str,
+  pick_int: impl Fn(i64, i64) -> i64,
+  pick: impl Fn(f32, f32) -> f32,
+) -> Result<Value, ErrorStack> {
+  match def_ix {
+    0 => Ok(Value::Int(pick_int(
+      a.as_int().unwrap(),
+      b.as_int().unwrap(),
+    ))),
+    1 => Ok(Value::Float(pick(
+      a.as_float().unwrap(),
+      b.as_float().unwrap(),
+    ))),
+    2 => Ok(Value::Vec3(
+      a.as_vec3().unwrap().zip_map(b.as_vec3().unwrap(), pick),
+    )),
+    3 => Ok(Value::Vec2(
+      a.as_vec2().unwrap().zip_map(b.as_vec2().unwrap(), pick),
+    )),
+    4 => texture::texture_zip(a.as_texture().unwrap(), b.as_texture().unwrap(), op, pick),
+    5 => {
+      let b = b.as_float().unwrap();
+      texture::texture_map_unary(a.as_texture().unwrap(), |x| pick(x, b))
+    }
+    6 => {
+      let a = a.as_float().unwrap();
+      texture::texture_map_unary(b.as_texture().unwrap(), |x| pick(x, a))
+    }
+    7 => Ok(Value::Vec4(Rc::new(
+      a.as_vec4().unwrap().zip_map(b.as_vec4().unwrap(), pick),
+    ))),
+    _ => unimplemented!(),
   }
 }
 
@@ -1182,16 +1195,13 @@ fn resolve_vec3_and_subject<'a>(
   }
 }
 
-pub(crate) fn translate_impl(
+fn resolve_translation<'a>(
   def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  if def_ix >= TRANSLATE_PATH_DEF_IX {
-    return path_trans_impl(def_ix - TRANSLATE_PATH_DEF_IX, arg_refs, args, kwargs);
-  }
-  let (translation, obj) = match def_ix {
+  arg_refs: &'a [ArgRef],
+  args: &'a [Value],
+  kwargs: &'a FxHashMap<Sym, Value>,
+) -> (Vec3, &'a Value) {
+  match def_ix {
     TRANSLATE_TEX_VEC2_DEF_IX => {
       let xy = arg_refs[0].resolve(args, kwargs).as_vec2().unwrap();
       (Vec3::new(xy.x, xy.y, 0.), arg_refs[1].resolve(args, kwargs))
@@ -1202,7 +1212,19 @@ pub(crate) fn translate_impl(
       (Vec3::new(x, y, 0.), arg_refs[2].resolve(args, kwargs))
     }
     _ => resolve_vec3_and_subject(def_ix, arg_refs, args, kwargs),
-  };
+  }
+}
+
+pub(crate) fn translate_impl(
+  def_ix: usize,
+  arg_refs: &[ArgRef],
+  args: &[Value],
+  kwargs: &FxHashMap<Sym, Value>,
+) -> Result<Value, ErrorStack> {
+  if def_ix >= TRANSLATE_PATH_DEF_IX {
+    return path_trans_impl(def_ix - TRANSLATE_PATH_DEF_IX, arg_refs, args, kwargs);
+  }
+  let (translation, obj) = resolve_translation(def_ix, arg_refs, args, kwargs);
 
   // Right-multiply: M * T (translate in local space)
   let t = Matrix4::new_translation(&translation);
@@ -1215,18 +1237,7 @@ fn translate_global_impl(
   args: &[Value],
   kwargs: &FxHashMap<Sym, Value>,
 ) -> Result<Value, ErrorStack> {
-  let (translation, obj) = match def_ix {
-    TRANSLATE_TEX_VEC2_DEF_IX => {
-      let xy = arg_refs[0].resolve(args, kwargs).as_vec2().unwrap();
-      (Vec3::new(xy.x, xy.y, 0.), arg_refs[1].resolve(args, kwargs))
-    }
-    TRANSLATE_TEX_XY_DEF_IX => {
-      let x = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      let y = arg_refs[1].resolve(args, kwargs).as_float().unwrap();
-      (Vec3::new(x, y, 0.), arg_refs[2].resolve(args, kwargs))
-    }
-    _ => resolve_vec3_and_subject(def_ix, arg_refs, args, kwargs),
-  };
+  let (translation, obj) = resolve_translation(def_ix, arg_refs, args, kwargs);
 
   // Left-multiply: T * M (translate in world space)
   let t = Matrix4::new_translation(&translation);
@@ -1288,24 +1299,30 @@ pub(crate) fn scale_impl(
   Ok(map_obj_transform(obj, |m| m * s))
 }
 
+/// The first 16 args as a matrix; they're given in row-major order.
+fn mat4_from_args(
+  arg_refs: &[ArgRef],
+  args: &[Value],
+  kwargs: &FxHashMap<Sym, Value>,
+) -> Matrix4<f32> {
+  Matrix4::from_row_iterator(
+    arg_refs[..16]
+      .iter()
+      .map(|arg_ref| arg_ref.resolve(args, kwargs).as_float().unwrap()),
+  )
+}
+
 fn mat4_impl(
   def_ix: usize,
   arg_refs: &[ArgRef],
   args: &[Value],
   kwargs: &FxHashMap<Sym, Value>,
 ) -> Result<Value, ErrorStack> {
-  if def_ix == 1 {
-    return Ok(Value::Mat4(Rc::new(Matrix4::identity())));
-  }
-
-  let mut elems = [0f32; 16];
-  for (elem, arg_ref) in elems.iter_mut().zip(arg_refs) {
-    *elem = arg_ref.resolve(args, kwargs).as_float().unwrap();
-  }
-  // `from_iterator` fills column-major; args are row-major, so transpose.
-  Ok(Value::Mat4(Rc::new(
-    Matrix4::from_iterator(elems.iter().copied()).transpose(),
-  )))
+  let mat = match def_ix {
+    1 => Matrix4::identity(),
+    _ => mat4_from_args(arg_refs, args, kwargs),
+  };
+  Ok(Value::Mat4(Rc::new(mat)))
 }
 
 fn rot_axis_impl(
@@ -1448,43 +1465,13 @@ fn apply_mat4_impl(
   args: &[Value],
   kwargs: &FxHashMap<Sym, Value>,
 ) -> Result<Value, ErrorStack> {
-  if def_ix == 1 {
-    let mat = *arg_refs[0].resolve(args, kwargs).as_mat4().unwrap();
-    let mesh = arg_refs[1].resolve(args, kwargs).as_mesh().unwrap();
-    let mut new_mesh = mesh.clone(true, false, false);
-    new_mesh.transform = mat;
-    return Ok(Value::Mesh(Rc::new(new_mesh)));
-  }
-
-  let m00 = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-  let m01 = arg_refs[1].resolve(args, kwargs).as_float().unwrap();
-  let m02 = arg_refs[2].resolve(args, kwargs).as_float().unwrap();
-  let m03 = arg_refs[3].resolve(args, kwargs).as_float().unwrap();
-  let m10 = arg_refs[4].resolve(args, kwargs).as_float().unwrap();
-  let m11 = arg_refs[5].resolve(args, kwargs).as_float().unwrap();
-  let m12 = arg_refs[6].resolve(args, kwargs).as_float().unwrap();
-  let m13 = arg_refs[7].resolve(args, kwargs).as_float().unwrap();
-  let m20 = arg_refs[8].resolve(args, kwargs).as_float().unwrap();
-  let m21 = arg_refs[9].resolve(args, kwargs).as_float().unwrap();
-  let m22 = arg_refs[10].resolve(args, kwargs).as_float().unwrap();
-  let m23 = arg_refs[11].resolve(args, kwargs).as_float().unwrap();
-  let m30 = arg_refs[12].resolve(args, kwargs).as_float().unwrap();
-  let m31 = arg_refs[13].resolve(args, kwargs).as_float().unwrap();
-  let m32 = arg_refs[14].resolve(args, kwargs).as_float().unwrap();
-  let m33 = arg_refs[15].resolve(args, kwargs).as_float().unwrap();
-  let mesh_val = arg_refs[16].resolve(args, kwargs);
-
-  // nalgebra Matrix4 is column-major, but we accept row-major order from the
-  // caller (matching Three.js Matrix4.elements which is column-major, but the
-  // codegen emits in row-major for readability).  We construct column-major:
-  let mat = Matrix4::new(
-    m00, m01, m02, m03, m10, m11, m12, m13, m20, m21, m22, m23, m30, m31, m32, m33,
-  );
-
-  let mesh = mesh_val.as_mesh().unwrap();
+  let (mat, mesh_ix) = match def_ix {
+    1 => (*arg_refs[0].resolve(args, kwargs).as_mat4().unwrap(), 1),
+    _ => (mat4_from_args(arg_refs, args, kwargs), 16),
+  };
+  let mesh = arg_refs[mesh_ix].resolve(args, kwargs).as_mesh().unwrap();
   let mut new_mesh = mesh.clone(true, false, false);
   new_mesh.transform = mat;
-
   Ok(Value::Mesh(Rc::new(new_mesh)))
 }
 
@@ -1743,23 +1730,11 @@ fn mesh_impl(
       }
 
       let mesh = LinkedMesh::from_indexed_vertices(&verts, &indices, None, None);
-      Ok(Value::Mesh(Rc::new(MeshHandle {
-        mesh: Rc::new(mesh),
-        transform: Matrix4::identity(),
-        manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-        aabb: RefCell::new(None),
-        bvh: RefCell::new(None),
-        material: None,
-      })))
+      Ok(Value::Mesh(Rc::new(MeshHandle::new(Rc::new(mesh)))))
     }
-    1 => Ok(Value::Mesh(Rc::new(MeshHandle {
-      mesh: Rc::new(LinkedMesh::default()),
-      transform: Matrix4::identity(),
-      manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-      aabb: RefCell::new(None),
-      bvh: RefCell::new(None),
-      material: None,
-    }))),
+    1 => Ok(Value::Mesh(Rc::new(MeshHandle::new(Rc::new(
+      LinkedMesh::default(),
+    ))))),
     _ => unimplemented!(),
   }
 }
@@ -1803,114 +1778,63 @@ pub(crate) fn resolve_tile_period(val: &Value) -> Result<Option<f32>, ErrorStack
   }
 }
 
+fn noise_seed(seed: &Value, fn_name: &str) -> Result<u32, ErrorStack> {
+  let seed = seed.as_int().unwrap();
+  u32::try_from(seed).map_err(|_| {
+    ErrorStack::new(format!(
+      "Seed for {fn_name} must be in range [0, {}], found: {seed}",
+      u32::MAX
+    ))
+  })
+}
+
+/// (seed, octaves, frequency, persistence, lacunarity), in the order the noise kernels take them.
+type FbmParams = (u32, usize, f32, f32, f32);
+
+/// Noise params plus the index of the first arg after them.  Odd signatures spell out `seed,
+/// octaves, frequency, lacunarity, persistence` ahead of the position; even ones take only the
+/// position and use the defaults.
+fn fbm_params(
+  fn_name: &str,
+  def_ix: usize,
+  arg_refs: &[ArgRef],
+  args: &[Value],
+  kwargs: &FxHashMap<Sym, Value>,
+) -> Result<(FbmParams, usize), ErrorStack> {
+  if def_ix % 2 == 0 {
+    return Ok(((0, 4, 1., 0.5, 2.), 0));
+  }
+  let arg = |ix: usize| arg_refs[ix].resolve(args, kwargs);
+  let seed = noise_seed(arg(0), fn_name)?;
+  let octaves = arg(1).as_int().unwrap() as usize;
+  let frequency = arg(2).as_float().unwrap();
+  let lacunarity = arg(3).as_float().unwrap();
+  let persistence = arg(4).as_float().unwrap();
+  Ok(((seed, octaves, frequency, persistence, lacunarity), 5))
+}
+
 fn fbm_impl(
   def_ix: usize,
   arg_refs: &[ArgRef],
   args: &[Value],
   kwargs: &FxHashMap<Sym, Value>,
 ) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      let pos = arg_refs[0].resolve(args, kwargs).as_vec3().unwrap();
-      Ok(Value::Float(fbm_3d(0, 4, 1., 0.5, 2., *pos)))
-    }
-    1 => {
-      let seed = arg_refs[0].resolve(args, kwargs).as_int().unwrap();
-      if seed < 0 || seed > u32::MAX as i64 {
-        return Err(ErrorStack::new(format!(
-          "Seed for fbm must be in range [0, {}], found: {seed}",
-          u32::MAX
-        )));
+  let ((seed, octaves, freq, pers, lac), pos_ix) =
+    fbm_params("fbm", def_ix, arg_refs, args, kwargs)?;
+  let pos = arg_refs[pos_ix].resolve(args, kwargs);
+  let out = match def_ix {
+    0 | 1 => fbm_3d(seed, octaves, freq, pers, lac, *pos.as_vec3().unwrap()),
+    2 | 3 => {
+      let pos = *pos.as_vec2().unwrap();
+      match resolve_tile_period(arg_refs[pos_ix + 1].resolve(args, kwargs))? {
+        Some(period) => fbm_2d_tileable(seed, octaves, freq, pers, lac, period, pos),
+        None => fbm_2d(seed, octaves, freq, pers, lac, pos),
       }
-      let seed = seed as u32;
-      let octaves = arg_refs[1].resolve(args, kwargs).as_int().unwrap() as usize;
-      let frequency = arg_refs[2].resolve(args, kwargs).as_float().unwrap();
-      let lacunarity = arg_refs[3].resolve(args, kwargs).as_float().unwrap();
-      let persistence = arg_refs[4].resolve(args, kwargs).as_float().unwrap();
-      let pos = arg_refs[5].resolve(args, kwargs).as_vec3().unwrap();
-
-      Ok(Value::Float(fbm_3d(
-        seed,
-        octaves,
-        frequency,
-        persistence,
-        lacunarity,
-        *pos,
-      )))
     }
-    2 => {
-      let pos = arg_refs[0].resolve(args, kwargs).as_vec2().unwrap();
-      let out = match resolve_tile_period(arg_refs[1].resolve(args, kwargs))? {
-        Some(period) => fbm_2d_tileable(0, 4, 1., 0.5, 2., period, *pos),
-        None => fbm_2d(0, 4, 1., 0.5, 2., *pos),
-      };
-      Ok(Value::Float(out))
-    }
-    3 => {
-      let seed = arg_refs[0].resolve(args, kwargs).as_int().unwrap();
-      if seed < 0 || seed > u32::MAX as i64 {
-        return Err(ErrorStack::new(format!(
-          "Seed for fbm must be in range [0, {}], found: {seed}",
-          u32::MAX
-        )));
-      }
-      let seed = seed as u32;
-      let octaves = arg_refs[1].resolve(args, kwargs).as_int().unwrap() as usize;
-      let frequency = arg_refs[2].resolve(args, kwargs).as_float().unwrap();
-      let lacunarity = arg_refs[3].resolve(args, kwargs).as_float().unwrap();
-      let persistence = arg_refs[4].resolve(args, kwargs).as_float().unwrap();
-      let pos = arg_refs[5].resolve(args, kwargs).as_vec2().unwrap();
-      if let Some(period) = resolve_tile_period(arg_refs[6].resolve(args, kwargs))? {
-        return Ok(Value::Float(fbm_2d_tileable(
-          seed,
-          octaves,
-          frequency,
-          persistence,
-          lacunarity,
-          period,
-          *pos,
-        )));
-      }
-
-      Ok(Value::Float(fbm_2d(
-        seed,
-        octaves,
-        frequency,
-        persistence,
-        lacunarity,
-        *pos,
-      )))
-    }
-    4 => {
-      let pos = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      Ok(Value::Float(fbm_1d(0, 4, 1., 0.5, 2., pos)))
-    }
-    5 => {
-      let seed = arg_refs[0].resolve(args, kwargs).as_int().unwrap();
-      if seed < 0 || seed > u32::MAX as i64 {
-        return Err(ErrorStack::new(format!(
-          "Seed for fbm must be in range [0, {}], found: {seed}",
-          u32::MAX
-        )));
-      }
-      let seed = seed as u32;
-      let octaves = arg_refs[1].resolve(args, kwargs).as_int().unwrap() as usize;
-      let frequency = arg_refs[2].resolve(args, kwargs).as_float().unwrap();
-      let lacunarity = arg_refs[3].resolve(args, kwargs).as_float().unwrap();
-      let persistence = arg_refs[4].resolve(args, kwargs).as_float().unwrap();
-      let pos = arg_refs[5].resolve(args, kwargs).as_float().unwrap();
-
-      Ok(Value::Float(fbm_1d(
-        seed,
-        octaves,
-        frequency,
-        persistence,
-        lacunarity,
-        pos,
-      )))
-    }
+    4 | 5 => fbm_1d(seed, octaves, freq, pers, lac, pos.as_float().unwrap()),
     _ => unimplemented!(),
-  }
+  };
+  Ok(Value::Float(out))
 }
 
 fn curl_noise_impl(
@@ -1919,65 +1843,28 @@ fn curl_noise_impl(
   args: &[Value],
   kwargs: &FxHashMap<Sym, Value>,
 ) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      let pos = arg_refs[0].resolve(args, kwargs).as_vec3().unwrap();
-      Ok(Value::Vec3(curl_noise_3d(0, 4, 1., 0.5, 2., *pos)))
-    }
-    1 => {
-      let seed = arg_refs[0].resolve(args, kwargs).as_int().unwrap();
-      if seed < 0 || seed > u32::MAX as i64 {
-        return Err(ErrorStack::new(format!(
-          "Seed for fbm must be in range [0, {}], found: {seed}",
-          u32::MAX
-        )));
-      }
-      let seed = seed as u32;
-      let octaves = arg_refs[1].resolve(args, kwargs).as_int().unwrap() as usize;
-      let frequency = arg_refs[2].resolve(args, kwargs).as_float().unwrap();
-      let lacunarity = arg_refs[3].resolve(args, kwargs).as_float().unwrap();
-      let persistence = arg_refs[4].resolve(args, kwargs).as_float().unwrap();
-      let pos = arg_refs[5].resolve(args, kwargs).as_vec3().unwrap();
-
-      Ok(Value::Vec3(curl_noise_3d(
-        seed,
-        octaves,
-        frequency,
-        persistence,
-        lacunarity,
-        *pos,
-      )))
-    }
-    2 => {
-      let pos = arg_refs[0].resolve(args, kwargs).as_vec2().unwrap();
-      Ok(Value::Vec2(curl_noise_2d(0, 4, 1., 0.5, 2., *pos)))
-    }
-    3 => {
-      let seed = arg_refs[0].resolve(args, kwargs).as_int().unwrap();
-      if seed < 0 || seed > u32::MAX as i64 {
-        return Err(ErrorStack::new(format!(
-          "Seed for fbm must be in range [0, {}], found: {seed}",
-          u32::MAX
-        )));
-      }
-      let seed = seed as u32;
-      let octaves = arg_refs[1].resolve(args, kwargs).as_int().unwrap() as usize;
-      let frequency = arg_refs[2].resolve(args, kwargs).as_float().unwrap();
-      let lacunarity = arg_refs[3].resolve(args, kwargs).as_float().unwrap();
-      let persistence = arg_refs[4].resolve(args, kwargs).as_float().unwrap();
-      let pos = arg_refs[5].resolve(args, kwargs).as_vec2().unwrap();
-
-      Ok(Value::Vec2(curl_noise_2d(
-        seed,
-        octaves,
-        frequency,
-        persistence,
-        lacunarity,
-        *pos,
-      )))
-    }
+  let ((seed, octaves, freq, pers, lac), pos_ix) =
+    fbm_params("curl_noise", def_ix, arg_refs, args, kwargs)?;
+  let pos = arg_refs[pos_ix].resolve(args, kwargs);
+  Ok(match def_ix {
+    0 | 1 => Value::Vec3(curl_noise_3d(
+      seed,
+      octaves,
+      freq,
+      pers,
+      lac,
+      *pos.as_vec3().unwrap(),
+    )),
+    2 | 3 => Value::Vec2(curl_noise_2d(
+      seed,
+      octaves,
+      freq,
+      pers,
+      lac,
+      *pos.as_vec2().unwrap(),
+    )),
     _ => unimplemented!(),
-  }
+  })
 }
 
 fn ridged_multifractal_impl(
@@ -1986,69 +1873,37 @@ fn ridged_multifractal_impl(
   args: &[Value],
   kwargs: &FxHashMap<Sym, Value>,
 ) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      let pos = arg_refs[0].resolve(args, kwargs).as_vec3().unwrap();
-      Ok(Value::Float(ridged_3d(0, 4, 1., 0.5, 2., 2., *pos)))
-    }
-    1 => {
-      let seed = arg_refs[0].resolve(args, kwargs).as_int().unwrap();
-      if seed < 0 || seed > u32::MAX as i64 {
-        return Err(ErrorStack::new(format!(
-          "Seed for fbm must be in range [0, {}], found: {seed}",
-          u32::MAX
-        )));
-      }
-      let seed = seed as u32;
-      let octaves = arg_refs[1].resolve(args, kwargs).as_int().unwrap() as usize;
-      let frequency = arg_refs[2].resolve(args, kwargs).as_float().unwrap();
-      let lacunarity = arg_refs[3].resolve(args, kwargs).as_float().unwrap();
-      let persistence = arg_refs[4].resolve(args, kwargs).as_float().unwrap();
-      let gain = arg_refs[5].resolve(args, kwargs).as_float().unwrap();
-      let pos = arg_refs[6].resolve(args, kwargs).as_vec3().unwrap();
-
-      Ok(Value::Float(ridged_3d(
-        seed,
-        octaves,
-        frequency,
-        persistence,
-        lacunarity,
-        gain,
-        *pos,
-      )))
-    }
-    2 => {
-      let pos = arg_refs[0].resolve(args, kwargs).as_vec2().unwrap();
-      Ok(Value::Float(ridged_2d(0, 4, 1., 0.5, 2., 2., *pos)))
-    }
-    3 => {
-      let seed = arg_refs[0].resolve(args, kwargs).as_int().unwrap();
-      if seed < 0 || seed > u32::MAX as i64 {
-        return Err(ErrorStack::new(format!(
-          "Seed for fbm must be in range [0, {}], found: {seed}",
-          u32::MAX
-        )));
-      }
-      let seed = seed as u32;
-      let octaves = arg_refs[1].resolve(args, kwargs).as_int().unwrap() as usize;
-      let frequency = arg_refs[2].resolve(args, kwargs).as_float().unwrap();
-      let lacunarity = arg_refs[3].resolve(args, kwargs).as_float().unwrap();
-      let persistence = arg_refs[4].resolve(args, kwargs).as_float().unwrap();
-      let gain = arg_refs[5].resolve(args, kwargs).as_float().unwrap();
-      let pos = arg_refs[6].resolve(args, kwargs).as_vec2().unwrap();
-
-      Ok(Value::Float(ridged_2d(
-        seed,
-        octaves,
-        frequency,
-        persistence,
-        lacunarity,
-        gain,
-        *pos,
-      )))
-    }
+  let ((seed, octaves, freq, pers, lac), gain_ix) =
+    fbm_params("ridged_multifractal", def_ix, arg_refs, args, kwargs)?;
+  let (gain, pos_ix) = if gain_ix == 0 {
+    (2., 0)
+  } else {
+    let gain = arg_refs[gain_ix].resolve(args, kwargs).as_float().unwrap();
+    (gain, gain_ix + 1)
+  };
+  let pos = arg_refs[pos_ix].resolve(args, kwargs);
+  let out = match def_ix {
+    0 | 1 => ridged_3d(
+      seed,
+      octaves,
+      freq,
+      pers,
+      lac,
+      gain,
+      *pos.as_vec3().unwrap(),
+    ),
+    2 | 3 => ridged_2d(
+      seed,
+      octaves,
+      freq,
+      pers,
+      lac,
+      gain,
+      *pos.as_vec2().unwrap(),
+    ),
     _ => unimplemented!(),
-  }
+  };
+  Ok(Value::Float(out))
 }
 
 fn worley_noise_impl(
@@ -2057,14 +1912,7 @@ fn worley_noise_impl(
   args: &[Value],
   kwargs: &FxHashMap<Sym, Value>,
 ) -> Result<Value, ErrorStack> {
-  let seed = arg_refs[1].resolve(args, kwargs).as_int().unwrap();
-  if seed < 0 || seed > u32::MAX as i64 {
-    return Err(ErrorStack::new(format!(
-      "Seed for worley_noise must be in range [0, {}], found: {seed}",
-      u32::MAX
-    )));
-  }
-  let seed = seed as u32;
+  let seed = noise_seed(arg_refs[1].resolve(args, kwargs), "worley_noise")?;
   let range_fn = arg_refs[2].resolve(args, kwargs).as_str().unwrap();
   let range_fn = match range_fn {
     "euclidean" => RangeFunction::Euclidean,
@@ -2111,7 +1959,7 @@ fn worley_noise_impl(
 }
 
 fn randi_impl(
-  ctx: &EvalCtx,
+  rng: &mut Pcg32,
   def_ix: usize,
   arg_refs: &[ArgRef],
   args: &[Value],
@@ -2130,35 +1978,6 @@ fn randi_impl(
         return Ok(Value::Int(min));
       }
 
-      Ok(Value::Int(ctx.rng().random_range(min..max)))
-    }
-    1 => Ok(Value::Int(ctx.rng().random())),
-    _ => unimplemented!(),
-  }
-}
-
-fn srandi_impl(
-  def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  let seed = arg_refs[0].resolve(args, kwargs).as_int().unwrap();
-  let mut rng = rng_from_i64_seed(seed);
-
-  match def_ix {
-    0 => {
-      let min = arg_refs[1].resolve(args, kwargs).as_int().unwrap();
-      let max = arg_refs[2].resolve(args, kwargs).as_int().unwrap();
-
-      if max < min {
-        return Err(ErrorStack::new(format!(
-          "Invalid range for rand_int: min ({min}) must be less than or equal to max ({max})"
-        )));
-      } else if min == max {
-        return Ok(Value::Int(min));
-      }
-
       Ok(Value::Int(rng.random_range(min..max)))
     }
     1 => Ok(Value::Int(rng.random())),
@@ -2167,7 +1986,7 @@ fn srandi_impl(
 }
 
 fn randv_impl(
-  ctx: &EvalCtx,
+  rng: &mut Pcg32,
   def_ix: usize,
   arg_refs: &[ArgRef],
   args: &[Value],
@@ -2186,7 +2005,6 @@ fn randv_impl(
       if min.x > max.x || min.y > max.y || min.z > max.z {
         return Err(invalid_bounds_err(min, max));
       }
-      let rng = ctx.rng();
       Ok(Value::Vec3(Vec3::new(
         rand_f32(rng, min.x, max.x),
         rand_f32(rng, min.y, max.y),
@@ -2196,58 +2014,6 @@ fn randv_impl(
     1 => {
       let min = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
       let max = arg_refs[1].resolve(args, kwargs).as_float().unwrap();
-      if min > max {
-        return Err(invalid_bounds_err(min, max));
-      } else if min == max {
-        return Ok(Value::Vec3(Vec3::new(min, min, min)));
-      }
-      Ok(Value::Vec3(Vec3::new(
-        ctx.rng().random_range(min..max),
-        ctx.rng().random_range(min..max),
-        ctx.rng().random_range(min..max),
-      )))
-    }
-    2 => Ok(Value::Vec3(Vec3::new(
-      ctx.rng().random(),
-      ctx.rng().random(),
-      ctx.rng().random(),
-    ))),
-    _ => unimplemented!(),
-  }
-}
-
-fn srandv_impl(
-  def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  fn invalid_bounds_err(min: impl Display, max: impl Display) -> ErrorStack {
-    ErrorStack::new(format!(
-      "Invalid range for rand_vec3: min ({min}) must be less than or equal to max ({max})"
-    ))
-  }
-
-  let seed = arg_refs[0].resolve(args, kwargs).as_int().unwrap();
-  let mut rng = rng_from_i64_seed(seed);
-
-  match def_ix {
-    0 => {
-      let min = arg_refs[1].resolve(args, kwargs).as_vec3().unwrap();
-      let max = arg_refs[2].resolve(args, kwargs).as_vec3().unwrap();
-      if min.x > max.x || min.y > max.y || min.z > max.z {
-        return Err(invalid_bounds_err(min, max));
-      }
-      let rng = &mut rng;
-      Ok(Value::Vec3(Vec3::new(
-        rand_f32(rng, min.x, max.x),
-        rand_f32(rng, min.y, max.y),
-        rand_f32(rng, min.z, max.z),
-      )))
-    }
-    1 => {
-      let min = arg_refs[1].resolve(args, kwargs).as_float().unwrap();
-      let max = arg_refs[2].resolve(args, kwargs).as_float().unwrap();
       if min > max {
         return Err(invalid_bounds_err(min, max));
       } else if min == max {
@@ -2284,7 +2050,7 @@ fn invalid_randf_range(min: f32, max: f32) -> ErrorStack {
 }
 
 fn randf_impl(
-  ctx: &EvalCtx,
+  rng: &mut Pcg32,
   def_ix: usize,
   arg_refs: &[ArgRef],
   args: &[Value],
@@ -2297,30 +2063,7 @@ fn randf_impl(
       if min > max {
         return Err(invalid_randf_range(min, max));
       }
-      Ok(Value::Float(rand_f32(ctx.rng(), min, max)))
-    }
-    1 => Ok(Value::Float(ctx.rng().random())),
-    _ => unimplemented!(),
-  }
-}
-
-fn srandf_impl(
-  def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  let seed = arg_refs[0].resolve(args, kwargs).as_int().unwrap();
-  let mut rng = rng_from_i64_seed(seed);
-
-  match def_ix {
-    0 => {
-      let min = arg_refs[1].resolve(args, kwargs).as_float().unwrap();
-      let max = arg_refs[2].resolve(args, kwargs).as_float().unwrap();
-      if min > max {
-        return Err(invalid_randf_range(min, max));
-      }
-      Ok(Value::Float(rand_f32(&mut rng, min, max)))
+      Ok(Value::Float(rand_f32(rng, min, max)))
     }
     1 => Ok(Value::Float(rng.random())),
     _ => unimplemented!(),
@@ -2362,17 +2105,11 @@ fn convex_hull_impl(
 ) -> Result<Value, ErrorStack> {
   match def_ix {
     0 => {
-      let verts_seq = arg_refs[0].resolve(args, kwargs).as_sequence().unwrap();
-      let verts = verts_seq
-        .consume(ctx)
-        .map(|res| match res {
-          Ok(Value::Vec3(v)) => Ok(v),
-          Ok(val) => Err(ErrorStack::new(format!(
-            "Expected Vec3 in sequence passed to `convex_hull`, found: {val:?}"
-          ))),
-          Err(err) => Err(err),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+      let verts = consume_vec3s(
+        ctx,
+        arg_refs[0].resolve(args, kwargs),
+        "sequence passed to `convex_hull`",
+      )?;
       let out_mesh = convex_hull_from_verts(&verts)
         .map_err(|err| err.wrap("Error in `convex_hull` function"))?;
       Ok(Value::Mesh(Rc::new(out_mesh)))
@@ -2530,14 +2267,9 @@ fn sample_voxels_impl(
       )?;
 
       if out_meshes.is_empty() {
-        Ok(Value::Mesh(Rc::new(MeshHandle {
-          mesh: Rc::new(LinkedMesh::default()),
-          transform: Matrix4::identity(),
-          manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-          aabb: RefCell::new(None),
-          bvh: RefCell::new(None),
-          material: None,
-        })))
+        Ok(Value::Mesh(Rc::new(MeshHandle::new(Rc::new(
+          LinkedMesh::default(),
+        )))))
       } else if out_meshes.len() == 1 {
         Ok(Value::Mesh(Rc::new(out_meshes.into_iter().next().unwrap())))
       } else {
@@ -2563,19 +2295,11 @@ fn fan_fill_impl(
 ) -> Result<Value, ErrorStack> {
   match def_ix {
     0 => {
-      let path = arg_refs[0]
-        .resolve(args, kwargs)
-        .as_sequence()
-        .unwrap()
-        .consume(ctx)
-        .map(|res| match res {
-          Ok(Value::Vec3(v)) => Ok(v),
-          Ok(val) => Err(ErrorStack::new(format!(
-            "Expected Vec3 in sequence passed to `fan_fill`, found: {val:?}"
-          ))),
-          Err(err) => Err(err),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+      let path = consume_vec3s(
+        ctx,
+        arg_refs[0].resolve(args, kwargs),
+        "sequence passed to `fan_fill`",
+      )?;
       let closed = arg_refs[1].resolve(args, kwargs).as_bool().unwrap();
       let flipped = arg_refs[2].resolve(args, kwargs).as_bool().unwrap();
       let center = match arg_refs[3].resolve(args, kwargs) {
@@ -2586,14 +2310,7 @@ fn fan_fill_impl(
 
       let mesh =
         fan_fill(&path, closed, flipped, center).map_err(|err| err.wrap("Error in `fan_fill`"))?;
-      Ok(Value::Mesh(Rc::new(MeshHandle {
-        mesh: Rc::new(mesh),
-        transform: Matrix4::identity(),
-        manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-        aabb: RefCell::new(None),
-        bvh: RefCell::new(None),
-        material: None,
-      })))
+      Ok(Value::Mesh(Rc::new(MeshHandle::new(Rc::new(mesh)))))
     }
     1 => {
       let path = arg_refs[0].resolve(args, kwargs).as_path().unwrap();
@@ -2638,14 +2355,7 @@ fn fan_fill_impl(
 
       let mesh = fan_fill_subpaths(&subpaths, flipped, center)
         .map_err(|err| err.wrap("Error in `fan_fill`"))?;
-      Ok(Value::Mesh(Rc::new(MeshHandle {
-        mesh: Rc::new(mesh),
-        transform: Matrix4::identity(),
-        manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-        aabb: RefCell::new(None),
-        bvh: RefCell::new(None),
-        material: None,
-      })))
+      Ok(Value::Mesh(Rc::new(MeshHandle::new(Rc::new(mesh)))))
     }
     _ => unimplemented!(),
   }
@@ -2821,22 +2531,12 @@ fn tessellate_path_impl(
                 let mesh = crate::mesh_ops::tessellate_polygon::tessellate_lyon_path(
                   &lyon_path, fill_rule, flipped, plane,
                 )?;
-                return Ok(Value::Mesh(Rc::new(MeshHandle {
-                  mesh: Rc::new(mesh),
-                  transform: Matrix4::identity(),
-                  manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-                  aabb: RefCell::new(None),
-                  bvh: RefCell::new(None),
-                  material: None,
-                })));
+                return Ok(Value::Mesh(Rc::new(MeshHandle::new(Rc::new(mesh)))));
               }
             }
           }
         }
       }
-
-      const DEDUP_EPSILON: f32 = 1e-5;
-      let dedup_eps_sq = DEDUP_EPSILON * DEDUP_EPSILON;
 
       let mut paths: Vec<Vec<Vec2>> = Vec::new();
       let mut sampler_fill_rule: Option<trace_path::FillRule> = None;
@@ -2846,23 +2546,7 @@ fn tessellate_path_impl(
           return Ok(());
         }
 
-        let mut cleaned: Vec<Vec2> = Vec::with_capacity(points.len());
-        for point in points {
-          if cleaned
-            .last()
-            .map(|last| (*last - point).norm_squared() <= dedup_eps_sq)
-            .unwrap_or(false)
-          {
-            continue;
-          }
-          cleaned.push(point);
-        }
-
-        if cleaned.len() >= 2
-          && (cleaned[0] - *cleaned.last().unwrap()).norm_squared() <= dedup_eps_sq
-        {
-          cleaned.pop();
-        }
+        let cleaned = dedup_loop_points(points);
 
         if cleaned.len() < 3 {
           return Err(ErrorStack::new(format!(
@@ -2877,57 +2561,7 @@ fn tessellate_path_impl(
       };
 
       if let Some(seq) = path_val.as_sequence() {
-        let mut flat_points: Vec<Vec2> = Vec::new();
-        let mut saw_nested = false;
-        let mut saw_points = false;
-
-        for (ix, res) in seq.consume(ctx).enumerate() {
-          let val = res?;
-          match val {
-            Value::Vec2(v) => {
-              if saw_nested {
-                return Err(ErrorStack::new(
-                  "Invalid path sequence for `tessellate_path`; found mixed Vec2 and Sequence \
-                   entries",
-                ));
-              }
-              saw_points = true;
-              flat_points.push(Vec2::new(v.x, v.y));
-            }
-            Value::Sequence(inner) => {
-              if saw_points {
-                return Err(ErrorStack::new(
-                  "Invalid path sequence for `tessellate_path`; found mixed Vec2 and Sequence \
-                   entries",
-                ));
-              }
-              saw_nested = true;
-              let points = inner
-                .consume(ctx)
-                .enumerate()
-                .map(|(inner_ix, res)| match res {
-                  Ok(Value::Vec2(v)) => Ok(Vec2::new(v.x, v.y)),
-                  Ok(other) => Err(ErrorStack::new(format!(
-                    "Expected Vec2 in nested path sequence for `tessellate_path` at \
-                     [{ix}][{inner_ix}], found: {other:?}"
-                  ))),
-                  Err(err) => Err(err),
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-              push_clean_path(points, &format!("subpath {ix}"))?;
-            }
-            other => {
-              return Err(ErrorStack::new(format!(
-                "Invalid path sequence for `tessellate_path`; expected Vec2 or Sequence, found: \
-                 {other:?}"
-              )))
-            }
-          }
-        }
-
-        if saw_points {
-          push_clean_path(flat_points, "path sequence")?;
-        }
+        for_each_vec2_loop(ctx, &*seq, "tessellate_path", &mut push_clean_path)?;
       } else if let Some(path) = path_val.as_path() {
         if fill_rule_override.is_none() {
           sampler_fill_rule = path.fill_rule;
@@ -2999,17 +2633,87 @@ fn tessellate_path_impl(
           &paths, flipped, plane, options,
         )?
       };
-      Ok(Value::Mesh(Rc::new(MeshHandle {
-        mesh: Rc::new(mesh),
-        transform: Matrix4::identity(),
-        manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-        aabb: RefCell::new(None),
-        bvh: RefCell::new(None),
-        material: None,
-      })))
+      Ok(Value::Mesh(Rc::new(MeshHandle::new(Rc::new(mesh)))))
     }
     _ => unimplemented!(),
   }
+}
+
+/// Drops consecutive coincident points and the closing duplicate of a loop.
+fn dedup_loop_points(points: Vec<Vec2>) -> Vec<Vec2> {
+  const EPS_SQ: f32 = 1e-5 * 1e-5;
+  let mut cleaned: Vec<Vec2> = Vec::with_capacity(points.len());
+  for point in points {
+    if cleaned
+      .last()
+      .is_some_and(|last| (*last - point).norm_squared() <= EPS_SQ)
+    {
+      continue;
+    }
+    cleaned.push(point);
+  }
+  if cleaned.len() >= 2 && (cleaned[0] - *cleaned.last().unwrap()).norm_squared() <= EPS_SQ {
+    cleaned.pop();
+  }
+  cleaned
+}
+
+/// Feeds `push` each loop of a `Seq<Vec2>` (a single loop) or `Seq<Seq<Vec2>>`, along with a
+/// label naming it for error messages.
+fn for_each_vec2_loop(
+  ctx: &EvalCtx,
+  seq: &dyn Sequence,
+  fn_name: &str,
+  mut push: impl FnMut(Vec<Vec2>, &str) -> Result<(), ErrorStack>,
+) -> Result<(), ErrorStack> {
+  let mut flat_points: Vec<Vec2> = Vec::new();
+  let mut saw_nested = false;
+  let mut saw_points = false;
+
+  for (ix, res) in seq.consume(ctx).enumerate() {
+    match res? {
+      Value::Vec2(v) => {
+        if saw_nested {
+          return Err(ErrorStack::new(format!(
+            "Invalid path sequence for `{fn_name}`; found mixed Vec2 and Sequence entries"
+          )));
+        }
+        saw_points = true;
+        flat_points.push(v);
+      }
+      Value::Sequence(inner) => {
+        if saw_points {
+          return Err(ErrorStack::new(format!(
+            "Invalid path sequence for `{fn_name}`; found mixed Vec2 and Sequence entries"
+          )));
+        }
+        saw_nested = true;
+        let points = inner
+          .consume(ctx)
+          .enumerate()
+          .map(|(inner_ix, res)| match res {
+            Ok(Value::Vec2(v)) => Ok(v),
+            Ok(other) => Err(ErrorStack::new(format!(
+              "Expected Vec2 in nested path sequence for `{fn_name}` at [{ix}][{inner_ix}], \
+               found: {other:?}"
+            ))),
+            Err(err) => Err(err),
+          })
+          .collect::<Result<Vec<_>, _>>()?;
+        push(points, &format!("subpath {ix}"))?;
+      }
+      other => {
+        return Err(ErrorStack::new(format!(
+          "Invalid path sequence for `{fn_name}`; expected Vec2 or Sequence, found: {other:?}"
+        )))
+      }
+    }
+  }
+
+  if saw_points {
+    push(flat_points, "path sequence")?;
+  }
+  Ok(())
 }
 
 /// Discretizes a fillable path (Seq<Vec2>, Seq<Seq<Vec2>>, or a path callable) into cleaned,
@@ -3023,26 +2727,9 @@ fn discretize_fillable_paths(
   sample_count: usize,
   fn_name: &str,
 ) -> Result<Vec<Vec<Vec2>>, ErrorStack> {
-  const DEDUP_EPSILON: f32 = 1e-5;
-  let dedup_eps_sq = DEDUP_EPSILON * DEDUP_EPSILON;
-
   let mut paths: Vec<Vec<Vec2>> = Vec::new();
   let mut push_clean = |points: Vec<Vec2>, label: &str| -> Result<(), ErrorStack> {
-    let mut cleaned: Vec<Vec2> = Vec::with_capacity(points.len());
-    for point in points {
-      if cleaned
-        .last()
-        .map(|last| (*last - point).norm_squared() <= dedup_eps_sq)
-        .unwrap_or(false)
-      {
-        continue;
-      }
-      cleaned.push(point);
-    }
-    if cleaned.len() >= 2 && (cleaned[0] - *cleaned.last().unwrap()).norm_squared() <= dedup_eps_sq
-    {
-      cleaned.pop();
-    }
+    let cleaned = dedup_loop_points(points);
     if cleaned.len() < 3 {
       return Err(ErrorStack::new(format!(
         "Cannot fill path with fewer than 3 points after cleanup in {label} for `{fn_name}`; got \
@@ -3055,53 +2742,7 @@ fn discretize_fillable_paths(
   };
 
   if let Some(seq) = path_val.as_sequence() {
-    let mut flat_points: Vec<Vec2> = Vec::new();
-    let mut saw_nested = false;
-    let mut saw_points = false;
-
-    for (ix, res) in seq.consume(ctx).enumerate() {
-      match res? {
-        Value::Vec2(v) => {
-          if saw_nested {
-            return Err(ErrorStack::new(format!(
-              "Invalid path sequence for `{fn_name}`; found mixed Vec2 and Sequence entries"
-            )));
-          }
-          saw_points = true;
-          flat_points.push(Vec2::new(v.x, v.y));
-        }
-        Value::Sequence(inner) => {
-          if saw_points {
-            return Err(ErrorStack::new(format!(
-              "Invalid path sequence for `{fn_name}`; found mixed Vec2 and Sequence entries"
-            )));
-          }
-          saw_nested = true;
-          let points = inner
-            .consume(ctx)
-            .enumerate()
-            .map(|(inner_ix, res)| match res {
-              Ok(Value::Vec2(v)) => Ok(Vec2::new(v.x, v.y)),
-              Ok(other) => Err(ErrorStack::new(format!(
-                "Expected Vec2 in nested path sequence for `{fn_name}` at [{ix}][{inner_ix}], \
-                 found: {other:?}"
-              ))),
-              Err(err) => Err(err),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-          push_clean(points, &format!("subpath {ix}"))?;
-        }
-        other => {
-          return Err(ErrorStack::new(format!(
-            "Invalid path sequence for `{fn_name}`; expected Vec2 or Sequence, found: {other:?}"
-          )))
-        }
-      }
-    }
-
-    if saw_points {
-      push_clean(flat_points, "path sequence")?;
-    }
+    for_each_vec2_loop(ctx, &*seq, fn_name, &mut push_clean)?;
   } else if let Some(path) = path_val.as_path() {
     let subpaths = sample_path_subpaths(ctx, path, curve_angle_radians, sample_count, Some(true))?;
     for (ix, (points, _closed)) in subpaths.into_iter().enumerate() {
@@ -3219,6 +2860,113 @@ pub(crate) fn crease_edge_tangent(ga: Vec2, gb: Vec2, e_hat: Vec2) -> bool {
   let b_reliable = nb > 1e-12 && nb > 0.05 * na;
   (!a_reliable || (ga.dot(&e_hat) / na).abs() <= 0.45)
     && (!b_reliable || (gb.dot(&e_hat) / nb).abs() <= 0.45)
+}
+
+fn pos_key(p: Vec3) -> [u32; 3] {
+  [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]
+}
+
+/// Which surface of an embedded solid the faces around a vertex belong to; `Mixed` when they
+/// disagree.
+#[derive(Clone, Copy, PartialEq)]
+enum FanKind {
+  PhiCap,
+  OffsetCap,
+  Wall,
+  Mixed,
+}
+
+fn classify_fan(
+  mesh: &LinkedMesh<()>,
+  vk: VertexKey,
+  face_kind: impl Fn(FaceKey) -> FanKind,
+) -> FanKind {
+  let mut kind = None;
+  let mut seen: Vec<FaceKey> = Vec::new();
+  for &ek in &mesh.vertices[vk].edges {
+    for &fk in &mesh.edges[ek].faces {
+      if seen.contains(&fk) {
+        continue;
+      }
+      seen.push(fk);
+      let face = face_kind(fk);
+      if kind.is_some_and(|k| k != face) {
+        return FanKind::Mixed;
+      }
+      kind = Some(face);
+    }
+  }
+  kind.unwrap_or(FanKind::Mixed)
+}
+
+/// Splits a boundary loop's wall wrap-seam: the closure quad where U jumps perimeter→0 and
+/// crushes the texture.  Clones the seam-side wall verts (at `seam_positions`) onto just the
+/// closure faces (those touching `last_positions`) and gives the clones U=`perim`, à la
+/// `rail_sweep::split_profile_seams`.  `split_off_faces` carries the shading normal + channel
+/// slots to the clone, so the complete-normal set survives; a seam fan already isolated (a sharp
+/// corner) has its U set in place instead (no orphan).
+fn split_wall_wrap_seam(
+  mesh: &mut LinkedMesh<()>,
+  verts_by_pos: &FxHashMap<[u32; 3], Vec<VertexKey>>,
+  classify: impl Fn(&LinkedMesh<()>, VertexKey) -> FanKind,
+  seam_positions: [Vec3; 2],
+  last_positions: [Vec3; 2],
+  frame_normal: Vec3,
+  perim: f32,
+) {
+  let vlast_keys = last_positions.map(pos_key);
+  for seam_pos in seam_positions {
+    let Some(keys) = verts_by_pos.get(&pos_key(seam_pos)) else {
+      continue;
+    };
+    for &vk in keys {
+      let cn = mesh
+        .shading_normals
+        .get(vk)
+        .copied()
+        .unwrap_or(frame_normal);
+      let is_wall = match classify(mesh, vk) {
+        FanKind::Wall => true,
+        FanKind::Mixed => frame_normal.dot(&cn).abs() <= 0.5,
+        _ => false,
+      };
+      if !is_wall {
+        continue;
+      }
+      let mut incident: Vec<FaceKey> = Vec::new();
+      for &ek in &mesh.vertices[vk].edges {
+        for &fk in &mesh.edges[ek].faces {
+          if !incident.contains(&fk) {
+            incident.push(fk);
+          }
+        }
+      }
+      let wrap: Vec<FaceKey> = incident
+        .iter()
+        .copied()
+        .filter(|&fk| {
+          mesh.faces[fk]
+            .vertices
+            .iter()
+            .any(|&fv| vlast_keys.contains(&pos_key(mesh.vertices[fv].position)))
+        })
+        .collect();
+      if wrap.is_empty() {
+        continue;
+      }
+      let target = if wrap.len() == incident.len() {
+        vk
+      } else {
+        mesh.split_off_faces(vk, &wrap)
+      };
+      if let Some(uv_ch) = mesh.vertex_channels.get_mut("uv") {
+        if let Some(mut uv) = uv_ch.get(vk) {
+          uv[0] = perim;
+          uv_ch.set(target, uv);
+        }
+      }
+    }
+  }
 }
 
 fn embed_path_impl(
@@ -3469,17 +3217,7 @@ fn embed_path_impl(
       let guard_eval: Option<GuardEval> =
         (embed_guards.is_some() || thick_guards.is_some()).then_some(&eval_guards);
 
-      let pos_key = |p: Vec3| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
-      let finish = |mesh: LinkedMesh<()>| {
-        Value::Mesh(Rc::new(MeshHandle {
-          mesh: Rc::new(mesh),
-          transform: Matrix4::identity(),
-          manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-          aabb: RefCell::new(None),
-          bvh: RefCell::new(None),
-          material: None,
-        }))
-      };
+      let finish = |mesh: LinkedMesh<()>| Value::Mesh(Rc::new(MeshHandle::new(Rc::new(mesh))));
       let warn_unconverged = |stats: &RefineStats| {
         if stats.converged {
           return;
@@ -3789,37 +3527,16 @@ fn embed_path_impl(
             }
           }
 
-          #[derive(Clone, Copy, PartialEq)]
-          enum FanKind {
-            PhiCap,
-            OffsetCap,
-            Wall,
-            Mixed,
-          }
-          let classify = |mesh: &LinkedMesh<()>, vk: VertexKey| -> FanKind {
-            let (mut phi, mut off, mut wall) = (false, false, false);
-            let mut seen: Vec<FaceKey> = Vec::new();
-            for &ek in &mesh.vertices[vk].edges {
-              for &fk in &mesh.edges[ek].faces {
-                if seen.contains(&fk) {
-                  continue;
-                }
-                seen.push(fk);
-                if top_faces.contains(&fk) {
-                  phi = true;
-                } else if off_faces.contains(&fk) {
-                  off = true;
-                } else {
-                  wall = true;
-                }
+          let classify = |mesh: &LinkedMesh<()>, vk: VertexKey| {
+            classify_fan(mesh, vk, |fk| {
+              if top_faces.contains(&fk) {
+                FanKind::PhiCap
+              } else if off_faces.contains(&fk) {
+                FanKind::OffsetCap
+              } else {
+                FanKind::Wall
               }
-            }
-            match (phi, off, wall) {
-              (true, false, false) => FanKind::PhiCap,
-              (false, true, false) => FanKind::OffsetCap,
-              (false, false, true) => FanKind::Wall,
-              _ => FanKind::Mixed,
-            }
+            })
           };
 
           let mut uv_ch = uv_channel();
@@ -3923,60 +3640,15 @@ fn embed_path_impl(
           }
           for (r, ring) in rings.iter().enumerate() {
             let m = ring.top.len();
-            let perim = ring_attrs[r].perim;
-            let a_i = frames_top[ring.top[0]].normal;
-            let vlast_keys = [
-              pos_key(top_pos[ring.top[m - 1]]),
-              pos_key(off_pos[ring.off[m - 1]]),
-            ];
-            for seam_pos in [top_pos[ring.top[0]], off_pos[ring.off[0]]] {
-              let Some(keys) = verts_by_pos.get(&pos_key(seam_pos)).cloned() else {
-                continue;
-              };
-              for vk in keys {
-                let cn = mesh.shading_normals.get(vk).copied().unwrap_or(a_i);
-                let is_wall = match classify(&mesh, vk) {
-                  FanKind::Wall => true,
-                  FanKind::Mixed => a_i.dot(&cn).abs() <= 0.5,
-                  _ => false,
-                };
-                if !is_wall {
-                  continue;
-                }
-                let mut incident: Vec<FaceKey> = Vec::new();
-                for &ek in &mesh.vertices[vk].edges {
-                  for &fk in &mesh.edges[ek].faces {
-                    if !incident.contains(&fk) {
-                      incident.push(fk);
-                    }
-                  }
-                }
-                let wrap: Vec<FaceKey> = incident
-                  .iter()
-                  .copied()
-                  .filter(|&fk| {
-                    mesh.faces[fk]
-                      .vertices
-                      .iter()
-                      .any(|&fv| vlast_keys.contains(&pos_key(mesh.vertices[fv].position)))
-                  })
-                  .collect();
-                if wrap.is_empty() {
-                  continue;
-                }
-                let target = if wrap.len() == incident.len() {
-                  vk
-                } else {
-                  mesh.split_off_faces(vk, &wrap)
-                };
-                if let Some(uv_ch) = mesh.vertex_channels.get_mut("uv") {
-                  if let Some(mut uv) = uv_ch.get(vk) {
-                    uv[0] = perim;
-                    uv_ch.set(target, uv);
-                  }
-                }
-              }
-            }
+            split_wall_wrap_seam(
+              &mut mesh,
+              &verts_by_pos,
+              &classify,
+              [top_pos[ring.top[0]], off_pos[ring.off[0]]],
+              [top_pos[ring.top[m - 1]], off_pos[ring.off[m - 1]]],
+              frames_top[ring.top[0]].normal,
+              ring_attrs[r].perim,
+            );
           }
           mesh.flags |= mesh_flags::NO_WELD;
           return Ok(finish(mesh));
@@ -4199,42 +3871,21 @@ fn embed_path_impl(
         // Fan classification by face provenance (pre-extrude faces = φ cap; all-offset-position
         // faces = offset cap; ring-mixing faces = wall).  `Mixed` only survives when a junction
         // fan failed to split and falls back to a normal-dot heuristic.
-        #[derive(Clone, Copy, PartialEq)]
-        enum FanKind {
-          PhiCap,
-          OffsetCap,
-          Wall,
-          Mixed,
-        }
-        let classify = |mesh: &LinkedMesh<()>, vk: VertexKey| -> FanKind {
-          let (mut phi, mut off, mut wall) = (false, false, false);
-          let mut seen: Vec<FaceKey> = Vec::new();
-          for &ek in &mesh.vertices[vk].edges {
-            for &fk in &mesh.edges[ek].faces {
-              if seen.contains(&fk) {
-                continue;
-              }
-              seen.push(fk);
-              if cap_faces.contains(&fk) {
-                phi = true;
-              } else if mesh.faces[fk].vertices.iter().all(|&fv| {
-                by_pos
-                  .get(&pos_key(mesh.vertices[fv].position))
-                  .map(|&(_, top)| top)
-                  .unwrap_or(false)
-              }) {
-                off = true;
-              } else {
-                wall = true;
-              }
+        let classify = |mesh: &LinkedMesh<()>, vk: VertexKey| {
+          classify_fan(mesh, vk, |fk| {
+            if cap_faces.contains(&fk) {
+              FanKind::PhiCap
+            } else if mesh.faces[fk].vertices.iter().all(|&fv| {
+              by_pos
+                .get(&pos_key(mesh.vertices[fv].position))
+                .map(|&(_, top)| top)
+                .unwrap_or(false)
+            }) {
+              FanKind::OffsetCap
+            } else {
+              FanKind::Wall
             }
-          }
-          match (phi, off, wall) {
-            (true, false, false) => FanKind::PhiCap,
-            (false, true, false) => FanKind::OffsetCap,
-            (false, false, true) => FanKind::Wall,
-            _ => FanKind::Mixed,
-          }
+          })
         };
 
         let mut uv_ch = uv_channel();
@@ -4313,12 +3964,6 @@ fn embed_path_impl(
           .vertex_channels
           .insert(attrs::TANGENT.to_owned(), tan_ch);
 
-        // Split each boundary loop's wall wrap-seam — the closure quad where U jumps perimeter→0
-        // and crushes the texture.  Clone the seam-side wall verts onto just the closure
-        // faces and give the clones U=perimeter, à la `rail_sweep::split_profile_seams`.
-        // `split_off_faces` carries the shading normal + channel slots to the clone, so the
-        // complete-normal set survives; a seam fan already isolated (a sharp corner) has
-        // its U set in place instead (no orphan).
         let mut verts_by_pos: FxHashMap<[u32; 3], Vec<VertexKey>> = FxHashMap::default();
         for vk in mesh.vertices.keys() {
           verts_by_pos
@@ -4331,58 +3976,18 @@ fn embed_path_impl(
             continue;
           };
           let a_i = frames[i].0;
-          let vlast_keys = [
-            pos_key(cap_positions[v_last]),
-            pos_key(cap_positions[v_last] + frames[v_last].0 * thick[v_last]),
-          ];
-          for seam_pos in [cap_positions[i], cap_positions[i] + a_i * thick[i]] {
-            let Some(keys) = verts_by_pos.get(&pos_key(seam_pos)).cloned() else {
-              continue;
-            };
-            for vk in keys {
-              let cn = mesh.shading_normals.get(vk).copied().unwrap_or(a_i);
-              let is_wall = match classify(&mesh, vk) {
-                FanKind::Wall => true,
-                FanKind::Mixed => a_i.dot(&cn).abs() <= 0.5,
-                _ => false,
-              };
-              if !is_wall {
-                continue;
-              }
-              let mut incident: Vec<FaceKey> = Vec::new();
-              for &ek in &mesh.vertices[vk].edges {
-                for &fk in &mesh.edges[ek].faces {
-                  if !incident.contains(&fk) {
-                    incident.push(fk);
-                  }
-                }
-              }
-              let wrap: Vec<FaceKey> = incident
-                .iter()
-                .copied()
-                .filter(|&fk| {
-                  mesh.faces[fk]
-                    .vertices
-                    .iter()
-                    .any(|&fv| vlast_keys.contains(&pos_key(mesh.vertices[fv].position)))
-                })
-                .collect();
-              if wrap.is_empty() {
-                continue;
-              }
-              let target = if wrap.len() == incident.len() {
-                vk
-              } else {
-                mesh.split_off_faces(vk, &wrap)
-              };
-              if let Some(uv_ch) = mesh.vertex_channels.get_mut("uv") {
-                if let Some(mut uv) = uv_ch.get(vk) {
-                  uv[0] = perim;
-                  uv_ch.set(target, uv);
-                }
-              }
-            }
-          }
+          split_wall_wrap_seam(
+            &mut mesh,
+            &verts_by_pos,
+            &classify,
+            [cap_positions[i], cap_positions[i] + a_i * thick[i]],
+            [
+              cap_positions[v_last],
+              cap_positions[v_last] + frames[v_last].0 * thick[v_last],
+            ],
+            a_i,
+            perim,
+          );
         }
         mesh.flags |= mesh_flags::NO_WELD;
       }
@@ -4430,14 +4035,7 @@ fn stitch_contours_impl(
 
       let mesh = stitch_contours(&mut contours, flipped, closed, cap_start, cap_end)
         .map_err(|err| err.wrap("Error in `stitch_contours`"))?;
-      Ok(Value::Mesh(Rc::new(MeshHandle {
-        mesh: Rc::new(mesh),
-        transform: Matrix4::identity(),
-        manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-        aabb: RefCell::new(None),
-        bvh: RefCell::new(None),
-        material: None,
-      })))
+      Ok(Value::Mesh(Rc::new(MeshHandle::new(Rc::new(mesh)))))
     }
     _ => unimplemented!(),
   }
@@ -4512,14 +4110,9 @@ fn extrude_path_impl(
         )));
       };
 
-      Ok(Value::Mesh(Rc::new(MeshHandle {
-        mesh: Rc::new(extrude_path(subpaths, up, flipped)),
-        transform: Matrix4::identity(),
-        manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-        aabb: RefCell::new(None),
-        bvh: RefCell::new(None),
-        material: None,
-      })))
+      Ok(Value::Mesh(Rc::new(MeshHandle::new(Rc::new(
+        extrude_path(subpaths, up, flipped),
+      )))))
     }
     _ => unimplemented!(),
   }
@@ -4610,224 +4203,108 @@ fn trace_geodesic_path_impl(
   }
 }
 
-fn text_to_mesh_impl(
-  def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      let text = arg_refs[0].resolve(args, kwargs).as_str().unwrap();
-      let font_family = arg_refs[1].resolve(args, kwargs).as_str().unwrap();
-      let font_size = arg_refs[2].resolve(args, kwargs).as_float().unwrap();
-      let font_weight_val = arg_refs[3].resolve(args, kwargs);
-      let font_weight = match font_weight_val {
-        Value::Int(i) => {
-          if *i < 100 || *i > 900 {
-            return Err(ErrorStack::new(format!(
-              "Invalid font_weight argument for `text_to_mesh`; expected value in range [100, \
-               900], found: {i}"
-            )));
-          }
-          Some(i.to_string())
-        }
-        Value::String(s) => Some(s.clone()),
-        Value::Nil => None,
-        _ => {
-          return Err(ErrorStack::new(format!(
-            "Invalid font_weight argument for `text_to_mesh`; expected Int, String, or Nil, \
-             found: {font_weight_val:?}"
-          )));
-        }
-      };
-      let font_style_val = arg_refs[4].resolve(args, kwargs);
-      let font_style = match font_style_val {
-        Value::String(s) => Some(s.as_str().to_string()),
-        Value::Nil => None,
-        _ => {
-          return Err(ErrorStack::new(format!(
-            "Invalid font_style argument for `text_to_mesh`; expected String or Nil, found: \
-             {font_style_val:?}"
-          )));
-        }
-      };
-      let letter_spacing = match arg_refs[5].resolve(args, kwargs) {
-        Value::Float(f) => *f,
-        Value::Int(i) => *i as f32,
-        Value::Nil => 0.,
-        other => {
-          return Err(ErrorStack::new(format!(
-            "Invalid letter_spacing argument for `text_to_mesh`; expected Float, Int, or Nil, \
-             found: {other:?}"
-          )));
-        }
-      };
-      let width_val = arg_refs[6].resolve(args, kwargs);
-      let width = match width_val {
-        Value::Float(f) => Some(*f),
-        Value::Int(i) => Some(*i as f32),
-        Value::Nil => None,
-        _ => {
-          return Err(ErrorStack::new(format!(
-            "Invalid width argument for `text_to_mesh`; expected Float, Int, or Nil, found: \
-             {width_val:?}"
-          )));
-        }
-      };
-      let height_val = arg_refs[7].resolve(args, kwargs);
-      let height = match height_val {
-        Value::Float(f) => Some(*f),
-        Value::Int(i) => Some(*i as f32),
-        Value::Nil => None,
-        _ => {
-          return Err(ErrorStack::new(format!(
-            "Invalid height argument for `text_to_mesh`; expected Float, Int, or Nil, found: \
-             {height_val:?}"
-          )));
-        }
-      };
-      let depth_val = arg_refs[8].resolve(args, kwargs);
-      let depth = match depth_val {
-        Value::Float(f) => Some(*f),
-        Value::Int(i) => Some(*i as f32),
-        Value::Nil => None,
-        _ => {
-          return Err(ErrorStack::new(format!(
-            "Invalid depth argument for `text_to_mesh`; expected Float, Int, or Nil, found: \
-             {depth_val:?}"
-          )));
-        }
-      };
-
-      #[cfg(target_arch = "wasm32")]
-      crate::or_async_dep_bit(crate::DEP_BIT_TEXT2PATH);
-      let svg_path = get_cached_svg_path_str(
-        &text,
-        &font_family,
-        font_size,
-        font_weight.as_deref().unwrap_or(""),
-        font_style.as_deref().unwrap_or(""),
-        letter_spacing,
-      )?;
-      let Some(svg_path) = svg_path else {
-        let args = [
-          text.to_owned(),
-          font_family.to_owned(),
-          font_size.to_string(),
-          font_weight.unwrap_or_default(),
-          font_style.unwrap_or_default(),
-          letter_spacing.to_string(),
-        ];
-        return Err(ErrorStack::new_uninitialized_module_with_args(
-          "text_to_path",
-          args.into_iter(),
-        ));
-      };
-
-      let mut mesh =
-        tessellate_svg_path_with_lyon(&svg_path, width.unwrap_or(0.), height.unwrap_or(0.))?;
-
-      if let Some(depth) = depth.filter(|&d| d != 0.0) {
-        crate::mesh_ops::extrude::extrude(&mut mesh, |_, _| Ok(Vec3::new(0., depth, 0.)))?;
-      }
-
-      Ok(Value::Mesh(Rc::new(MeshHandle {
-        mesh: Rc::new(mesh),
-        transform: Matrix4::identity(),
-        manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-        aabb: RefCell::new(None),
-        bvh: RefCell::new(None),
-        material: None,
-      })))
-    }
-    _ => unimplemented!(),
+fn opt_num_arg(val: &Value, arg_name: &str, fn_name: &str) -> Result<Option<f32>, ErrorStack> {
+  match val {
+    Value::Float(f) => Ok(Some(*f)),
+    Value::Int(i) => Ok(Some(*i as f32)),
+    Value::Nil => Ok(None),
+    _ => Err(ErrorStack::new(format!(
+      "Invalid {arg_name} argument for `{fn_name}`; expected Float, Int, or Nil, found: {val:?}"
+    ))),
   }
 }
 
-fn text_to_svg_impl(
-  def_ix: usize,
+/// The SVG path for the leading `text, font_family, font_size, font_weight, font_style,
+/// letter_spacing` args that the text builtins share.
+pub(crate) fn text_svg_path(
+  fn_name: &str,
+  arg_refs: &[ArgRef],
+  args: &[Value],
+  kwargs: &FxHashMap<Sym, Value>,
+) -> Result<String, ErrorStack> {
+  let text = arg_refs[0].resolve(args, kwargs).as_str().unwrap();
+  let font_family = arg_refs[1].resolve(args, kwargs).as_str().unwrap();
+  let font_size = arg_refs[2].resolve(args, kwargs).as_float().unwrap();
+  let font_weight = match arg_refs[3].resolve(args, kwargs) {
+    Value::Int(i) => {
+      if *i < 100 || *i > 900 {
+        return Err(ErrorStack::new(format!(
+          "Invalid font_weight argument for `{fn_name}`; expected value in range [100, 900], \
+           found: {i}"
+        )));
+      }
+      i.to_string()
+    }
+    Value::String(s) => s.clone(),
+    Value::Nil => String::new(),
+    other => {
+      return Err(ErrorStack::new(format!(
+        "Invalid font_weight argument for `{fn_name}`; expected Int, String, or Nil, found: \
+         {other:?}"
+      )));
+    }
+  };
+  let font_style = match arg_refs[4].resolve(args, kwargs) {
+    Value::String(s) => s.clone(),
+    Value::Nil => String::new(),
+    other => {
+      return Err(ErrorStack::new(format!(
+        "Invalid font_style argument for `{fn_name}`; expected String or Nil, found: {other:?}"
+      )));
+    }
+  };
+  let letter_spacing =
+    opt_num_arg(arg_refs[5].resolve(args, kwargs), "letter_spacing", fn_name)?.unwrap_or(0.);
+
+  #[cfg(target_arch = "wasm32")]
+  crate::or_async_dep_bit(crate::DEP_BIT_TEXT2PATH);
+  let svg_path = get_cached_svg_path_str(
+    text,
+    font_family,
+    font_size,
+    &font_weight,
+    &font_style,
+    letter_spacing,
+  )?;
+  svg_path.ok_or_else(|| {
+    let args = [
+      text.to_owned(),
+      font_family.to_owned(),
+      font_size.to_string(),
+      font_weight,
+      font_style,
+      letter_spacing.to_string(),
+    ];
+    ErrorStack::new_uninitialized_module_with_args("text_to_path", args.into_iter())
+  })
+}
+
+fn text_to_mesh_impl(
   arg_refs: &[ArgRef],
   args: &[Value],
   kwargs: &FxHashMap<Sym, Value>,
 ) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      let text = arg_refs[0].resolve(args, kwargs).as_str().unwrap();
-      let font_family = arg_refs[1].resolve(args, kwargs).as_str().unwrap();
-      let font_size = arg_refs[2].resolve(args, kwargs).as_float().unwrap();
-      let font_weight_val = arg_refs[3].resolve(args, kwargs);
-      let font_weight = match font_weight_val {
-        Value::Int(i) => {
-          if *i < 100 || *i > 900 {
-            return Err(ErrorStack::new(format!(
-              "Invalid font_weight argument for `text_to_svg`; expected value in range [100, \
-               900], found: {i}"
-            )));
-          }
-          Some(i.to_string())
-        }
-        Value::String(s) => Some(s.as_str().to_string()),
-        Value::Nil => None,
-        _ => {
-          return Err(ErrorStack::new(format!(
-            "Invalid font_weight argument for `text_to_svg`; expected Int, String, or Nil, found: \
-             {font_weight_val:?}"
-          )));
-        }
-      };
-      let font_style_val = arg_refs[4].resolve(args, kwargs);
-      let font_style = match font_style_val {
-        Value::String(s) => Some(s.as_str().to_string()),
-        Value::Nil => None,
-        _ => {
-          return Err(ErrorStack::new(format!(
-            "Invalid font_style argument for `text_to_svg`; expected String or Nil, found: \
-             {font_style_val:?}"
-          )));
-        }
-      };
-      let letter_spacing = match arg_refs[5].resolve(args, kwargs) {
-        Value::Float(f) => *f,
-        Value::Int(i) => *i as f32,
-        Value::Nil => 0.,
-        other => {
-          return Err(ErrorStack::new(format!(
-            "Invalid letter_spacing argument for `text_to_svg`; expected Float, Int, or Nil, \
-             found: {other:?}"
-          )));
-        }
-      };
+  let dim =
+    |ix: usize, name: &str| opt_num_arg(arg_refs[ix].resolve(args, kwargs), name, "text_to_mesh");
+  let (width, height, depth) = (dim(6, "width")?, dim(7, "height")?, dim(8, "depth")?);
+  let svg_path = text_svg_path("text_to_mesh", arg_refs, args, kwargs)?;
 
-      #[cfg(target_arch = "wasm32")]
-      crate::or_async_dep_bit(crate::DEP_BIT_TEXT2PATH);
-      let svg_path = get_cached_svg_path_str(
-        &text,
-        &font_family,
-        font_size,
-        font_weight.as_deref().unwrap_or(""),
-        font_style.as_deref().unwrap_or(""),
-        letter_spacing,
-      )?;
-      let Some(svg_path) = svg_path else {
-        let args = [
-          text.to_owned(),
-          font_family.to_owned(),
-          font_size.to_string(),
-          font_weight.unwrap_or_default(),
-          font_style.unwrap_or_default(),
-          letter_spacing.to_string(),
-        ];
-        return Err(ErrorStack::new_uninitialized_module_with_args(
-          "text_to_path",
-          args.into_iter(),
-        ));
-      };
+  let mut mesh =
+    tessellate_svg_path_with_lyon(&svg_path, width.unwrap_or(0.), height.unwrap_or(0.))?;
 
-      Ok(Value::String(svg_path))
-    }
-    _ => unimplemented!(),
+  if let Some(depth) = depth.filter(|&d| d != 0.0) {
+    crate::mesh_ops::extrude::extrude(&mut mesh, |_, _| Ok(Vec3::new(0., depth, 0.)))?;
   }
+
+  Ok(Value::Mesh(Rc::new(MeshHandle::new(Rc::new(mesh)))))
+}
+
+fn text_to_svg_impl(
+  arg_refs: &[ArgRef],
+  args: &[Value],
+  kwargs: &FxHashMap<Sym, Value>,
+) -> Result<Value, ErrorStack> {
+  text_svg_path("text_to_svg", arg_refs, args, kwargs).map(Value::String)
 }
 
 fn render_path_impl(
@@ -4856,7 +4333,7 @@ fn consume_vec3s(ctx: &EvalCtx, seq: &Value, what: &str) -> Result<Vec<Vec3>, Er
     .map(|res| match res {
       Ok(Value::Vec3(v)) => Ok(v),
       Ok(val) => Err(ErrorStack::new(format!(
-        "Expected Vec3 in {what} passed to `alpha_wrap_3d`, found: {val:?}"
+        "Expected Vec3 in {what}, found: {val:?}"
       ))),
       Err(err) => Err(err),
     })
@@ -4875,7 +4352,7 @@ fn alpha_wrap_impl(
   let manifold = arg_refs[3].resolve(args, kwargs).as_bool().unwrap();
   let seeds = match arg_refs[4].resolve(args, kwargs) {
     Value::Nil => Vec::new(),
-    seq => consume_vec3s(ctx, seq, "`seeds`")?,
+    seq => consume_vec3s(ctx, seq, "`seeds` passed to `alpha_wrap_3d`")?,
   };
 
   let out = match def_ix {
@@ -4884,7 +4361,11 @@ fn alpha_wrap_impl(
       alpha_wrap_mesh(mesh, alpha, offset, manifold, &seeds)
     }
     1 => {
-      let points = consume_vec3s(ctx, arg_refs[0].resolve(args, kwargs), "sequence")?;
+      let points = consume_vec3s(
+        ctx,
+        arg_refs[0].resolve(args, kwargs),
+        "sequence passed to `alpha_wrap_3d`",
+      )?;
       alpha_wrap_points(&points, alpha, offset, manifold, &seeds)
     }
     _ => unimplemented!(),
@@ -5054,14 +4535,11 @@ fn compute_normals_impl(
       out.recompute_shading_normals_preserving_seams(smooth_angle_deg.to_radians());
       out.flags |= mesh_flags::NO_WELD;
 
-      Ok(Value::Mesh(Rc::new(MeshHandle {
-        mesh: Rc::new(out),
-        transform: mesh.transform,
-        manifold_handle: Rc::new(ManifoldHandle::new(0)),
-        aabb: RefCell::new(None),
-        bvh: RefCell::new(None),
-        material: mesh.material.clone(),
-      })))
+      Ok(Value::Mesh(Rc::new(MeshHandle::new_with(
+        Rc::new(out),
+        mesh.transform,
+        mesh.material.clone(),
+      ))))
     }
     _ => unimplemented!(),
   }
@@ -5258,14 +4736,11 @@ fn extrude_impl(
       }
 
       crate::mesh_ops::mesh_ops::refresh_stale_normals(&mesh.mesh, &mut out_mesh, ctx);
-      Ok(Value::Mesh(Rc::new(MeshHandle {
-        mesh: Rc::new(out_mesh),
-        transform: mesh.transform,
-        manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-        aabb: RefCell::new(None),
-        bvh: RefCell::new(None),
-        material: mesh.material.clone(),
-      })))
+      Ok(Value::Mesh(Rc::new(MeshHandle::new_with(
+        Rc::new(out_mesh),
+        mesh.transform,
+        mesh.material.clone(),
+      ))))
     }
     _ => unimplemented!(),
   }
@@ -5317,14 +4792,11 @@ fn extrude_along_normals_impl(
       }
 
       crate::mesh_ops::mesh_ops::refresh_stale_normals(&mesh.mesh, &mut out_mesh, ctx);
-      Ok(Value::Mesh(Rc::new(MeshHandle {
-        mesh: Rc::new(out_mesh),
-        transform: mesh.transform,
-        manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-        aabb: RefCell::new(None),
-        bvh: RefCell::new(None),
-        material: mesh.material.clone(),
-      })))
+      Ok(Value::Mesh(Rc::new(MeshHandle::new_with(
+        Rc::new(out_mesh),
+        mesh.transform,
+        mesh.material.clone(),
+      ))))
     }
     _ => unimplemented!(),
   }
@@ -5547,14 +5019,7 @@ fn extrude_pipe_impl(
           )))
         }
       };
-      Ok(Value::Mesh(Rc::new(MeshHandle {
-        mesh: Rc::new(mesh),
-        transform: Matrix4::identity(),
-        manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-        aabb: RefCell::new(None),
-        bvh: RefCell::new(None),
-        material: None,
-      })))
+      Ok(Value::Mesh(Rc::new(MeshHandle::new(Rc::new(mesh)))))
     }
     _ => unimplemented!(),
   }
@@ -6035,14 +5500,11 @@ fn connected_components_impl(
         .extract_face_partitions(components.len(), |fk| comp_of[&fk])
         .into_iter()
         .map(|sub| {
-          Value::Mesh(Rc::new(MeshHandle {
-            mesh: Rc::new(sub),
+          Value::Mesh(Rc::new(MeshHandle::new_with(
+            Rc::new(sub),
             transform,
-            manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-            aabb: RefCell::new(None),
-            bvh: RefCell::new(None),
-            material: material.clone(),
-          }))
+            material.clone(),
+          )))
         })
         .collect::<Vec<_>>();
       Ok(Value::Sequence(Rc::new(EagerSeq::new(inner))))
@@ -6072,14 +5534,11 @@ fn tessellate_impl(
         target_edge_length,
         DisplacementNormalMethod::Interpolate,
       );
-      Ok(Value::Mesh(Rc::new(MeshHandle {
-        mesh: Rc::new(mesh),
-        transform: transform,
-        manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-        aabb: RefCell::new(None),
-        bvh: RefCell::new(None),
-        material: mesh_handle.material.clone(),
-      })))
+      Ok(Value::Mesh(Rc::new(MeshHandle::new_with(
+        Rc::new(mesh),
+        transform,
+        mesh_handle.material.clone(),
+      ))))
     }
     _ => unimplemented!(),
   }
@@ -6117,30 +5576,19 @@ fn subdivide_by_plane_impl(
         w: plane_offset,
       });
 
-      Ok(Value::Mesh(Rc::new(MeshHandle {
-        mesh: Rc::new(mesh),
-        transform: mesh_handle.transform,
-        manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-        aabb: RefCell::new(None),
-        bvh: RefCell::new(None),
-        material: mesh_handle.material.clone(),
-      })))
+      Ok(Value::Mesh(Rc::new(MeshHandle::new_with(
+        Rc::new(mesh),
+        mesh_handle.transform,
+        mesh_handle.material.clone(),
+      ))))
     }
     1 => {
       let mesh_handle = arg_refs[2].resolve(args, kwargs).as_mesh().unwrap();
-      let plane_normals = arg_refs[0]
-        .resolve(args, kwargs)
-        .as_sequence()
-        .unwrap()
-        .consume(ctx)
-        .map(|res| match res {
-          Ok(Value::Vec3(v)) => Ok(v),
-          Ok(val) => Err(ErrorStack::new(format!(
-            "Expected Vec3 in sequence passed to `subdivide_by_plane`, found: {val:?}"
-          ))),
-          Err(err) => Err(err),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+      let plane_normals = consume_vec3s(
+        ctx,
+        arg_refs[0].resolve(args, kwargs),
+        "sequence passed to `subdivide_by_plane`",
+      )?;
       let plane_offsets = arg_refs[1]
         .resolve(args, kwargs)
         .as_sequence()
@@ -6176,14 +5624,11 @@ fn subdivide_by_plane_impl(
           w: *offset,
         });
       }
-      Ok(Value::Mesh(Rc::new(MeshHandle {
-        mesh: Rc::new(mesh),
-        transform: mesh_handle.transform,
-        manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-        aabb: RefCell::new(None),
-        bvh: RefCell::new(None),
-        material: mesh_handle.material.clone(),
-      })))
+      Ok(Value::Mesh(Rc::new(MeshHandle::new_with(
+        Rc::new(mesh),
+        mesh_handle.transform,
+        mesh_handle.material.clone(),
+      ))))
     }
     _ => unimplemented!(),
   }
@@ -6224,14 +5669,11 @@ fn subdivide_by_line_impl(
       let mut mesh = (*mesh_handle.mesh).clone();
       mesh.subdivide_by_line(*line_origin, *line_dir, eps);
 
-      Ok(Value::Mesh(Rc::new(MeshHandle {
-        mesh: Rc::new(mesh),
-        transform: mesh_handle.transform,
-        manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-        aabb: RefCell::new(None),
-        bvh: RefCell::new(None),
-        material: mesh_handle.material.clone(),
-      })))
+      Ok(Value::Mesh(Rc::new(MeshHandle::new_with(
+        Rc::new(mesh),
+        mesh_handle.transform,
+        mesh_handle.material.clone(),
+      ))))
     }
     _ => unimplemented!(),
   }
@@ -7186,712 +6628,6 @@ fn rad2deg_impl(
   }
 }
 
-fn fix_float_impl(
-  def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      if value.is_normal() {
-        Ok(Value::Float(value))
-      } else {
-        Ok(Value::Float(0.))
-      }
-    }
-    1 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec3().unwrap();
-      Ok(Value::Vec3(Vec3::new(
-        if value.x.is_normal() { value.x } else { 0. },
-        if value.y.is_normal() { value.y } else { 0. },
-        if value.z.is_normal() { value.z } else { 0. },
-      )))
-    }
-    2 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec2().unwrap();
-      Ok(Value::Vec2(Vec2::new(
-        if value.x.is_normal() { value.x } else { 0. },
-        if value.y.is_normal() { value.y } else { 0. },
-      )))
-    }
-    _ => unimplemented!(),
-  }
-}
-
-fn round_impl(
-  def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      Ok(Value::Float(value.round()))
-    }
-    1 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec3().unwrap();
-      Ok(Value::Vec3(Vec3::new(
-        value.x.round(),
-        value.y.round(),
-        value.z.round(),
-      )))
-    }
-    2 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec2().unwrap();
-      Ok(Value::Vec2(Vec2::new(value.x.round(), value.y.round())))
-    }
-    3 => {
-      let t = arg_refs[0].resolve(args, kwargs).as_texture().unwrap();
-      texture::texture_map_unary(t, |x| x.round())
-    }
-    4 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec4().unwrap();
-      Ok(Value::Vec4(Rc::new(value.map(|x| x.round()))))
-    }
-    _ => unimplemented!(),
-  }
-}
-
-fn floor_impl(
-  def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      Ok(Value::Float(value.floor()))
-    }
-    1 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec3().unwrap();
-      Ok(Value::Vec3(Vec3::new(
-        value.x.floor(),
-        value.y.floor(),
-        value.z.floor(),
-      )))
-    }
-    2 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec2().unwrap();
-      Ok(Value::Vec2(Vec2::new(value.x.floor(), value.y.floor())))
-    }
-    3 => {
-      let t = arg_refs[0].resolve(args, kwargs).as_texture().unwrap();
-      texture::texture_map_unary(t, |x| x.floor())
-    }
-    4 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec4().unwrap();
-      Ok(Value::Vec4(Rc::new(value.map(|x| x.floor()))))
-    }
-    _ => unimplemented!(),
-  }
-}
-
-fn ceil_impl(
-  def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      Ok(Value::Float(value.ceil()))
-    }
-    1 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec3().unwrap();
-      Ok(Value::Vec3(Vec3::new(
-        value.x.ceil(),
-        value.y.ceil(),
-        value.z.ceil(),
-      )))
-    }
-    2 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec2().unwrap();
-      Ok(Value::Vec2(Vec2::new(value.x.ceil(), value.y.ceil())))
-    }
-    3 => {
-      let t = arg_refs[0].resolve(args, kwargs).as_texture().unwrap();
-      texture::texture_map_unary(t, |x| x.ceil())
-    }
-    4 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec4().unwrap();
-      Ok(Value::Vec4(Rc::new(value.map(|x| x.ceil()))))
-    }
-    _ => unimplemented!(),
-  }
-}
-
-fn fract_impl(
-  def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      Ok(Value::Float(value.fract()))
-    }
-    1 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec3().unwrap();
-      Ok(Value::Vec3(Vec3::new(
-        value.x.fract(),
-        value.y.fract(),
-        value.z.fract(),
-      )))
-    }
-    2 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec2().unwrap();
-      Ok(Value::Vec2(Vec2::new(value.x.fract(), value.y.fract())))
-    }
-    3 => {
-      let t = arg_refs[0].resolve(args, kwargs).as_texture().unwrap();
-      texture::texture_map_unary(t, |x| x.fract())
-    }
-    4 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec4().unwrap();
-      Ok(Value::Vec4(Rc::new(value.map(|x| x.fract()))))
-    }
-    _ => unimplemented!(),
-  }
-}
-
-fn trunc_impl(
-  def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      Ok(Value::Float(value.trunc()))
-    }
-    1 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec3().unwrap();
-      Ok(Value::Vec3(Vec3::new(
-        value.x.trunc(),
-        value.y.trunc(),
-        value.z.trunc(),
-      )))
-    }
-    2 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec2().unwrap();
-      Ok(Value::Vec2(Vec2::new(value.x.trunc(), value.y.trunc())))
-    }
-    3 => {
-      let t = arg_refs[0].resolve(args, kwargs).as_texture().unwrap();
-      texture::texture_map_unary(t, |x| x.trunc())
-    }
-    4 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec4().unwrap();
-      Ok(Value::Vec4(Rc::new(value.map(|x| x.trunc()))))
-    }
-    _ => unimplemented!(),
-  }
-}
-
-fn pow_impl(
-  def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      let base = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      let exponent = arg_refs[1].resolve(args, kwargs).as_float().unwrap();
-      Ok(Value::Float(dmath::powf(base, exponent)))
-    }
-    1 => {
-      let base = arg_refs[0].resolve(args, kwargs).as_vec3().unwrap();
-      let exponent = arg_refs[1].resolve(args, kwargs).as_float().unwrap();
-      Ok(Value::Vec3(Vec3::new(
-        dmath::powf(base.x, exponent),
-        dmath::powf(base.y, exponent),
-        dmath::powf(base.z, exponent),
-      )))
-    }
-    2 => {
-      let base = arg_refs[0].resolve(args, kwargs).as_vec2().unwrap();
-      let exponent = arg_refs[1].resolve(args, kwargs).as_float().unwrap();
-      Ok(Value::Vec2(Vec2::new(
-        dmath::powf(base.x, exponent),
-        dmath::powf(base.y, exponent),
-      )))
-    }
-    3 => {
-      let base = arg_refs[0].resolve(args, kwargs).as_texture().unwrap();
-      let exponent = arg_refs[1].resolve(args, kwargs).as_float().unwrap();
-      texture::texture_map_unary(base, |x| dmath::powf(x, exponent))
-    }
-    4 => {
-      let base = arg_refs[0].resolve(args, kwargs).as_vec4().unwrap();
-      let exponent = arg_refs[1].resolve(args, kwargs).as_float().unwrap();
-      Ok(Value::Vec4(Rc::new(base.map(|x| dmath::powf(x, exponent)))))
-    }
-    _ => unimplemented!(),
-  }
-}
-
-fn exp_impl(
-  def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      Ok(Value::Float(dmath::exp(value)))
-    }
-    1 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec3().unwrap();
-      Ok(Value::Vec3(Vec3::new(
-        dmath::exp(value.x),
-        dmath::exp(value.y),
-        dmath::exp(value.z),
-      )))
-    }
-    2 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec2().unwrap();
-      Ok(Value::Vec2(Vec2::new(
-        dmath::exp(value.x),
-        dmath::exp(value.y),
-      )))
-    }
-    3 => {
-      let t = arg_refs[0].resolve(args, kwargs).as_texture().unwrap();
-      texture::texture_map_unary(t, dmath::exp)
-    }
-    4 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec4().unwrap();
-      Ok(Value::Vec4(Rc::new(value.map(dmath::exp))))
-    }
-    _ => unimplemented!(),
-  }
-}
-
-fn log10_impl(
-  def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      Ok(Value::Float(dmath::log10(value)))
-    }
-    1 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec3().unwrap();
-      Ok(Value::Vec3(Vec3::new(
-        dmath::log10(value.x),
-        dmath::log10(value.y),
-        dmath::log10(value.z),
-      )))
-    }
-    2 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec2().unwrap();
-      Ok(Value::Vec2(Vec2::new(
-        dmath::log10(value.x),
-        dmath::log10(value.y),
-      )))
-    }
-    _ => unimplemented!(),
-  }
-}
-
-fn log2_impl(
-  def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      Ok(Value::Float(dmath::log2(value)))
-    }
-    1 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec3().unwrap();
-      Ok(Value::Vec3(Vec3::new(
-        dmath::log2(value.x),
-        dmath::log2(value.y),
-        dmath::log2(value.z),
-      )))
-    }
-    2 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec2().unwrap();
-      Ok(Value::Vec2(Vec2::new(
-        dmath::log2(value.x),
-        dmath::log2(value.y),
-      )))
-    }
-    3 => {
-      let t = arg_refs[0].resolve(args, kwargs).as_texture().unwrap();
-      texture::texture_map_unary(t, dmath::log2)
-    }
-    4 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec4().unwrap();
-      Ok(Value::Vec4(Rc::new(value.map(dmath::log2))))
-    }
-    _ => unimplemented!(),
-  }
-}
-
-fn ln_impl(
-  def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      Ok(Value::Float(dmath::ln(value)))
-    }
-    1 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec3().unwrap();
-      Ok(Value::Vec3(Vec3::new(
-        dmath::ln(value.x),
-        dmath::ln(value.y),
-        dmath::ln(value.z),
-      )))
-    }
-    2 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec2().unwrap();
-      Ok(Value::Vec2(Vec2::new(
-        dmath::ln(value.x),
-        dmath::ln(value.y),
-      )))
-    }
-    _ => unimplemented!(),
-  }
-}
-
-fn tan_impl(
-  def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      Ok(Value::Float(dmath::tan(value)))
-    }
-    1 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec3().unwrap();
-      Ok(Value::Vec3(Vec3::new(
-        dmath::tan(value.x),
-        dmath::tan(value.y),
-        dmath::tan(value.z),
-      )))
-    }
-    2 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec2().unwrap();
-      Ok(Value::Vec2(Vec2::new(
-        dmath::tan(value.x),
-        dmath::tan(value.y),
-      )))
-    }
-    3 => {
-      let t = arg_refs[0].resolve(args, kwargs).as_texture().unwrap();
-      texture::texture_map_unary(t, dmath::tan)
-    }
-    4 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec4().unwrap();
-      Ok(Value::Vec4(Rc::new(value.map(dmath::tan))))
-    }
-    _ => unimplemented!(),
-  }
-}
-
-fn cos_impl(
-  def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      Ok(Value::Float(dmath::cos(value)))
-    }
-    1 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec3().unwrap();
-      Ok(Value::Vec3(Vec3::new(
-        dmath::cos(value.x),
-        dmath::cos(value.y),
-        dmath::cos(value.z),
-      )))
-    }
-    2 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec2().unwrap();
-      Ok(Value::Vec2(Vec2::new(
-        dmath::cos(value.x),
-        dmath::cos(value.y),
-      )))
-    }
-    3 => {
-      let t = arg_refs[0].resolve(args, kwargs).as_texture().unwrap();
-      texture::texture_map_unary(t, dmath::cos)
-    }
-    4 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec4().unwrap();
-      Ok(Value::Vec4(Rc::new(value.map(dmath::cos))))
-    }
-    _ => unimplemented!(),
-  }
-}
-
-fn sin_impl(
-  def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      Ok(Value::Float(dmath::sin(value)))
-    }
-    1 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec3().unwrap();
-      Ok(Value::Vec3(Vec3::new(
-        dmath::sin(value.x),
-        dmath::sin(value.y),
-        dmath::sin(value.z),
-      )))
-    }
-    2 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec2().unwrap();
-      Ok(Value::Vec2(Vec2::new(
-        dmath::sin(value.x),
-        dmath::sin(value.y),
-      )))
-    }
-    3 => {
-      let t = arg_refs[0].resolve(args, kwargs).as_texture().unwrap();
-      texture::texture_map_unary(t, dmath::sin)
-    }
-    4 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec4().unwrap();
-      Ok(Value::Vec4(Rc::new(value.map(dmath::sin))))
-    }
-    _ => unimplemented!(),
-  }
-}
-
-fn sinh_impl(
-  def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      Ok(Value::Float(dmath::sinh(value)))
-    }
-    1 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec3().unwrap();
-      Ok(Value::Vec3(Vec3::new(
-        dmath::sinh(value.x),
-        dmath::sinh(value.y),
-        dmath::sinh(value.z),
-      )))
-    }
-    2 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec2().unwrap();
-      Ok(Value::Vec2(Vec2::new(
-        dmath::sinh(value.x),
-        dmath::sinh(value.y),
-      )))
-    }
-    _ => unimplemented!(),
-  }
-}
-
-fn cosh_impl(
-  def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      Ok(Value::Float(dmath::cosh(value)))
-    }
-    1 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec3().unwrap();
-      Ok(Value::Vec3(Vec3::new(
-        dmath::cosh(value.x),
-        dmath::cosh(value.y),
-        dmath::cosh(value.z),
-      )))
-    }
-    2 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec2().unwrap();
-      Ok(Value::Vec2(Vec2::new(
-        dmath::cosh(value.x),
-        dmath::cosh(value.y),
-      )))
-    }
-    _ => unimplemented!(),
-  }
-}
-
-fn tanh_impl(
-  def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      Ok(Value::Float(dmath::tanh(value)))
-    }
-    1 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec3().unwrap();
-      Ok(Value::Vec3(Vec3::new(
-        dmath::tanh(value.x),
-        dmath::tanh(value.y),
-        dmath::tanh(value.z),
-      )))
-    }
-    2 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec2().unwrap();
-      Ok(Value::Vec2(Vec2::new(
-        dmath::tanh(value.x),
-        dmath::tanh(value.y),
-      )))
-    }
-    _ => unimplemented!(),
-  }
-}
-
-fn acos_impl(
-  def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      Ok(Value::Float(dmath::acos(value)))
-    }
-    1 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec3().unwrap();
-      Ok(Value::Vec3(Vec3::new(
-        dmath::acos(value.x),
-        dmath::acos(value.y),
-        dmath::acos(value.z),
-      )))
-    }
-    2 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec2().unwrap();
-      Ok(Value::Vec2(Vec2::new(
-        dmath::acos(value.x),
-        dmath::acos(value.y),
-      )))
-    }
-    3 => {
-      let t = arg_refs[0].resolve(args, kwargs).as_texture().unwrap();
-      texture::texture_map_unary(t, dmath::acos)
-    }
-    4 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec4().unwrap();
-      Ok(Value::Vec4(Rc::new(value.map(dmath::acos))))
-    }
-    _ => unimplemented!(),
-  }
-}
-
-fn asin_impl(
-  def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      Ok(Value::Float(dmath::asin(value)))
-    }
-    1 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec3().unwrap();
-      Ok(Value::Vec3(Vec3::new(
-        dmath::asin(value.x),
-        dmath::asin(value.y),
-        dmath::asin(value.z),
-      )))
-    }
-    2 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec2().unwrap();
-      Ok(Value::Vec2(Vec2::new(
-        dmath::asin(value.x),
-        dmath::asin(value.y),
-      )))
-    }
-    3 => {
-      let t = arg_refs[0].resolve(args, kwargs).as_texture().unwrap();
-      texture::texture_map_unary(t, dmath::asin)
-    }
-    4 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec4().unwrap();
-      Ok(Value::Vec4(Rc::new(value.map(dmath::asin))))
-    }
-    _ => unimplemented!(),
-  }
-}
-
-fn atan_impl(
-  def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      Ok(Value::Float(dmath::atan(value)))
-    }
-    1 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec3().unwrap();
-      Ok(Value::Vec3(Vec3::new(
-        dmath::atan(value.x),
-        dmath::atan(value.y),
-        dmath::atan(value.z),
-      )))
-    }
-    2 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec2().unwrap();
-      Ok(Value::Vec2(Vec2::new(
-        dmath::atan(value.x),
-        dmath::atan(value.y),
-      )))
-    }
-    3 => {
-      let t = arg_refs[0].resolve(args, kwargs).as_texture().unwrap();
-      texture::texture_map_unary(t, dmath::atan)
-    }
-    4 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec4().unwrap();
-      Ok(Value::Vec4(Rc::new(value.map(dmath::atan))))
-    }
-    _ => unimplemented!(),
-  }
-}
-
 fn atan2_impl(
   def_ix: usize,
   arg_refs: &[ArgRef],
@@ -8404,14 +7140,11 @@ fn origin_to_geometry_impl(
       let mesh = arg_refs[0].resolve(args, kwargs).as_mesh().unwrap();
       let mut new_mesh = (*mesh.mesh).clone();
       new_mesh.origin_to_geometry();
-      Ok(Value::Mesh(Rc::new(MeshHandle {
-        aabb: RefCell::new(None),
-        manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-        bvh: RefCell::new(None),
-        transform: mesh.transform,
-        mesh: Rc::new(new_mesh),
-        material: mesh.material.clone(),
-      })))
+      Ok(Value::Mesh(Rc::new(MeshHandle::new_with(
+        Rc::new(new_mesh),
+        mesh.transform,
+        mesh.material.clone(),
+      ))))
     }
     1 => {
       let path = expect_path(arg_refs[0].resolve(args, kwargs), "origin_to_geometry")?;
@@ -8438,14 +7171,11 @@ fn apply_transforms_impl(
       }
       let mut new_mesh = (*mesh.mesh).clone();
       new_mesh.bake_transform(mesh.transform);
-      Ok(Value::Mesh(Rc::new(MeshHandle {
-        mesh: Rc::new(new_mesh),
-        transform: Matrix4::identity(),
-        manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-        aabb: RefCell::new(None),
-        bvh: RefCell::new(None),
-        material: mesh.material.clone(),
-      })))
+      Ok(Value::Mesh(Rc::new(MeshHandle::new_with(
+        Rc::new(new_mesh),
+        Matrix4::identity(),
+        mesh.material.clone(),
+      ))))
     }
     1 => {
       let path_val = arg_refs[0].resolve(args, kwargs);
@@ -9186,14 +7916,11 @@ fn flip_normals_impl(
 fn reflected_mesh(mesh: &MeshHandle, normal: Vec3, offset: f32) -> Value {
   let mut new_mesh = (*mesh.mesh).clone();
   new_mesh.reflect(normal, offset);
-  Value::Mesh(Rc::new(MeshHandle {
-    mesh: Rc::new(new_mesh),
-    transform: mesh.transform,
-    manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-    aabb: RefCell::new(None),
-    bvh: RefCell::new(None),
-    material: mesh.material.clone(),
-  }))
+  Value::Mesh(Rc::new(MeshHandle::new_with(
+    Rc::new(new_mesh),
+    mesh.transform,
+    mesh.material.clone(),
+  )))
 }
 
 fn reflect_impl(
@@ -9305,14 +8032,11 @@ fn partition_faces_impl(
   let inner = submeshes
     .into_iter()
     .map(|sub| {
-      Value::Mesh(Rc::new(MeshHandle {
-        mesh: Rc::new(sub),
+      Value::Mesh(Rc::new(MeshHandle::new_with(
+        Rc::new(sub),
         transform,
-        manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-        aabb: RefCell::new(None),
-        bvh: RefCell::new(None),
-        material: material.clone(),
-      }))
+        material.clone(),
+      )))
     })
     .collect::<Vec<_>>();
   Ok(Value::Sequence(Rc::new(EagerSeq::new(inner))))
@@ -9490,14 +8214,11 @@ fn join_meshes(
     combined.append(&rhs.mesh, &(out_transform_inv * rhs.transform));
   }
 
-  Ok(Value::Mesh(Rc::new(MeshHandle {
-    mesh: Rc::new(combined),
-    transform: out_transform,
-    manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-    aabb: RefCell::new(None),
-    bvh: RefCell::new(None),
-    material: base.material.clone(),
-  })))
+  Ok(Value::Mesh(Rc::new(MeshHandle::new_with(
+    Rc::new(combined),
+    out_transform,
+    base.material.clone(),
+  ))))
 }
 
 fn join_strings(
@@ -9988,265 +8709,6 @@ fn signum_impl(
   }
 }
 
-fn sqrt_impl(
-  def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      Ok(Value::Float(value.sqrt()))
-    }
-    1 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec3().unwrap();
-      Ok(Value::Vec3(Vec3::new(
-        value.x.sqrt(),
-        value.y.sqrt(),
-        value.z.sqrt(),
-      )))
-    }
-    2 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec2().unwrap();
-      Ok(Value::Vec2(Vec2::new(value.x.sqrt(), value.y.sqrt())))
-    }
-    3 => {
-      let t = arg_refs[0].resolve(args, kwargs).as_texture().unwrap();
-      texture::texture_map_unary(t, |x| x.sqrt())
-    }
-    4 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec4().unwrap();
-      Ok(Value::Vec4(Rc::new(value.map(|x| x.sqrt()))))
-    }
-    _ => unimplemented!(),
-  }
-}
-
-fn sigmoid_impl(
-  def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      Ok(Value::Float(dmath::sigmoid(value)))
-    }
-    1 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec3().unwrap();
-      Ok(Value::Vec3(Vec3::new(
-        dmath::sigmoid(value.x),
-        dmath::sigmoid(value.y),
-        dmath::sigmoid(value.z),
-      )))
-    }
-    2 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec2().unwrap();
-      Ok(Value::Vec2(Vec2::new(
-        dmath::sigmoid(value.x),
-        dmath::sigmoid(value.y),
-      )))
-    }
-    3 => {
-      let t = arg_refs[0].resolve(args, kwargs).as_texture().unwrap();
-      texture::texture_map_unary(t, dmath::sigmoid)
-    }
-    4 => {
-      let value = arg_refs[0].resolve(args, kwargs).as_vec4().unwrap();
-      Ok(Value::Vec4(Rc::new(value.map(dmath::sigmoid))))
-    }
-    _ => unimplemented!(),
-  }
-}
-
-fn max_impl(
-  def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      // int, int
-      let a = arg_refs[0].resolve(args, kwargs).as_int().unwrap();
-      let b = arg_refs[1].resolve(args, kwargs).as_int().unwrap();
-      Ok(Value::Int(a.max(b)))
-    }
-    1 => {
-      // float, float
-      let a = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      let b = arg_refs[1].resolve(args, kwargs).as_float().unwrap();
-      Ok(Value::Float(a.max(b)))
-    }
-    2 => {
-      // vec3, vec3
-      let a = arg_refs[0].resolve(args, kwargs).as_vec3().unwrap();
-      let b = arg_refs[1].resolve(args, kwargs).as_vec3().unwrap();
-      Ok(Value::Vec3(Vec3::new(
-        a.x.max(b.x),
-        a.y.max(b.y),
-        a.z.max(b.z),
-      )))
-    }
-    3 => {
-      // vec2, vec2
-      let a = arg_refs[0].resolve(args, kwargs).as_vec2().unwrap();
-      let b = arg_refs[1].resolve(args, kwargs).as_vec2().unwrap();
-      Ok(Value::Vec2(Vec2::new(a.x.max(b.x), a.y.max(b.y))))
-    }
-    4 => {
-      // texture, texture
-      let a = arg_refs[0].resolve(args, kwargs).as_texture().unwrap();
-      let b = arg_refs[1].resolve(args, kwargs).as_texture().unwrap();
-      texture::texture_zip(a, b, "max", |x, y| x.max(y))
-    }
-    5 => {
-      // texture, num
-      let a = arg_refs[0].resolve(args, kwargs).as_texture().unwrap();
-      let b = arg_refs[1].resolve(args, kwargs).as_float().unwrap();
-      texture::texture_map_unary(a, |x| x.max(b))
-    }
-    6 => {
-      // num, texture
-      let a = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      let b = arg_refs[1].resolve(args, kwargs).as_texture().unwrap();
-      texture::texture_map_unary(b, |x| x.max(a))
-    }
-    7 => {
-      // vec4, vec4
-      let a = arg_refs[0].resolve(args, kwargs).as_vec4().unwrap();
-      let b = arg_refs[1].resolve(args, kwargs).as_vec4().unwrap();
-      Ok(Value::Vec4(Rc::new(a.zip_map(b, |x, y| x.max(y)))))
-    }
-    _ => unimplemented!(),
-  }
-}
-
-fn min_impl(
-  def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      // int, int
-      let a = arg_refs[0].resolve(args, kwargs).as_int().unwrap();
-      let b = arg_refs[1].resolve(args, kwargs).as_int().unwrap();
-      Ok(Value::Int(a.min(b)))
-    }
-    1 => {
-      // float, float
-      let a = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      let b = arg_refs[1].resolve(args, kwargs).as_float().unwrap();
-      Ok(Value::Float(a.min(b)))
-    }
-    2 => {
-      // vec3, vec3
-      let a = arg_refs[0].resolve(args, kwargs).as_vec3().unwrap();
-      let b = arg_refs[1].resolve(args, kwargs).as_vec3().unwrap();
-      Ok(Value::Vec3(Vec3::new(
-        a.x.min(b.x),
-        a.y.min(b.y),
-        a.z.min(b.z),
-      )))
-    }
-    3 => {
-      // vec2, vec2
-      let a = arg_refs[0].resolve(args, kwargs).as_vec2().unwrap();
-      let b = arg_refs[1].resolve(args, kwargs).as_vec2().unwrap();
-      Ok(Value::Vec2(Vec2::new(a.x.min(b.x), a.y.min(b.y))))
-    }
-    4 => {
-      // texture, texture
-      let a = arg_refs[0].resolve(args, kwargs).as_texture().unwrap();
-      let b = arg_refs[1].resolve(args, kwargs).as_texture().unwrap();
-      texture::texture_zip(a, b, "min", |x, y| x.min(y))
-    }
-    5 => {
-      // texture, num
-      let a = arg_refs[0].resolve(args, kwargs).as_texture().unwrap();
-      let b = arg_refs[1].resolve(args, kwargs).as_float().unwrap();
-      texture::texture_map_unary(a, |x| x.min(b))
-    }
-    6 => {
-      // num, texture
-      let a = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      let b = arg_refs[1].resolve(args, kwargs).as_texture().unwrap();
-      texture::texture_map_unary(b, |x| x.min(a))
-    }
-    7 => {
-      // vec4, vec4
-      let a = arg_refs[0].resolve(args, kwargs).as_vec4().unwrap();
-      let b = arg_refs[1].resolve(args, kwargs).as_vec4().unwrap();
-      Ok(Value::Vec4(Rc::new(a.zip_map(b, |x, y| x.min(y)))))
-    }
-    _ => unimplemented!(),
-  }
-}
-
-fn clamp_impl(
-  def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      // int, int, int
-      let min = arg_refs[0].resolve(args, kwargs).as_int().unwrap();
-      let max = arg_refs[1].resolve(args, kwargs).as_int().unwrap();
-      let value = arg_refs[2].resolve(args, kwargs).as_int().unwrap();
-      Ok(Value::Int(clampi(value, min, max)))
-    }
-    1 => {
-      // float, float, float
-      let min = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      let max = arg_refs[1].resolve(args, kwargs).as_float().unwrap();
-      let value = arg_refs[2].resolve(args, kwargs).as_float().unwrap();
-      Ok(Value::Float(clampf(value, min, max)))
-    }
-    2 => {
-      // float, float, vec3
-      let min = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      let max = arg_refs[1].resolve(args, kwargs).as_float().unwrap();
-      let value = arg_refs[2].resolve(args, kwargs).as_vec3().unwrap();
-      Ok(Value::Vec3(Vec3::new(
-        clampf(value.x, min, max),
-        clampf(value.y, min, max),
-        clampf(value.z, min, max),
-      )))
-    }
-    3 => {
-      // float, float, vec2
-      let min = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      let max = arg_refs[1].resolve(args, kwargs).as_float().unwrap();
-      let value = arg_refs[2].resolve(args, kwargs).as_vec2().unwrap();
-      Ok(Value::Vec2(Vec2::new(
-        clampf(value.x, min, max),
-        clampf(value.y, min, max),
-      )))
-    }
-    4 => {
-      // float, float, texture
-      let min = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      let max = arg_refs[1].resolve(args, kwargs).as_float().unwrap();
-      let value = arg_refs[2].resolve(args, kwargs).as_texture().unwrap();
-      texture::texture_map_unary(value, |x| clampf(x, min, max))
-    }
-    5 => {
-      // float, float, vec4
-      let min = arg_refs[0].resolve(args, kwargs).as_float().unwrap();
-      let max = arg_refs[1].resolve(args, kwargs).as_float().unwrap();
-      let value = arg_refs[2].resolve(args, kwargs).as_vec4().unwrap();
-      Ok(Value::Vec4(Rc::new(value.map(|x| clampf(x, min, max)))))
-    }
-    _ => unimplemented!(),
-  }
-}
-
 fn float_impl(
   def_ix: usize,
   arg_refs: &[ArgRef],
@@ -10345,6 +8807,12 @@ pub(crate) struct BuiltinCall<'a> {
   pub ctx: &'a EvalCtx,
 }
 
+impl<'a> BuiltinCall<'a> {
+  pub fn arg(&self, ix: usize) -> &'a Value {
+    self.arg_refs[ix].resolve(self.args, self.kwargs)
+  }
+}
+
 #[inline(always)]
 pub(crate) fn run_builtin<'a>(
   call: BuiltinCall<'a>,
@@ -10374,6 +8842,14 @@ macro_rules! builtin_fn {
   };
 }
 pub(crate) use builtin_fn;
+
+/// A math builtin that applies `$f` to every component of its only argument.
+macro_rules! componentwise {
+  ($name:ident, $f:expr) => {
+    builtin_fn!($name, |c| map_components(c.def_ix, c.arg(0), $f))
+  };
+}
+pub(crate) use componentwise;
 
 /// The usual implementation: `$f` called with the named subset of what a builtin is invoked
 /// with, in the order it takes them.
