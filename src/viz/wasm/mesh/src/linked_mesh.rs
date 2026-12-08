@@ -2968,11 +2968,18 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
         let edge_keys = &self.faces[face_key].edges;
         for edge_ix in 0..3 {
           let edge_key = edge_keys[edge_ix];
-          self.edges[edge_key].sharp = edge_sharpnesses[order[edge_ix]];
+          let (a, b) = (order[edge_ix], order[(edge_ix + 1) % 3]);
+          let src = match (a.min(b), a.max(b)) {
+            (v, 3) if v == split_edge_ix || v == (split_edge_ix + 1) % 3 => split_edge_ix,
+            (_, 3) => 3,
+            _ if b == (a + 1) % 3 => a,
+            _ => b,
+          };
+          self.edges[edge_key].sharp = edge_sharpnesses[src];
           set_channel(
             &mut self.edge_displacement_normals,
             edge_key,
-            edge_displacement_normals[order[edge_ix]],
+            edge_displacement_normals[src],
           );
         }
         face_key

@@ -44,7 +44,7 @@ const chrome = (readonly: boolean) =>
       '.cm-cursor, .cm-dropCursor': {
         borderLeft: `2px solid ${fgBright}`,
         marginLeft: '-1px',
-        display: readonly ? 'none !important' : 'block',
+        ...(readonly ? { display: 'none !important' } : {}),
       },
       '&.cm-focused .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection': {
         backgroundColor: 'rgba(120, 150, 200, 0.26) !important',
