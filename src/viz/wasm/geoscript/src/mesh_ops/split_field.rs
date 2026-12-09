@@ -6,7 +6,7 @@
 
 use fxhash::FxHashMap;
 use mesh::{
-  linked_mesh::{DisplacementNormalMethod, EdgeKey, EdgeSplitPos, VertexKey},
+  linked_mesh::{DisplacementNormalMethod, EdgeSplitPos, VertexKey},
   LinkedMesh,
 };
 
@@ -22,19 +22,19 @@ pub fn cut_contour(out: &mut LinkedMesh<()>, vals: &mut FxHashMap<VertexKey, f32
   };
   // Splitting an edge re-keys its faces' other edges, so rescan until nothing straddles.
   loop {
-    let straddling: Vec<EdgeKey> = out
+    let straddling: Vec<_> = out
       .edges
       .iter()
       .filter(|(_, e)| crossing(vals, e.vertices[0], e.vertices[1]).is_some())
-      .map(|(k, _)| k)
+      .map(|(k, _)| out.edges.versioned(k))
       .collect();
     if straddling.is_empty() {
       break;
     }
     for ek in straddling {
-      if !out.edges.contains_key(ek) {
+      let Some(ek) = out.edges.resolve(ek) else {
         continue;
-      }
+      };
       let [v0, v1] = out.edges[ek].vertices;
       // Low to high, so the coincident copies of a seam edge split at bit-identical points.
       let (v0, v1) = if vals[&v0] > vals[&v1] {

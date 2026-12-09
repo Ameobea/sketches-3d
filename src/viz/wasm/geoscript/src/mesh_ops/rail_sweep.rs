@@ -5,7 +5,6 @@ use fxhash::FxHashMap;
 use mesh::{
   attrs::{self, tangent_channel, uv_channel},
   linked_mesh::{mesh_flags, FaceKey, Vec3, VertexKey},
-  slotmap_utils::vkey,
   LinkedMesh,
 };
 
@@ -985,7 +984,7 @@ fn group_end_ring_loops(
 
 /// Attaches the analytic `uv` (U = cumulative spine arc length, V = profile parameter ∈ [0,1)) and
 /// `tangent` (spine direction + glTF handedness `w`) vertex channels to a freshly-built sweep mesh,
-/// indexed by the dense `vkey(i + 1, 1)` layout `from_indexed_vertices` produces.
+/// indexed by the dense `VertexKey::dense(i)` layout `from_indexed_vertices` produces.
 ///
 /// `w` makes `cross(N, T) * w` point along +V so normal maps perturb the right way regardless of
 /// profile winding or cap orientation: per vertex, a majority vote of sign(det[N_face, T, dP/dV])
@@ -996,7 +995,7 @@ fn attach_sweep_attributes(mesh: &mut LinkedMesh<()>, uvs: &[[f32; 2]], tangents
   let mut tan_ch = tangent_channel().with_capacity(uvs.len());
   let (mut u_min, mut u_max) = (f32::INFINITY, f32::NEG_INFINITY);
   for (i, (uv, tan)) in uvs.iter().zip(tangents).enumerate() {
-    let key = vkey(i as u32 + 1, 1);
+    let key = VertexKey::dense(i as u32);
     uv_ch.set(key, [uv[0], uv[1], 0., 0.]);
     tan_ch.set(key, [tan.x, tan.y, tan.z, 1.]);
     u_min = u_min.min(uv[0]);
@@ -1100,7 +1099,7 @@ fn dup_cap_ring(
 fn split_profile_seams(mesh: &mut LinkedMesh<()>, rings: impl Iterator<Item = (usize, usize)>) {
   let rings: Vec<(usize, usize)> = rings.filter(|&(_, count)| count >= 3).collect();
   for &(start, _) in &rings {
-    let seam_key = vkey(start as u32 + 1, 1);
+    let seam_key = VertexKey::dense(start as u32);
     let mut wrap_faces: Vec<FaceKey> = Vec::new();
     {
       // The DP stitcher can close the ring with a whole fan at the seam (ring alignment
@@ -1156,13 +1155,13 @@ fn average_closed_seam_normals(
   };
   let mut by_pos: FxHashMap<(i64, i64, i64), VertexKey> = FxHashMap::default();
   for i in first {
-    let k = vkey(i as u32 + 1, 1);
+    let k = VertexKey::dense(i as u32);
     if let Some(v) = mesh.vertices.get(k) {
       by_pos.insert(quant(v.position), k);
     }
   }
   for i in last {
-    let k = vkey(i as u32 + 1, 1);
+    let k = VertexKey::dense(i as u32);
     let Some(v) = mesh.vertices.get(k) else {
       continue;
     };
@@ -1801,7 +1800,10 @@ fn rail_sweep_dynamic(
       for j in 0..edge_count {
         let v0_ix = loop_info.start + j;
         let v1_ix = loop_info.start + (j + 1) % loop_info.count;
-        let vkeys = [vkey(v0_ix as u32 + 1, 1), vkey(v1_ix as u32 + 1, 1)];
+        let vkeys = [
+          VertexKey::dense(v0_ix as u32),
+          VertexKey::dense(v1_ix as u32),
+        ];
         if let Some(edge_key) = mesh.get_edge_key(vkeys) {
           if let Some(edge) = mesh.edges.get_mut(edge_key) {
             edge.sharp = true;
@@ -2788,8 +2790,7 @@ mod tests {
 
   #[test]
   fn rail_sweep_emits_uv_and_tangent_channels() {
-    use mesh::linked_mesh::ChannelStore;
-    use mesh::slotmap_utils::vkey;
+    use mesh::linked_mesh::{ChannelStore, VertexKey};
 
     // Straight spine along +Z with unit segments → ring U = cumulative arc length 0, 1, 2.
     let spine = vec![
@@ -2832,7 +2833,7 @@ mod tests {
     // V = profile parameter; ring vertex 0 (the seam vertex) keeps V=0 (its clone carries V=1).
     let samples = build_topology_samples(res, None, None, false);
     for (ring_ix, expected_u) in [0f32, 1., 2.].iter().enumerate() {
-      let v0 = vkey((ring_ix * res) as u32 + 1, 1);
+      let v0 = VertexKey::dense((ring_ix * res) as u32);
       let [u, v] = uv[v0];
       assert!(
         (u - expected_u).abs() < 1e-5,

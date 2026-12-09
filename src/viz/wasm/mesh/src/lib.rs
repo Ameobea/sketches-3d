@@ -1,6 +1,5 @@
 #![feature(likely_unlikely)]
 
-use fxhash::{FxBuildHasher, FxHashMap};
 use linked_mesh::{Mat4, Vec3, VertexKey};
 use nalgebra::Vector3;
 
@@ -8,7 +7,7 @@ pub mod attrs;
 pub mod bvh;
 pub mod linked_mesh;
 pub use linked_mesh::LinkedMesh;
-pub mod slotmap_utils;
+pub mod arena;
 
 pub mod csg;
 // Baked model data stays native-only; wasm fetches it lazily via the `model_data` async dep.
@@ -147,8 +146,8 @@ impl OwnedIndexedMesh {
 }
 
 pub struct OwnedIndexedMeshBuilder {
-  pub cur_vert_ix: usize,
-  pub seen_vtx_keys: FxHashMap<VertexKey, usize>,
+  /// Output index per vertex slot; `u32::MAX` until the vertex is first emitted.
+  out_ix: Vec<u32>,
   pub mesh: OwnedIndexedMesh,
 }
 
@@ -163,8 +162,7 @@ impl OwnedIndexedMeshBuilder {
   ) -> Self {
     let buf = |lanes: usize| Vec::with_capacity(vtx_count * lanes);
     OwnedIndexedMeshBuilder {
-      cur_vert_ix: 0,
-      seen_vtx_keys: FxHashMap::with_capacity_and_hasher(vtx_count, FxBuildHasher::default()),
+      out_ix: Vec::new(),
       mesh: OwnedIndexedMesh {
         vertices: buf(3),
         shading_normals: include_shading_normals.then(|| buf(3)),
@@ -197,8 +195,20 @@ impl OwnedIndexedMeshBuilder {
     )
   }
 
-  /// `attr_vals` is aligned with the builder's attribute list; only each attr's `arity` lanes are
-  /// stored.
+  /// Emits the index of a vertex already added; `false` if `add_vtx` has to supply it first.
+  #[inline]
+  pub fn reuse_vtx(&mut self, vtx_key: VertexKey) -> bool {
+    match self.out_ix.get(vtx_key.ix() as usize) {
+      Some(&ix) if ix != u32::MAX => {
+        self.mesh.indices.push(ix as usize);
+        true
+      }
+      _ => false,
+    }
+  }
+
+  /// Adds a vertex `reuse_vtx` didn't know. `attr_vals` is aligned with the builder's attribute
+  /// list; only each attr's `arity` lanes are stored.
   pub fn add_vtx(
     &mut self,
     vtx_key: VertexKey,
@@ -207,22 +217,23 @@ impl OwnedIndexedMeshBuilder {
     displacement_normal: Option<Vec3>,
     attr_vals: &[[f32; 4]],
   ) {
-    let vert_ix = *self.seen_vtx_keys.entry(vtx_key).or_insert_with(|| {
-      let ix = self.cur_vert_ix;
-      self.mesh.vertices.extend(position.iter());
-      if let Some(shading_normals) = self.mesh.shading_normals.as_mut() {
-        shading_normals.extend(shading_normal.unwrap_or_else(Vec3::zeros).iter());
-      }
-      if let Some(displacement_normals) = self.mesh.displacement_normals.as_mut() {
-        displacement_normals.extend(displacement_normal.unwrap_or_else(Vec3::zeros).iter());
-      }
-      for (attr, v) in self.mesh.attrs.iter_mut().zip(attr_vals) {
-        attr.data.extend_from_slice(&v[..attr.arity]);
-      }
-      self.cur_vert_ix += 1;
-      ix
-    });
-    self.mesh.indices.push(vert_ix);
+    let slot = vtx_key.ix() as usize;
+    if self.out_ix.len() <= slot {
+      self.out_ix.resize(slot + 1, u32::MAX);
+    }
+    let ix = self.mesh.vertices.len() / 3;
+    self.out_ix[slot] = ix as u32;
+    self.mesh.vertices.extend(position.iter());
+    if let Some(shading_normals) = self.mesh.shading_normals.as_mut() {
+      shading_normals.extend(shading_normal.unwrap_or_else(Vec3::zeros).iter());
+    }
+    if let Some(displacement_normals) = self.mesh.displacement_normals.as_mut() {
+      displacement_normals.extend(displacement_normal.unwrap_or_else(Vec3::zeros).iter());
+    }
+    for (attr, v) in self.mesh.attrs.iter_mut().zip(attr_vals) {
+      attr.data.extend_from_slice(&v[..attr.arity]);
+    }
+    self.mesh.indices.push(ix);
   }
 
   pub fn build(mut self, transform: Option<Mat4>) -> OwnedIndexedMesh {

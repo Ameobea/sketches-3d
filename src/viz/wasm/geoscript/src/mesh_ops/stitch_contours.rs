@@ -56,7 +56,7 @@ pub fn stitch_contours<'a>(
       } else {
         [v1, center_vtx, v0]
       };
-      mesh.add_face::<true>(tri, ());
+      mesh.add_face(tri, ());
     }
   }
 
@@ -121,8 +121,8 @@ pub fn stitch_contours<'a>(
         ([v1_0, v1_1, v0_0], [v1_1, v0_1, v0_0])
       };
 
-      mesh.add_face::<true>(tri0, ());
-      mesh.add_face::<true>(tri1, ());
+      mesh.add_face(tri0, ());
+      mesh.add_face(tri1, ());
     }
 
     std::mem::swap(&mut frontier_verts, &mut new_frontier_verts);
@@ -149,8 +149,8 @@ pub fn stitch_contours<'a>(
         ([v1_0, v1_1, v0_0], [v1_1, v0_1, v0_0])
       };
 
-      mesh.add_face::<true>(tri0, ());
-      mesh.add_face::<true>(tri1, ());
+      mesh.add_face(tri0, ());
+      mesh.add_face(tri1, ());
     }
   }
 

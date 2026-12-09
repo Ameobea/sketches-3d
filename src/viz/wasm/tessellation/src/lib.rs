@@ -27,7 +27,7 @@ pub fn tessellate_mesh_cb<T: Default>(
     .filter_map(|(face_key, face)| {
       let has_edge_needing_split = does_face_have_edge_needing_split(face, mesh, should_split_edge);
       if has_edge_needing_split {
-        Some(face_key)
+        Some(mesh.faces.versioned(face_key))
       } else {
         None
       }
@@ -41,7 +41,7 @@ pub fn tessellate_mesh_cb<T: Default>(
   let mut edges_needing_split = Vec::new();
   while !face_keys_needing_tessellation.is_empty() {
     while let Some(face_key) = face_keys_needing_tessellation.pop() {
-      let Some(face) = mesh.faces.get(face_key) else {
+      let Some(face) = mesh.faces.resolve(face_key).map(|key| &mesh.faces[key]) else {
         // This face might have already been split and removed from the mesh
         continue;
       };
@@ -66,7 +66,7 @@ pub fn tessellate_mesh_cb<T: Default>(
         })
         .unwrap();
       if !has_bad_edge {
-        edges_needing_split.push(*longest_edge_key);
+        edges_needing_split.push(mesh.edges.versioned(*longest_edge_key));
       }
     }
 
@@ -74,10 +74,10 @@ pub fn tessellate_mesh_cb<T: Default>(
       return;
     }
     while let Some(edge_key) = edges_needing_split.pop() {
-      if mesh.edges.get(edge_key).is_none() {
+      let Some(edge_key) = mesh.edges.resolve(edge_key) else {
         // This edge might have already been split and removed from the mesh
         continue;
-      }
+      };
 
       mesh.split_edge_cb(
         edge_key,
@@ -87,7 +87,7 @@ pub fn tessellate_mesh_cb<T: Default>(
           for face_key in new_face_keys {
             let face = &mesh.faces[face_key];
             if does_face_have_edge_needing_split(face, mesh, should_split_edge) {
-              face_keys_needing_tessellation.push(face_key);
+              face_keys_needing_tessellation.push(mesh.faces.versioned(face_key));
             }
           }
         },

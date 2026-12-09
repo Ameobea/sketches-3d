@@ -123,7 +123,7 @@ fn triangulate_polygon<'a>(
   node_key: NodeKey,
 ) -> impl Iterator<Item = Polygon> + 'a {
   (2..vertices.len()).map(move |i| {
-    let face_key = mesh.add_face::<false>(
+    let face_key = mesh.add_face(
       [vertices[0], vertices[i - 1], vertices[i]],
       FaceData {
         plane: plane.clone(),
@@ -1178,7 +1178,7 @@ impl Node {
         let a = self.vertices[a.0 as usize];
         let b = self.vertices[b.0 as usize];
         let c = self.vertices[c.0 as usize];
-        let face_key = self.mesh.add_face::<false>(
+        let face_key = self.mesh.add_face(
           [c, b, a],
           FaceData {
             plane: self.plane.clone(),
@@ -1461,7 +1461,7 @@ impl CSG {
           our_vtx_key_by_other_vtx_key[&face.vertices[1]],
           our_vtx_key_by_other_vtx_key[&face.vertices[2]],
         ];
-        let face_key = mesh.add_face::<false>(vertices, face.data);
+        let face_key = mesh.add_face(vertices, face.data);
         Polygon { key: face_key }
       })
       .collect::<Vec<_>>()

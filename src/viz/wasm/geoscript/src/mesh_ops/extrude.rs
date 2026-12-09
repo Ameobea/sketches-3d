@@ -40,7 +40,7 @@ fn extrude_with_offsets(
 
   let mut new_vtx_key_by_old = FxHashMap::default();
   for &face_key in faces {
-    let mut new_vtx_keys: [VertexKey; 3] = unsafe { std::mem::transmute([(0u32, 0u32); 3]) };
+    let mut new_vtx_keys = [VertexKey::default(); 3];
     let face_verts = mesh.faces[face_key].vertices;
     for (i, &vtx_key) in face_verts.iter().enumerate() {
       let new_vtx_key = match new_vtx_key_by_old.entry(vtx_key) {
@@ -56,7 +56,7 @@ fn extrude_with_offsets(
     }
 
     let sharp = mesh.faces[face_key].edges.map(|e| mesh.edges[e].sharp);
-    let new_face = mesh.add_face::<false>(new_vtx_keys, ());
+    let new_face = mesh.add_face(new_vtx_keys, ());
     for (e, sharp) in mesh.faces[new_face].edges.into_iter().zip(sharp) {
       mesh.edges[e].sharp |= sharp;
     }
@@ -85,8 +85,8 @@ fn extrude_with_offsets(
     // join the two border edges with two triangles
     let nv0 = new_vtx_key_by_old[&v0];
     let nv1 = new_vtx_key_by_old[&v1];
-    mesh.add_face::<false>([nv1, v1, v0], ());
-    mesh.add_face::<false>([nv0, nv1, v0], ());
+    mesh.add_face([nv1, v1, v0], ());
+    mesh.add_face([nv0, nv1, v0], ());
   }
 }
 

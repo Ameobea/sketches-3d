@@ -31,8 +31,8 @@ pub fn extrude_path(subpaths: Vec<(Vec<Vec3>, bool)>, up: Vec3, flipped: bool) -
       } else {
         ([b1, t1, b0], [t1, t0, b0])
       };
-      mesh.add_face::<true>(tri0, ());
-      mesh.add_face::<true>(tri1, ());
+      mesh.add_face(tri0, ());
+      mesh.add_face(tri1, ());
     }
   }
 

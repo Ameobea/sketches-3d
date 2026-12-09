@@ -14,7 +14,6 @@ use fxhash::{FxHashMap, FxHashSet};
 use mesh::{
   attrs::{self, tangent_channel, uv_channel},
   linked_mesh::{mesh_flags, DisplacementNormalMethod, FaceKey, Plane, Vec3, VertexKey, Weld},
-  slotmap_utils::{vkey, vkey_ix},
   LinkedMesh, OwnedIndexedMesh,
 };
 use nalgebra::{Matrix3, Matrix4, Rotation3, Unit, UnitQuaternion};
@@ -2780,8 +2779,8 @@ fn any_perp(n: Vec3) -> Vec3 {
   }
 }
 
-/// Walks the border edges of a cap mesh (keyed `vkey(i+1, 1)`) into ordered loops, returning per
-/// boundary vertex its cumulative 3D arc-length along the loop and its loop-tangent direction
+/// Walks the border edges of a cap mesh (keyed `VertexKey::dense(i)`) into ordered loops, returning
+/// per boundary vertex its cumulative 3D arc-length along the loop and its loop-tangent direction
 /// (interior vertices stay `None`), plus, per loop, its closure at the seam vertex: `(last vertex,
 /// perimeter)` keyed by the loop's start index (all other entries `None`).  Feeds `embed_path`'s
 /// walls `rail_sweep`-style arc-length × thickness UVs, a boundary-following tangent, and the wrap
@@ -2800,8 +2799,8 @@ fn embed_boundary_arclen_tangents(
     if edge.faces.len() != 1 {
       continue;
     }
-    let a = vkey_ix(&edge.vertices[0]) as usize - 1;
-    let b = vkey_ix(&edge.vertices[1]) as usize - 1;
+    let a = edge.vertices[0].ix() as usize;
+    let b = edge.vertices[1].ix() as usize;
     adj.entry(a).or_default().push(b);
     adj.entry(b).or_default().push(a);
   }
@@ -3379,7 +3378,7 @@ fn embed_path_impl(
           debug_assert!(off_vkeys
             .iter()
             .enumerate()
-            .all(|(j, vk)| vkey_ix(vk) as usize == n_top + j + 1));
+            .all(|(j, vk)| vk.ix() as usize == n_top + j));
           let top_bits = crease_bits_map(&top_uvs, &top_crease);
           let off_bits = crease_bits_map(&off_uvs, &off_crease);
 
@@ -3405,7 +3404,7 @@ fn embed_path_impl(
           }
 
           let top_pos: Vec<Vec3> = (0..n_top)
-            .map(|i| mesh.vertices[vkey(i as u32 + 1, 1)].position)
+            .map(|i| mesh.vertices[VertexKey::dense(i as u32)].position)
             .collect();
           let off_pos: Vec<Vec3> = off_vkeys
             .iter()
@@ -3420,7 +3419,7 @@ fn embed_path_impl(
           // embed-sourced guards; the offset cap for any.
           for ek in mesh.edges.keys().collect::<Vec<_>>() {
             let [va, vb] = mesh.edges[ek].vertices;
-            let (ia, ib) = (vkey_ix(&va) as usize - 1, vkey_ix(&vb) as usize - 1);
+            let (ia, ib) = (va.ix() as usize, vb.ix() as usize);
             let sharp = if ia < n_top && ib < n_top {
               let common = bits_at(&top_bits, ia) & bits_at(&top_bits, ib);
               common != 0 && crease_edge_bits(&top_uvs, ia, ib, common) & embed_guard_mask != 0
@@ -3448,10 +3447,14 @@ fn embed_path_impl(
             for k in 0..m {
               let (i0, i1) = (ring.top[k], ring.top[(k + 1) % m]);
               let (j0, j1) = (ring.off[k], ring.off[(k + 1) % m]);
-              mark(&mut mesh, vkey(i0 as u32 + 1, 1), vkey(i1 as u32 + 1, 1));
+              mark(
+                &mut mesh,
+                VertexKey::dense(i0 as u32),
+                VertexKey::dense(i1 as u32),
+              );
               mark(&mut mesh, off_vkeys[j0], off_vkeys[j1]);
               if bits_at(&top_bits, i0) | bits_at(&off_bits, j0) != 0 {
-                mark(&mut mesh, vkey(i0 as u32 + 1, 1), off_vkeys[j0]);
+                mark(&mut mesh, VertexKey::dense(i0 as u32), off_vkeys[j0]);
               }
             }
           }
@@ -3679,7 +3682,7 @@ fn embed_path_impl(
 
       let n = domain_uvs.len();
       let cap_positions: Vec<Vec3> = (0..n)
-        .map(|i| mesh.vertices[vkey(i as u32 + 1, 1)].position)
+        .map(|i| mesh.vertices[VertexKey::dense(i as u32)].position)
         .collect();
 
       // Offset with precomputed per-vertex thicknesses, resolved by vertex key so the lookup stays
@@ -3689,7 +3692,7 @@ fn embed_path_impl(
       let thick: Vec<f32> = (0..n)
         .map(|i| distance(cap_positions[i], domain_uvs[i]))
         .collect::<Result<_, _>>()?;
-      let dist_by_key = |vk: VertexKey, _pos: Vec3| Ok(thick[vkey_ix(&vk) as usize - 1]);
+      let dist_by_key = |vk: VertexKey, _pos: Vec3| Ok(thick[vk.ix() as usize]);
 
       if normal_mode == NormalMode::Mesh {
         extrude_along_normals(&mut mesh, dist_by_key)?;
@@ -3699,7 +3702,7 @@ fn embed_path_impl(
         let uv_by_key: FxHashMap<VertexKey, Vec2> = domain_uvs
           .iter()
           .enumerate()
-          .map(|(i, &uv)| (vkey(i as u32 + 1, 1), uv))
+          .map(|(i, &uv)| (VertexKey::dense(i as u32), uv))
           .collect();
         // Per cap vertex: analytic (offset-aligned) surface normal + the partials φ_u, φ_v.
         let frames = RefCell::new(vec![(Vec3::zeros(), Vec3::zeros(), Vec3::zeros()); n]);
@@ -3720,7 +3723,7 @@ fn embed_path_impl(
         let mut vertical_sharp_ixs: Vec<usize> = Vec::new();
         for ek in mesh.edges.keys().collect::<Vec<_>>() {
           let [va, vb] = mesh.edges[ek].vertices;
-          let (ia, ib) = (vkey_ix(&va) as usize - 1, vkey_ix(&vb) as usize - 1);
+          let (ia, ib) = (va.ix() as usize, vb.ix() as usize);
           let bits = |i: usize| crease_bits_by_ix.get(&i).copied().unwrap_or(0);
           if mesh.edges[ek].faces.len() == 1 {
             mesh.edges[ek].sharp = true;
@@ -3751,7 +3754,7 @@ fn embed_path_impl(
           let Some(&uv) = uv_by_key.get(&vk) else {
             return Ok(None);
           };
-          let ix = vkey_ix(&vk) as usize - 1;
+          let ix = vk.ix() as usize;
           let mut frame = embed_frame(uv)?;
           let bits = crease_bits_by_ix.get(&ix).copied().unwrap_or(0);
           if bits != 0 {

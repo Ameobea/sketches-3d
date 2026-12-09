@@ -9,7 +9,6 @@ use mesh::linked_mesh::mesh_flags;
 #[cfg(any(target_arch = "wasm32", test))]
 use mesh::linked_mesh::VertexKey;
 #[cfg(any(target_arch = "wasm32", test))]
-use mesh::slotmap_utils::vkey;
 #[cfg(any(target_arch = "wasm32", test))]
 use mesh::LinkedMesh;
 
@@ -148,7 +147,7 @@ fn rebuild(
     let mut dst = channel.empty_like().with_capacity(kept.len());
     for (i, &key) in kept.iter().enumerate() {
       if let Some(value) = channel.get(key) {
-        dst.set(vkey(i as u32 + 1, 1), value);
+        dst.set(VertexKey::dense(i as u32), value);
       }
     }
     out.vertex_channels.insert(name.clone(), dst);
@@ -209,8 +208,6 @@ fn simplify_impl(
   attr_tolerance: Option<f32>,
   allow_import_cleanup: bool,
 ) -> Result<MeshHandle, ErrorStack> {
-  use mesh::slotmap_utils::vkey_ix;
-
   crate::or_async_dep_bit(crate::DEP_BIT_MESHOPT);
   if !meshopt_is_loaded() {
     return Err(ErrorStack::new_uninitialized_module("meshopt"));
@@ -231,12 +228,12 @@ fn simplify_impl(
     0u32;
     keys
       .iter()
-      .map(|key| vkey_ix(key) as usize + 1)
+      .map(|key| key.ix() as usize + 1)
       .max()
       .unwrap_or(0)
   ];
   for (i, key) in keys.iter().enumerate() {
-    index_of[vkey_ix(key) as usize] = i as u32;
+    index_of[key.ix() as usize] = i as u32;
   }
   let positions: Vec<f32> = keys
     .iter()
@@ -245,7 +242,7 @@ fn simplify_impl(
   let indices: Vec<u32> = source
     .faces
     .values()
-    .flat_map(|face| face.vertices.map(|key| index_of[vkey_ix(&key) as usize]))
+    .flat_map(|face| face.vertices.map(|key| index_of[key.ix() as usize]))
     .collect();
 
   // Attribute lanes are weighted so that each channel's budget costs as much as `tolerance` of

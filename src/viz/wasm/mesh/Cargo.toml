@@ -21,6 +21,8 @@ common = { path = "../common" }
 # disables slotmap's checks for invalid keys
 unsafe_indexing = []
 broken-csg-welding = []
+# generation-checked arena keys in release builds; always on in debug builds
+checked_keys = []
 
 # enable this is you're very brave
 # default = ["unsafe_indexing"]

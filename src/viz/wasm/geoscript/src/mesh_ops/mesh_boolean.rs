@@ -6,7 +6,6 @@ use mesh::{
     mesh_flags, Arity, Channel, EdgeKey, FaceKey, FlipXform, Interp, SpatialXform, Vec3, VertexKey,
     Weld,
   },
-  slotmap_utils::{fkey_ix, vkey},
   LinkedMesh, OwnedIndexedMesh,
 };
 use nalgebra::Matrix3;
@@ -444,7 +443,7 @@ pub(crate) fn boolean_lanes(
   Ok((union, lanes))
 }
 
-/// The run each output triangle belongs to, indexed by `fkey_ix - 1` of the rebuilt mesh's faces.
+/// The run each output triangle belongs to, indexed by `ix` of the rebuilt mesh's faces.
 fn face_runs(out: &ManifoldOutput) -> Vec<u32> {
   let mut runs = vec![u32::MAX; out.indices.len() / 3];
   for (r, run) in out.runs.iter().enumerate() {
@@ -467,7 +466,7 @@ pub fn manifold_output_to_mesh(
 ) -> LinkedMesh<()> {
   let n = out.vtx_count();
   let stride = out.num_prop;
-  let pkey = |i: usize| vkey(i as u32 + 1, 1);
+  let pkey = |i: usize| VertexKey::dense(i as u32);
 
   // per-property-vertex channels, so the fixups can use the channel policy helpers
   let mut tmp: Vec<Channel<VertexKey>> = layout
@@ -590,7 +589,7 @@ pub fn manifold_output_to_mesh(
   // of such a curve blend, and the borrowed normals smear along whatever long faces touch it.
   const MIN_CUT_CREASE: f32 = 0.05;
   let orig_of_face = face_runs(out);
-  let face_orig = |f: FaceKey| orig_of_face[fkey_ix(&f) as usize - 1];
+  let face_orig = |f: FaceKey| orig_of_face[f.ix() as usize];
   let cuts: Vec<EdgeKey> = mesh
     .edges
     .iter()
@@ -670,7 +669,7 @@ pub(crate) fn apply_mesh_boolean_op(
     // Where the other operand took over one side, whether a crease is left is the cut rule's call.
     let runs = face_runs(&out);
     sharp.carry_where(&mut mesh, |e| {
-      let run = |f: &FaceKey| runs[fkey_ix(f) as usize - 1];
+      let run = |f: &FaceKey| runs[f.ix() as usize];
       e.faces.windows(2).all(|w| run(&w[0]) == run(&w[1]))
     });
     mesh
@@ -906,7 +905,7 @@ mod tests {
     let mesh = manifold_output_to_mesh(&out, &layout, false);
     assert!(mesh.has_flag(mesh_flags::NO_WELD));
     assert_eq!(mesh.vertices.len(), 3);
-    let k1 = vkey(2, 1);
+    let k1 = VertexKey::dense(1);
     assert_eq!(
       mesh.vertex_channels["color"].get(k1),
       Some([0.25, 0.5, 1., 0.])
@@ -938,7 +937,7 @@ mod tests {
     let mesh = manifold_output_to_mesh(&out, &layout, false);
     // mirrored (1,0,0) → (-1,0,0), then the det<0 flip negates every lane
     assert_eq!(
-      mesh.vertex_channels["tangent"].get(vkey(1, 1)),
+      mesh.vertex_channels["tangent"].get(VertexKey::dense(0)),
       Some([1., 0., 0., -1.])
     );
     assert!(!mesh.has_flag(mesh_flags::NO_WELD));
@@ -980,11 +979,11 @@ mod tests {
     );
     // cut vertices average both sides; untouched ones keep their own value
     assert_eq!(
-      welded.vertex_channels["w"].get(vkey(2, 1)),
+      welded.vertex_channels["w"].get(VertexKey::dense(1)),
       Some([0.5, 0., 0., 0.])
     );
     assert_eq!(
-      welded.vertex_channels["w"].get(vkey(1, 1)),
+      welded.vertex_channels["w"].get(VertexKey::dense(0)),
       Some([1., 0., 0., 0.])
     );
 
@@ -992,7 +991,7 @@ mod tests {
     min_layout[0].weld = Weld::Min;
     let min = manifold_output_to_mesh(&decode_manifold_output(&encoded), &min_layout, false);
     assert_eq!(
-      min.vertex_channels["w"].get(vkey(2, 1)),
+      min.vertex_channels["w"].get(VertexKey::dense(1)),
       Some([0., 0., 0., 0.])
     );
     assert_eq!(min.vertex_channels["w"].weld, Weld::Min);

@@ -1,10 +1,9 @@
-use std::{f32::consts::PI, fmt::Debug, hash::Hash, marker::PhantomData, num::NonZeroU32};
+use std::{f32::consts::PI, fmt::Debug, hash::Hash};
 
 use arrayvec::ArrayVec;
 use bitvec::{bitarr, slice::BitSlice};
-use fxhash::{FxBuildHasher, FxHashMap, FxHashSet};
+use fxhash::{FxHashMap, FxHashSet};
 use nalgebra::{Matrix3, Matrix4, Vector3};
-use slotmap::{new_key_type, Key, SecondaryMap, SlotMap};
 use smallvec::SmallVec;
 
 use crate::attrs;
@@ -15,19 +14,14 @@ use crate::models::{
   utah_teapot::{UTAH_TEAPOT_INDICES, UTAH_TEAPOT_VERTICES},
 };
 use crate::{
-  slotmap_utils::{
-    build_slotmap_from_iter, build_slotmap_from_iter_with_key, ekey_ix, fkey_ix,
-    slotmap_insert_dense, slotmap_insert_dense_with_key, slotmap_reserve_exact,
-    slotmap_shrink_to_fit, slotmap_slot_count, vkey, vkey_ix, vkey_ix_mut, vkey_version,
-    LocalKeyData, LocalSlotMap,
-  },
-  OwnedIndexedMesh, OwnedIndexedMeshBuilder, OwnedMesh, Triangle,
+  arena::{Arena, Key, SideMap},
+  arena_key, OwnedIndexedMesh, OwnedIndexedMeshBuilder, OwnedMesh, Triangle,
 };
 
 pub type Vec3 = Vector3<f32>;
 pub type Mat4 = Matrix4<f32>;
 
-new_key_type! {
+arena_key! {
   pub struct VertexKey;
   pub struct FaceKey;
   pub struct EdgeKey;
@@ -40,8 +34,12 @@ pub struct Vertex {
   pub edges: SmallVec<[EdgeKey; 6]>,
 }
 
-#[cfg(target_arch = "wasm32")]
-const _: () = assert!(size_of::<Vertex>() == 64);
+#[cfg(all(
+  target_arch = "wasm32",
+  not(debug_assertions),
+  not(feature = "checked_keys")
+))]
+const _: () = assert!(size_of::<Vertex>() == 40);
 
 impl Vertex {
   pub fn new(position: Vec3) -> Self {
@@ -52,7 +50,7 @@ impl Vertex {
   }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Face<T> {
   /// Counter-clockwise winding
   pub vertices: [VertexKey; 3],
@@ -130,7 +128,7 @@ impl<T> Face<T> {
     self.edges.swap(0, 1);
   }
 
-  pub fn vertex_positions(&self, verts: &SlotMap<VertexKey, Vertex>) -> [Vec3; 3] {
+  pub fn vertex_positions(&self, verts: &Arena<VertexKey, Vertex>) -> [Vec3; 3] {
     [
       verts[self.vertices[0]].position,
       verts[self.vertices[1]].position,
@@ -140,7 +138,7 @@ impl<T> Face<T> {
 
   pub fn iter_vtx_positions<'a>(
     &'a self,
-    verts: &'a SlotMap<VertexKey, Vertex>,
+    verts: &'a Arena<VertexKey, Vertex>,
   ) -> impl Iterator<Item = &'a Vec3> + 'a {
     self
       .vertices
@@ -148,22 +146,22 @@ impl<T> Face<T> {
       .map(move |&vtx_key| &verts[vtx_key].position)
   }
 
-  pub fn normal(&self, verts: &SlotMap<VertexKey, Vertex>) -> Vector3<f32> {
+  pub fn normal(&self, verts: &Arena<VertexKey, Vertex>) -> Vector3<f32> {
     let [a, b, c] = self.vertex_positions(verts);
     (b - a).cross(&(c - a)).normalize()
   }
 
-  pub fn area(&self, verts: &SlotMap<VertexKey, Vertex>) -> f32 {
+  pub fn area(&self, verts: &Arena<VertexKey, Vertex>) -> f32 {
     let [a, b, c] = self.vertex_positions(verts);
     0.5 * (b - a).cross(&(c - a)).magnitude()
   }
 
-  pub fn center(&self, verts: &SlotMap<VertexKey, Vertex>) -> Vector3<f32> {
+  pub fn center(&self, verts: &Arena<VertexKey, Vertex>) -> Vector3<f32> {
     let [a, b, c] = self.vertex_positions(verts);
     (a + b + c) / 3.
   }
 
-  pub fn compute_angle_at_vertex(&self, vtx_ix: usize, verts: &SlotMap<VertexKey, Vertex>) -> f32 {
+  pub fn compute_angle_at_vertex(&self, vtx_ix: usize, verts: &Arena<VertexKey, Vertex>) -> f32 {
     let (target_vtx_key, b, c) = match vtx_ix {
       0 => (self.vertices[0], self.vertices[1], self.vertices[2]),
       1 => (self.vertices[1], self.vertices[2], self.vertices[0]),
@@ -184,7 +182,7 @@ impl<T> Face<T> {
   pub fn compute_angle_at_vertex_key(
     &self,
     vtx_key: VertexKey,
-    verts: &SlotMap<VertexKey, Vertex>,
+    verts: &Arena<VertexKey, Vertex>,
   ) -> f32 {
     let vtx_ix = self
       .vertices
@@ -194,7 +192,7 @@ impl<T> Face<T> {
     self.compute_angle_at_vertex(vtx_ix, verts)
   }
 
-  pub fn to_triangle(&self, verts: &SlotMap<VertexKey, Vertex>) -> Triangle {
+  pub fn to_triangle(&self, verts: &Arena<VertexKey, Vertex>) -> Triangle {
     Triangle {
       a: verts[self.vertices[0]].position,
       b: verts[self.vertices[1]].position,
@@ -202,12 +200,12 @@ impl<T> Face<T> {
     }
   }
 
-  pub fn is_degenerate(&self, verts: &SlotMap<VertexKey, Vertex>) -> bool {
+  pub fn is_degenerate(&self, verts: &Arena<VertexKey, Vertex>) -> bool {
     self.to_triangle(verts).is_degenerate()
   }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Edge {
   // Ordered such that the first vertex key is always less than the second
   pub vertices: [VertexKey; 2],
@@ -216,7 +214,7 @@ pub struct Edge {
 }
 
 impl Edge {
-  pub fn length(&self, verts: &SlotMap<VertexKey, Vertex>) -> f32 {
+  pub fn length(&self, verts: &Arena<VertexKey, Vertex>) -> f32 {
     let a = verts[self.vertices[0]].position;
     let b = verts[self.vertices[1]].position;
     (a - b).magnitude()
@@ -323,7 +321,7 @@ impl AcosBatch {
     let (a0s, a1s) = batch_acos(&self.cos0, &self.cos1);
     for i in 0..self.n {
       let a2 = (PI - a0s[i] - a1s[i]).max(0.);
-      data[fkey_ix(&self.key[i]) as usize] = FaceShading {
+      data[self.key[i].ix() as usize] = FaceShading {
         normal: self.normal[i],
         angles: [a0s[i], a1s[i], a2],
       };
@@ -340,16 +338,16 @@ impl AcosBatch {
 /// Instead, faces store their vertices directly in-order.
 #[derive(Clone, Default)]
 pub struct LinkedMesh<FaceData = ()> {
-  pub vertices: SlotMap<VertexKey, Vertex>,
-  pub faces: SlotMap<FaceKey, Face<FaceData>>,
-  pub edges: SlotMap<EdgeKey, Edge>,
+  pub vertices: Arena<VertexKey, Vertex>,
+  pub faces: Arena<FaceKey, Face<FaceData>>,
+  pub edges: Arena<EdgeKey, Edge>,
   pub transform: Option<Mat4>,
   /// Per-vertex normal used for shading/lighting. Sparse: absence = no normal.
-  pub shading_normals: SecondaryMap<VertexKey, Vec3>,
+  pub shading_normals: SideMap<VertexKey, Vec3>,
   /// Per-vertex normal used for displacement mapping.
-  pub displacement_normals: SecondaryMap<VertexKey, Vec3>,
+  pub displacement_normals: SideMap<VertexKey, Vec3>,
   /// Per-edge normal used for displacement mapping.
-  pub edge_displacement_normals: SecondaryMap<EdgeKey, Vec3>,
+  pub edge_displacement_normals: SideMap<EdgeKey, Vec3>,
   /// Generic passive per-vertex attribute channels (uv, tangent, color, user-defined), keyed by
   /// channel name.
   pub vertex_channels: FxHashMap<String, Channel<VertexKey>>,
@@ -377,22 +375,22 @@ impl<FaceData> LinkedMesh<FaceData> {
 
   /// `SecondaryMap` capacity that covers every vertex key.
   pub fn vertex_slots(&self) -> usize {
-    slotmap_slot_count(&self.vertices)
+    self.vertices.slot_count()
   }
 
   /// Room for exactly this many more vertices/faces/edges. Exact, so never call it per step of an
   /// incremental build (each call would copy the arenas); reserve the total once instead.
   pub fn reserve_exact(&mut self, vertices: usize, faces: usize, edges: usize) {
-    slotmap_reserve_exact(&mut self.vertices, vertices);
-    slotmap_reserve_exact(&mut self.faces, faces);
-    slotmap_reserve_exact(&mut self.edges, edges);
+    self.vertices.reserve_exact(vertices);
+    self.faces.reserve_exact(faces);
+    self.edges.reserve_exact(edges);
   }
 
   /// Drops the arenas' growth slack (vacant slots stay: keys index them).
   pub fn shrink_to_fit(&mut self) {
-    slotmap_shrink_to_fit(&mut self.vertices);
-    slotmap_shrink_to_fit(&mut self.faces);
-    slotmap_shrink_to_fit(&mut self.edges);
+    self.vertices.shrink_to_fit();
+    self.faces.shrink_to_fit();
+    self.edges.shrink_to_fit();
   }
 
   pub fn shading_normal(&self, key: VertexKey) -> Option<Vec3> {
@@ -486,7 +484,7 @@ impl<FaceData> LinkedMesh<FaceData> {
   }
 }
 
-fn set_channel<K: Key>(channel: &mut SecondaryMap<K, Vec3>, key: K, value: Option<Vec3>) {
+fn set_channel<K: Key>(channel: &mut SideMap<K, Vec3>, key: K, value: Option<Vec3>) {
   match value {
     Some(v) => {
       channel.insert(key, v);
@@ -542,19 +540,19 @@ pub enum SpatialXform {
 /// Tight per-arity SoA storage for one passive attribute channel.
 #[derive(Clone, Debug)]
 pub enum ChannelStore<K: Key> {
-  Scalar(SecondaryMap<K, f32>),
-  Vec2(SecondaryMap<K, [f32; 2]>),
-  Vec3(SecondaryMap<K, [f32; 3]>),
-  Vec4(SecondaryMap<K, [f32; 4]>),
+  Scalar(SideMap<K, f32>),
+  Vec2(SideMap<K, [f32; 2]>),
+  Vec3(SideMap<K, [f32; 3]>),
+  Vec4(SideMap<K, [f32; 4]>),
 }
 
 impl<K: Key> ChannelStore<K> {
   pub fn new(arity: Arity) -> Self {
     match arity {
-      Arity::Scalar => ChannelStore::Scalar(SecondaryMap::new()),
-      Arity::Vec2 => ChannelStore::Vec2(SecondaryMap::new()),
-      Arity::Vec3 => ChannelStore::Vec3(SecondaryMap::new()),
-      Arity::Vec4 => ChannelStore::Vec4(SecondaryMap::new()),
+      Arity::Scalar => ChannelStore::Scalar(SideMap::new()),
+      Arity::Vec2 => ChannelStore::Vec2(SideMap::new()),
+      Arity::Vec3 => ChannelStore::Vec3(SideMap::new()),
+      Arity::Vec4 => ChannelStore::Vec4(SideMap::new()),
     }
   }
 
@@ -802,10 +800,10 @@ impl<K: Key> Channel<K> {
   /// An empty channel sharing this one's arity, interp, and flip rules.
   pub fn empty_like(&self) -> Self {
     let store = match &self.store {
-      ChannelStore::Scalar(_) => ChannelStore::Scalar(SecondaryMap::new()),
-      ChannelStore::Vec2(_) => ChannelStore::Vec2(SecondaryMap::new()),
-      ChannelStore::Vec3(_) => ChannelStore::Vec3(SecondaryMap::new()),
-      ChannelStore::Vec4(_) => ChannelStore::Vec4(SecondaryMap::new()),
+      ChannelStore::Scalar(_) => ChannelStore::Scalar(SideMap::new()),
+      ChannelStore::Vec2(_) => ChannelStore::Vec2(SideMap::new()),
+      ChannelStore::Vec3(_) => ChannelStore::Vec3(SideMap::new()),
+      ChannelStore::Vec4(_) => ChannelStore::Vec4(SideMap::new()),
     };
     Channel {
       interp: self.interp,
@@ -830,36 +828,20 @@ impl<T> Debug for LinkedMesh<T> {
 }
 
 fn sort_edge(v0: VertexKey, v1: VertexKey) -> [VertexKey; 2] {
-  let v0_ix = vkey_ix(&v0);
-  let v1_ix = vkey_ix(&v1);
-  if v0_ix < v1_ix {
+  if v0.ix() < v1.ix() {
     [v0, v1]
   } else {
     [v1, v0]
   }
 }
 
-fn sort_edge_inplace<const DENSE: bool>(vtxs: &mut [VertexKey; 2]) {
-  if DENSE {
-    let [vtx0, vtx1] = vtxs;
-    debug_assert_eq!(vkey_version(vtx0), 1);
-    debug_assert_eq!(vkey_version(vtx1), 1);
-    let v0_ix = vkey_ix_mut(vtx0);
-    let v1_ix = vkey_ix_mut(vtx1);
-
-    if *v0_ix > *v1_ix {
-      std::mem::swap(v0_ix, v1_ix);
-    }
-  } else {
-    let v0_ix = vkey_ix(&vtxs[0]);
-    let v1_ix = vkey_ix(&vtxs[1]);
-    if v0_ix > v1_ix {
-      vtxs.swap(0, 1);
-    }
+fn sort_edge_inplace(vtxs: &mut [VertexKey; 2]) {
+  if vtxs[0].ix() > vtxs[1].ix() {
+    vtxs.swap(0, 1);
   }
 }
 
-/// Per-face shading data precomputed once before fan-walking. Indexed by `fkey_ix`. A degenerate
+/// Per-face shading data precomputed once before fan-walking. Indexed by `ix`. A degenerate
 /// face is flagged by an all-zero `normal` (a valid face normal is unit).
 #[derive(Clone, Default)]
 struct FaceShading {
@@ -1192,13 +1174,13 @@ fn count_unique_edges(indices: &[u32], vtx_count: usize) -> usize {
 impl<FaceData: Default> LinkedMesh<FaceData> {
   pub fn new(vertex_count: usize, face_count: usize, transform: Option<Mat4>) -> Self {
     Self {
-      vertices: SlotMap::with_capacity_and_key(vertex_count),
-      faces: SlotMap::with_capacity_and_key(face_count),
-      edges: SlotMap::with_key(),
+      vertices: Arena::with_capacity(vertex_count),
+      faces: Arena::with_capacity(face_count),
+      edges: Arena::new(),
       transform,
-      shading_normals: SecondaryMap::new(),
-      displacement_normals: SecondaryMap::new(),
-      edge_displacement_normals: SecondaryMap::new(),
+      shading_normals: SideMap::new(),
+      displacement_normals: SideMap::new(),
+      edge_displacement_normals: SideMap::new(),
       vertex_channels: FxHashMap::default(),
       edge_channels: FxHashMap::default(),
       flags: 0,
@@ -1231,75 +1213,44 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
     }
 
     let edge_count = count_unique_edges(indices, vertices.len());
-    let vertices: SlotMap<VertexKey, Vertex> =
-      build_slotmap_from_iter(vertices.iter().map(|&vtx_pos| Vertex::new(vtx_pos)));
+    let vertices: Arena<VertexKey, Vertex> =
+      Arena::from_vec(vertices.iter().map(|&pos| Vertex::new(pos)).collect());
+    let shading_normals = normals
+      .map(|normals| SideMap::from_dense(normals.to_vec()))
+      .unwrap_or_default();
 
-    // `build_slotmap_from_iter` assigns dense keys `{ ix: i + 1, version: 1 }`.
-    let shading_normals = match normals {
-      Some(normals) => {
-        let mut map = SecondaryMap::with_capacity(normals.len());
-        map.extend(
-          normals
-            .iter()
-            .enumerate()
-            .map(|(i, &n)| (vkey(i as u32 + 1, 1), n)),
-        );
-        map
-      }
-      None => SecondaryMap::new(),
-    };
-
-    let temp_faces: LocalSlotMap<FaceKey, Face<()>> = LocalSlotMap {
-      slots: Vec::new(),
-      free_head: 1,
-      num_elems: 0,
-      _k: PhantomData,
-    };
     let mut mesh = Self {
       vertices,
-      faces: unsafe { std::mem::transmute(temp_faces) },
-      edges: SlotMap::with_capacity_and_key(edge_count),
+      faces: Arena::new(),
+      edges: Arena::with_capacity(edge_count),
       transform,
       shading_normals,
-      displacement_normals: SecondaryMap::new(),
-      edge_displacement_normals: SecondaryMap::new(),
+      displacement_normals: SideMap::new(),
+      edge_displacement_normals: SideMap::new(),
       vertex_channels: FxHashMap::default(),
       edge_channels: FxHashMap::default(),
       flags: 0,
     };
 
-    mesh.faces = build_slotmap_from_iter_with_key(
-      indices.as_chunks::<3>().0.iter(),
-      |[a_ix, b_ix, c_ix], face_key| {
-        // we've inserted all the vertices in a fixed order without any removals, so the keys are
-        // deterministic
-        let a = vkey(a_ix + 1, 1);
-        let b = vkey(b_ix + 1, 1);
-        let c = vkey(c_ix + 1, 1);
-        let vertices = [a, b, c];
+    mesh.faces =
+      Arena::from_iter_with_key(indices.as_chunks::<3>().0, |ixs: &[u32; 3], face_key| {
+        let vertices = ixs.map(VertexKey::dense);
 
         let edges = [(0, 1), (1, 2), (2, 0)];
         let face = Face {
           vertices,
           edges: edges.map(|(a, b)| {
-            let edge_key = mesh.get_or_create_edge::<true>([vertices[a], vertices[b]]);
+            let edge_key = mesh.get_or_create_edge([vertices[a], vertices[b]]);
 
             let edge = unsafe { mesh.edges.get_unchecked_mut(edge_key) };
             edge.faces.push(face_key);
-
-            unsafe {
-              std::mem::transmute(LocalKeyData {
-                idx: ekey_ix(&edge_key),
-                version: NonZeroU32::new_unchecked(1),
-              })
-            }
+            edge_key
           }),
           data: Default::default(),
         };
 
         face
-      },
-    );
+      });
 
     mesh
   }
@@ -1309,9 +1260,8 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
     let (min_size, max_size) = triangles.size_hint();
     let size = max_size.unwrap_or(min_size);
     let mut mesh = Self::new(size * 3, size, None);
-    mesh.edges = SlotMap::with_capacity_and_key(size * 3);
+    mesh.edges = Arena::with_capacity(size * 3);
 
-    // TODO: optimize using fastpath slotmap methods
     for tri in triangles {
       // This might break mesh topology in some cases, but it saves us from dealing
       // with NaNs
@@ -1326,7 +1276,7 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
         mesh.vertices.insert(Vertex::new(tri.c)),
       ];
 
-      mesh.add_face::<true>([a_key, b_key, c_key], Default::default());
+      mesh.add_face([a_key, b_key, c_key], Default::default());
     }
 
     mesh
@@ -1374,7 +1324,7 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
         let v0 = &mut self.vertices[v0_key];
         v0.edges.push(edge_key);
 
-        sort_edge_inplace::<false>(&mut edge.vertices);
+        sort_edge_inplace(&mut edge.vertices);
         (pair_vtx_key, edge.vertices)
       };
 
@@ -1848,8 +1798,8 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
       }
     }
 
-    let new_edge_key_0 = self.get_or_create_edge::<false>([new_vtx_key, pair_vtx_keys[0]]);
-    let new_edge_key_1 = self.get_or_create_edge::<false>([new_vtx_key, pair_vtx_keys[1]]);
+    let new_edge_key_0 = self.get_or_create_edge([new_vtx_key, pair_vtx_keys[0]]);
+    let new_edge_key_1 = self.get_or_create_edge([new_vtx_key, pair_vtx_keys[1]]);
     self.edges[new_edge_key_0].faces.push(face_key);
     self.edges[new_edge_key_0].sharp = edge_sharpness[0];
     self.set_edge_displacement_normal(new_edge_key_0, edge_displacement_normals[0]);
@@ -2162,20 +2112,8 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
   fn precompute_face_shading<const COMPUTE_INCIDENT_COUNTS: bool>(
     &self,
   ) -> (Vec<FaceShading>, Vec<u32>) {
-    let slot_count = self
-      .faces
-      .keys()
-      .map(|k| fkey_ix(&k))
-      .max()
-      .map_or(0, |m| m as usize + 1);
-    let mut data = vec![FaceShading::default(); slot_count];
-
-    let vtx_slot_count = self
-      .vertices
-      .keys()
-      .map(|k| vkey_ix(&k))
-      .max()
-      .map_or(0, |m| m as usize + 1);
+    let mut data = vec![FaceShading::default(); self.faces.slot_count()];
+    let vtx_slot_count = self.vertices.slot_count();
     let mut incident_counts = if COMPUTE_INCIDENT_COUNTS {
       vec![0u32; vtx_slot_count]
     } else {
@@ -2186,7 +2124,7 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
     for (face_key, face) in self.faces.iter() {
       if COMPUTE_INCIDENT_COUNTS {
         for &v in &face.vertices {
-          unsafe { *incident_counts.get_unchecked_mut(vkey_ix(&v) as usize) += 1 };
+          unsafe { *incident_counts.get_unchecked_mut(v.ix() as usize) += 1 };
         }
       }
       let [a, b, c] = unsafe {
@@ -2220,7 +2158,7 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
   /// Walks one direction of a smooth fan from `(cur_edge, cur_face)` until a sharp/border/visited
   /// edge, accumulating each face's angle-weighted normal and recording visited edges/faces.
   /// `cur_edge_ix` is `cur_edge_key`'s index in `vtx.edges`, carried so the per-visit scan is gone.
-  /// All keys come from the frozen-until-split topology, so the unchecked slotmap access is sound.
+  /// All keys come from the frozen-until-split topology, so the unchecked arena access is sound.
   #[inline]
   fn walk_fan_from(
     &self,
@@ -2240,7 +2178,7 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
       smooth_fan_faces.push(cur_face_key);
       visited_faces.push(cur_face_key);
       let face = unsafe { self.faces.get_unchecked(cur_face_key) };
-      let weighted_normal = unsafe { face_data.get_unchecked(fkey_ix(&cur_face_key) as usize) }
+      let weighted_normal = unsafe { face_data.get_unchecked(cur_face_key.ix() as usize) }
         .weighted_at(&face.vertices, vtx_key);
       fan_normal_acc.accumulated_normal += weighted_normal;
       vtx_normal_acc.accumulated_normal += weighted_normal;
@@ -2435,7 +2373,7 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
 
           let verts = &self.faces[face_key].vertices;
           vtx_normal_acc.accumulated_normal +=
-            face_data[fkey_ix(&face_key) as usize].weighted_at(verts, vtx_key);
+            face_data[face_key.ix() as usize].weighted_at(verts, vtx_key);
         }
       }
       let computed_normal = vtx_normal_acc.get();
@@ -2487,8 +2425,7 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
 
     // The edge walk can orphan a face whose two spokes here are both sharp and were each consumed
     // as a neighbor fan's start edge
-    let incident_count =
-      unsafe { *incident_counts.get_unchecked(vkey_ix(&vtx_key) as usize) } as usize;
+    let incident_count = unsafe { *incident_counts.get_unchecked(vtx_key.ix() as usize) } as usize;
     if core::hint::unlikely(visited_faces.len() < incident_count) {
       self.split_orphaned_fans(
         vtx_key,
@@ -2532,8 +2469,7 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
           }
           visited_faces.push(fk);
           fan_faces.push(fk);
-          let weighted =
-            face_data[fkey_ix(&fk) as usize].weighted_at(&self.faces[fk].vertices, vtx_key);
+          let weighted = face_data[fk.ix() as usize].weighted_at(&self.faces[fk].vertices, vtx_key);
           fan_acc.accumulated_normal += weighted;
           vtx_normal_acc.accumulated_normal += weighted;
           for &fedge in &self.faces[fk].edges {
@@ -2696,7 +2632,7 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
     // We have to wait until we've walked all the fans for the mesh before splitting
     // vertices because if we do it dynamically while walking, the mesh topology
     // will get torn up and make smooth fan walking incorrect.
-    slotmap_reserve_exact(&mut self.vertices, smooth_fans.len());
+    self.vertices.reserve_exact(smooth_fans.len());
     for SmoothFan {
       old_key,
       face_keys,
@@ -2837,6 +2773,9 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
     vals: &mut [[f32; 4]],
     vtx_key: VertexKey,
   ) {
+    if builder.reuse_vtx(vtx_key) {
+      return;
+    }
     for (slot, (name, ch)) in vals.iter_mut().zip(channels) {
       *slot = attrs::export_value(name, ch.get(vtx_key));
     }
@@ -3055,7 +2994,7 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
 
       let mut add_face = |order_ix: usize| {
         let order = &orders[order_ix];
-        let face_key = self.add_face::<false>(
+        let face_key = self.add_face(
           [
             vertex_keys[order[0]],
             vertex_keys[order[1]],
@@ -3087,8 +3026,6 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
       face_split_cb(&*self, old_face_key, old_face_data, new_face_keys);
     }
 
-    assert!(self.remove_edge(edge_key_to_split).is_none());
-
     middle_vertex_key
   }
 
@@ -3112,14 +3049,11 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
   }
 
   pub fn get_edge_key(&self, mut vertices: [VertexKey; 2]) -> Option<EdgeKey> {
-    sort_edge_inplace::<false>(&mut vertices);
-    self.get_edge_key_from_sorted::<false>(vertices)
+    sort_edge_inplace(&mut vertices);
+    self.get_edge_key_from_sorted(vertices)
   }
 
-  pub fn get_edge_key_from_sorted<const DENSE: bool>(
-    &self,
-    sorted_vtx_keys: [VertexKey; 2],
-  ) -> Option<EdgeKey> {
+  pub fn get_edge_key_from_sorted(&self, sorted_vtx_keys: [VertexKey; 2]) -> Option<EdgeKey> {
     // iter through the vtx with fewer edges
     let vtx0 = unsafe { self.vertices.get_unchecked(sorted_vtx_keys[0]) };
     let vtx1 = unsafe { self.vertices.get_unchecked(sorted_vtx_keys[1]) };
@@ -3134,12 +3068,7 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
       .iter()
       .find(|&&edge_key| {
         let edge = unsafe { self.edges.get_unchecked(edge_key) };
-        if DENSE {
-          vkey_ix(&edge.vertices[0]) == vkey_ix(&sorted_vtx_keys[0])
-            && vkey_ix(&edge.vertices[1]) == vkey_ix(&sorted_vtx_keys[1])
-        } else {
-          edge.vertices == sorted_vtx_keys
-        }
+        edge.vertices == sorted_vtx_keys
       })
       .copied()
   }
@@ -3148,13 +3077,10 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
   /// not.
   ///
   /// If a new edge was created, the vertices of the edge will be updated to reference it.
-  ///
-  /// If `DENSE` is true, assumes that the `edges` slotmap is dense, meaning that it has never had
-  /// elements removed from it, and uses a fastpath method for inserting new edges.
-  pub fn get_or_create_edge<const DENSE: bool>(&mut self, mut vertices: [VertexKey; 2]) -> EdgeKey {
-    sort_edge_inplace::<DENSE>(&mut vertices);
+  pub fn get_or_create_edge(&mut self, mut vertices: [VertexKey; 2]) -> EdgeKey {
+    sort_edge_inplace(&mut vertices);
 
-    match self.get_edge_key_from_sorted::<DENSE>(vertices) {
+    match self.get_edge_key_from_sorted(vertices) {
       Some(edge_key) => edge_key,
       None => {
         let new_edge = Edge {
@@ -3162,11 +3088,7 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
           faces: SmallVec::new(),
           sharp: false,
         };
-        let edge_key = if DENSE {
-          slotmap_insert_dense(&mut self.edges, new_edge)
-        } else {
-          self.edges.insert(new_edge)
-        };
+        let edge_key = self.edges.insert(new_edge);
 
         for vert_key in vertices {
           let vert = unsafe { self.vertices.get_unchecked_mut(vert_key) };
@@ -3178,14 +3100,9 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
     }
   }
 
-  pub fn add_face<const DENSE: bool>(
-    &mut self,
-    vertices: [VertexKey; 3],
-    data: FaceData,
-  ) -> FaceKey {
+  pub fn add_face(&mut self, vertices: [VertexKey; 3], data: FaceData) -> FaceKey {
     let edges = [(0, 1), (1, 2), (2, 0)];
-    let edge_keys =
-      edges.map(|(a, b)| self.get_or_create_edge::<DENSE>([vertices[a], vertices[b]]));
+    let edge_keys = edges.map(|(a, b)| self.get_or_create_edge([vertices[a], vertices[b]]));
 
     let cb = |face_key| {
       for edge_key in edge_keys {
@@ -3200,11 +3117,7 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
       }
     };
 
-    if DENSE {
-      slotmap_insert_dense_with_key(&mut self.faces, cb)
-    } else {
-      self.faces.insert_with_key(cb)
-    }
+    self.faces.insert_with_key(cb)
   }
 
   pub fn remove_face(&mut self, face_key: FaceKey) -> FaceData {
@@ -3234,12 +3147,11 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
   }
 
   pub fn connected_components(&self) -> Vec<Vec<FaceKey>> {
-    let mut visited =
-      FxHashSet::with_capacity_and_hasher(self.faces.len(), FxBuildHasher::default());
+    let mut visited: SideMap<FaceKey, ()> = SideMap::with_capacity(self.faces.slot_count());
     let mut components = Vec::new();
 
     for face_key in self.faces.keys() {
-      if visited.contains(&face_key) {
+      if visited.contains_key(face_key) {
         continue;
       }
 
@@ -3247,12 +3159,12 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
       let mut stack = vec![face_key];
 
       while let Some(cur_face_key) = stack.pop() {
-        if visited.insert(cur_face_key) {
+        if visited.insert(cur_face_key, ()).is_none() {
           component.push(cur_face_key);
           let face = &self.faces[cur_face_key];
           for &edge_key in &face.edges {
             for &adj_face_key in &self.edges[edge_key].faces {
-              if !visited.contains(&adj_face_key) {
+              if !visited.contains_key(adj_face_key) {
                 stack.push(adj_face_key);
               }
             }
@@ -3447,7 +3359,7 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
                 .lerp(&self.vertices[vj_key].position, t);
 
               let lerp_normalize =
-                |ch: &SecondaryMap<VertexKey, Vec3>| match (ch.get(vi_key), ch.get(vj_key)) {
+                |ch: &SideMap<VertexKey, Vec3>| match (ch.get(vi_key), ch.get(vj_key)) {
                   (Some(n0), Some(n1)) => Some(n0.lerp(n1, t).normalize()),
                   _ => None,
                 };
@@ -3476,16 +3388,16 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
         self.remove_face(face_key);
 
         if f.len() >= 3 {
-          self.add_face::<false>([f[0], f[1], f[2]], Default::default());
+          self.add_face([f[0], f[1], f[2]], Default::default());
           if f.len() == 4 {
-            self.add_face::<false>([f[0], f[2], f[3]], Default::default());
+            self.add_face([f[0], f[2], f[3]], Default::default());
           }
         }
 
         if b.len() >= 3 {
-          self.add_face::<false>([b[0], b[1], b[2]], Default::default());
+          self.add_face([b[0], b[1], b[2]], Default::default());
           if b.len() == 4 {
-            self.add_face::<false>([b[0], b[2], b[3]], Default::default());
+            self.add_face([b[0], b[2], b[3]], Default::default());
           }
         }
 
@@ -3592,7 +3504,7 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
         .try_normalize(0.)
         .unwrap_or(face_normal)
     };
-    let blend = |ch: &SecondaryMap<VertexKey, Vec3>| {
+    let blend = |ch: &SideMap<VertexKey, Vec3>| {
       ch.get(va)
         .copied()
         .zip(ch.get(vb).copied())
@@ -3609,7 +3521,7 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
     self.remove_face(face_key);
 
     for (i, (v0, v1)) in [(va, vb), (vb, vc), (vc, va)].into_iter().enumerate() {
-      let new_face_key = self.add_face::<false>([v0, v1, m_key], Default::default());
+      let new_face_key = self.add_face([v0, v1, m_key], Default::default());
       let new_face_edges = self.faces[new_face_key].edges;
       let outer_key = new_face_edges[0];
       let (outer_n, outer_sharp) = outer_edge_data[i];
@@ -4229,7 +4141,8 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
       }
     }
 
-    let mut remap: FxHashMap<VertexKey, VertexKey> = FxHashMap::default();
+    let mut remap: SideMap<VertexKey, VertexKey> =
+      SideMap::with_capacity(other.vertices.slot_count());
     for face in other.faces.values() {
       // A mirroring transform reverses winding as `Face::flip_winding` does: vertices 0 and 2
       // swap, and with them edges 0 and 1.
@@ -4240,24 +4153,26 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
         (face.vertices, face.edges)
       };
       let verts = src_verts.map(|vk| {
-        *remap.entry(vk).or_insert_with(|| {
-          let p = other.vertices[vk].position;
-          let p = if rotates {
-            (xform * p.push(1.)).xyz()
-          } else {
-            p + offset
-          };
-          let nk = self.vertices.insert(Vertex::new(p));
-          if let Some(n) = other.shading_normals.get(vk) {
-            self.shading_normals.insert(nk, normal(n));
-          }
-          if let Some(n) = other.displacement_normals.get(vk) {
-            self.displacement_normals.insert(nk, normal(n));
-          }
-          nk
-        })
+        if let Some(&nk) = remap.get(vk) {
+          return nk;
+        }
+        let p = other.vertices[vk].position;
+        let p = if rotates {
+          (xform * p.push(1.)).xyz()
+        } else {
+          p + offset
+        };
+        let nk = self.vertices.insert(Vertex::new(p));
+        if let Some(n) = other.shading_normals.get(vk) {
+          self.shading_normals.insert(nk, normal(n));
+        }
+        if let Some(n) = other.displacement_normals.get(vk) {
+          self.displacement_normals.insert(nk, normal(n));
+        }
+        remap.insert(vk, nk);
+        nk
       });
-      let new_face = self.add_face::<false>(verts, face.data.clone());
+      let new_face = self.add_face(verts, face.data.clone());
       let new_edges = self.faces[new_face].edges;
       for (ek, nk) in src_edges.into_iter().zip(new_edges) {
         self.edges[nk].sharp |= other.edges[ek].sharp;
@@ -4273,7 +4188,7 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
         }
         continue;
       };
-      for (&ok, &nk) in &remap {
+      for (ok, &nk) in &remap {
         let v = src.get(ok).unwrap_or(zero);
         ch.set(
           nk,
@@ -4339,7 +4254,7 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
           nk
         })
       });
-      out.add_face::<true>(new_verts, data);
+      out.add_face(new_verts, data);
       for i in 0..3 {
         let ends = |vs: [VertexKey; 3]| [vs[i], vs[(i + 1) % 3]];
         if self
@@ -4370,7 +4285,7 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
   where
     FaceData: Clone,
   {
-    let mut idx_by_face: SecondaryMap<FaceKey, usize> = SecondaryMap::new();
+    let mut idx_by_face: SideMap<FaceKey, usize> = SideMap::new();
     let mut num_partitions = min_partitions;
     for (face_key, face) in self.faces.iter() {
       let [a, b, c] = face.vertices;
@@ -4531,7 +4446,6 @@ pub struct SelfIntersectionResult {
 
 #[cfg(test)]
 mod tests {
-  use crate::slotmap_utils::fkey;
 
   use super::*;
 
@@ -4618,7 +4532,7 @@ mod tests {
           );
         }
       }
-      let ffi = |f: &Face<()>| f.vertices.map(|k| k.data().as_ffi());
+      let ffi = |f: &Face<()>| f.vertices.map(|k| k.ix());
       assert!(got
         .faces
         .values()
@@ -4744,7 +4658,7 @@ mod tests {
     let indices = [0, 2, 1, 0, 3, 2];
 
     let mut mesh: LinkedMesh<()> = LinkedMesh::from_indexed_vertices(&verts, &indices, None, None);
-    let vtx_key = vkey(1, 1);
+    let vtx_key = VertexKey::dense(0);
     let mut visited_edges = bitarr![0; 1024];
     let visited_edges = &mut visited_edges[..mesh.vertices[vtx_key].edges.len()];
     assert_eq!(visited_edges.len(), 3);
@@ -4812,12 +4726,12 @@ mod tests {
     let indices = [0, 1, 2, 0, 4, 3];
 
     let mut mesh = LinkedMesh::from_indexed_vertices(&verts, &indices, None, None);
-    let vtx_key = vkey(1, 1);
+    let vtx_key = VertexKey::dense(0);
 
     let smooth_fans = test_walk_smooth_fan(&mut mesh, vtx_key);
 
     assert_eq!(smooth_fans.len(), 2);
-    let expected_smooth_fans = [[fkey(1, 1)], [fkey(2, 1)]]
+    let expected_smooth_fans = [[FaceKey::dense(0)], [FaceKey::dense(1)]]
       .into_iter()
       .map(|fan| fan.into_iter().collect::<FxHashSet<_>>())
       .collect::<Vec<_>>();
@@ -4828,10 +4742,10 @@ mod tests {
     // walking from any other vertex should only have a single smooth fan with a
     // single face
     for vtx_key in [
-      unsafe { std::mem::transmute((1u32, 2u32)) },
-      unsafe { std::mem::transmute((1u32, 3u32)) },
-      unsafe { std::mem::transmute((1u32, 4u32)) },
-      unsafe { std::mem::transmute((1u32, 5u32)) },
+      VertexKey::dense(1),
+      VertexKey::dense(2),
+      VertexKey::dense(3),
+      VertexKey::dense(4),
     ] {
       let mut visited_edges = bitarr![0; 1024];
       let visited_edges = &mut visited_edges[..mesh.vertices[vtx_key].edges.len()];
@@ -4893,7 +4807,7 @@ mod tests {
       .unwrap();
     mesh.edges[sharp_edge_key].sharp = true;
 
-    let vtx_key = vkey(1, 1);
+    let vtx_key = VertexKey::dense(0);
     let smooth_fans = test_walk_smooth_fan(&mut mesh, vtx_key);
 
     assert_eq!(smooth_fans.len(), 2);
@@ -4947,15 +4861,18 @@ mod tests {
   fn full_fan_two_sharp_edges() {
     let mut mesh = build_full_fan_mesh_with_sharp_edges(&[[[0, 0], [0, 1]], [[0, 0], [0, -1]]]);
 
-    let center_vtx_key = vkey(1, 1);
+    let center_vtx_key = VertexKey::dense(0);
     let smooth_fans = test_walk_smooth_fan(&mut mesh, center_vtx_key);
 
     // faces 1 + 3 should be together, and 2 + 4 should be together
     assert_eq!(smooth_fans.len(), 2);
-    let expected_smooth_fans = [[fkey(1, 1), fkey(3, 1)], [fkey(2, 1), fkey(4, 1)]]
-      .into_iter()
-      .map(|v| v.into_iter().collect::<FxHashSet<_>>())
-      .collect::<Vec<_>>();
+    let expected_smooth_fans = [
+      [FaceKey::dense(0), FaceKey::dense(2)],
+      [FaceKey::dense(1), FaceKey::dense(3)],
+    ]
+    .into_iter()
+    .map(|v| v.into_iter().collect::<FxHashSet<_>>())
+    .collect::<Vec<_>>();
 
     for smooth_fan in &smooth_fans {
       assert!(expected_smooth_fans
@@ -4971,13 +4888,18 @@ mod tests {
   fn full_fan_one_sharp_edge() {
     let mut mesh = build_full_fan_mesh_with_sharp_edges(&[[[0, 0], [0, 1]]]);
 
-    let center_vtx_key = vkey(1, 1);
+    let center_vtx_key = VertexKey::dense(0);
     let smooth_fans = test_walk_smooth_fan(&mut mesh, center_vtx_key);
 
     assert_eq!(smooth_fans.len(), 1);
-    let expected_smooth_fan = [fkey(1, 1), fkey(2, 1), fkey(3, 1), fkey(4, 1)]
-      .into_iter()
-      .collect::<FxHashSet<_>>();
+    let expected_smooth_fan = [
+      FaceKey::dense(0),
+      FaceKey::dense(1),
+      FaceKey::dense(2),
+      FaceKey::dense(3),
+    ]
+    .into_iter()
+    .collect::<FxHashSet<_>>();
 
     assert_eq!(smooth_fans[0], expected_smooth_fan);
   }

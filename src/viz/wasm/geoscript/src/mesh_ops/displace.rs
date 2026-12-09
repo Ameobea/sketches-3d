@@ -197,10 +197,10 @@ pub fn extrude_region(
     let vs = m.faces[f].vertices;
     let (a2, b2) = (vs[i], vs[(i + 1) % 3]);
     if b2 != b {
-      m.add_face::<false>([a, b, b2], ());
+      m.add_face([a, b, b2], ());
     }
     if a2 != a {
-      m.add_face::<false>([a, b2, a2], ());
+      m.add_face([a, b2, a2], ());
     }
   }
   Ok(inside)

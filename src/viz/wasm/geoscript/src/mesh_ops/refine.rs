@@ -180,11 +180,12 @@ pub fn refine_region(
   let mut mid: FxHashMap<[VertexKey; 2], Lanes> = FxHashMap::default();
   let mut quarters: FxHashMap<[VertexKey; 2], [Lanes; 2]> = FxHashMap::default();
 
-  let mut queue: Vec<FaceKey> = out.faces.keys().collect();
+  let mut queue: Vec<_> = out.faces.versioned_keys().collect();
   while let Some(fk) = queue.pop() {
-    let Some(face) = out.faces.get(fk) else {
+    let Some(fk) = out.faces.resolve(fk) else {
       continue;
     };
+    let face = &out.faces[fk];
     if region.as_ref().is_some_and(|r| !r.contains(&fk)) {
       continue;
     }
@@ -268,7 +269,7 @@ pub fn refine_region(
           Crease::Split(vm, _) => {
             let p = out.vertices[vm].position;
             coincident.entry(pos_key(p)).or_default().push(vm);
-            queue.extend(around(out, vm));
+            queue.extend(around(out, vm).into_iter().map(|f| out.faces.versioned(f)));
           }
           Crease::Slid(k) => {
             for &e in &out.vertices[k].edges {
@@ -276,7 +277,7 @@ pub fn refine_region(
               mid.remove(&pair(v0, v1));
               quarters.remove(&pair(v0, v1));
             }
-            queue.extend(around(out, k));
+            queue.extend(around(out, k).into_iter().map(|f| out.faces.versioned(f)));
           }
         }
         handled = true;
@@ -289,13 +290,13 @@ pub fn refine_region(
     // Rivara bisection: an edge is only split once it's the longest edge of every face on it
     // (twins included), walking to neighbours' longer edges first, which keeps the smallest
     // angle bounded.
-    let mut stack = vec![longest];
+    let mut stack = vec![out.edges.versioned(longest)];
     while let Some(&x) = stack.last() {
       // Splitting a face re-keys its boundary edges; the faces that replaced it are queued.
-      if !out.edges.contains_key(x) {
+      let Some(x) = out.edges.resolve(x) else {
         stack.pop();
         continue;
-      }
+      };
       let g = group(out, &coincident, x);
       let blocker = g
         .iter()
@@ -303,7 +304,7 @@ pub fn refine_region(
         .map(|f| longest_edge(out, &coincident, f))
         .find(|y| !g.contains(y));
       if let Some(y) = blocker {
-        stack.push(y);
+        stack.push(out.edges.versioned(y));
         continue;
       }
       let mut shared_mid = None;
@@ -328,13 +329,13 @@ pub fn refine_region(
           e,
           EdgeSplitPos::middle(),
           DisplacementNormalMethod::Interpolate,
-          |_, old, _, new_faces| {
+          |m, old, _, new_faces| {
             if let Some(region) = &mut region {
               if region.remove(&old) {
                 region.extend(new_faces);
               }
             }
-            queue.extend(new_faces)
+            queue.extend(new_faces.map(|f| m.faces.versioned(f)))
           },
         );
         let p = *shared_mid.get_or_insert(out.vertices[vm].position);

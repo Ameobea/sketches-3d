@@ -30,7 +30,7 @@ fn fan_fill_into(
     } else {
       [center_vtx_key, vtx0_key, vtx1_key]
     };
-    mesh.add_face::<true>(tri, ());
+    mesh.add_face(tri, ());
     vtx0_key = vtx1_key;
   }
 
@@ -40,7 +40,7 @@ fn fan_fill_into(
     } else {
       [center_vtx_key, vtx0_key, start_vtx_key]
     };
-    mesh.add_face::<true>(tri, ());
+    mesh.add_face(tri, ());
   }
 }
 

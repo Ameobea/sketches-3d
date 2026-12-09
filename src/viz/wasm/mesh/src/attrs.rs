@@ -1,6 +1,6 @@
 //! Well-known per-vertex attribute names and the propagation policy each carries.
 
-use slotmap::SecondaryMap;
+use crate::arena::SideMap;
 
 use crate::linked_mesh::{Arity, Channel, FlipXform, Interp, SpatialXform, VertexKey};
 use crate::LinkedMesh;
@@ -122,8 +122,7 @@ impl<T> LinkedMesh<T> {
       return;
     };
     let keys: Vec<VertexKey> = self.vertices.keys().collect();
-    let key_ix: SecondaryMap<VertexKey, usize> =
-      keys.iter().enumerate().map(|(i, &k)| (k, i)).collect();
+    let key_ix: SideMap<VertexKey, usize> = keys.iter().enumerate().map(|(i, &k)| (k, i)).collect();
     let rings: Vec<Vec<(usize, f32)>> = keys
       .iter()
       .map(|&k| {

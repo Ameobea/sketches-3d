@@ -655,7 +655,7 @@ fn refine_height(
     if (round, sweep) == (1, 0) {
       // Sweep 2: by the edge's ends, only for guards already known to mark real creases, and
       // each edge once. Anything more costs callback calls on every face the refinement visits.
-      let mut tried: FxHashSet<EdgeKey> = FxHashSet::default();
+      let mut tried = FxHashSet::default();
       let mut hook = |out: &mut LinkedMesh<()>,
                       vals: &mut FxHashMap<VertexKey, Lanes>,
                       region: Region,
@@ -663,7 +663,9 @@ fn refine_height(
         match offer {
           // Not seam edges: the refinement bisects those with their twins, which a split of one
           // side here would unpair.
-          Offer::Edge(ek) if out.edges[ek].faces.len() == 2 && tried.insert(ek) => {
+          Offer::Edge(ek)
+            if out.edges[ek].faces.len() == 2 && tried.insert(out.edges.versioned(ek)) =>
+          {
             try_edge(out, vals, region, ek, 2, None)
           }
           Offer::Edge(_) => Ok(Crease::None),
@@ -714,17 +716,21 @@ fn refine_height(
       by_pos.entry(bits(v.position)).or_default().push(k);
     }
     drop(by_pos);
-    let mut edges: Vec<EdgeKey> = out.edges.keys().collect();
+    let mut edges: Vec<_> = out.edges.versioned_keys().collect();
     while !edges.is_empty() {
       let mut split = false;
       while let Some(ek) = edges.pop() {
+        let Some(ek) = out.edges.resolve(ek) else {
+          continue;
+        };
         if let Crease::Split(vm, ends) = try_edge(out, vals, &mut region, ek, sweep, None)? {
           split = true;
           if sweep == 1 {
             edges.extend(
               ends
                 .into_iter()
-                .filter_map(|end| out.get_edge_key([end, vm])),
+                .filter_map(|end| out.get_edge_key([end, vm]))
+                .map(|ek| out.edges.versioned(ek)),
             );
           }
         }
@@ -737,7 +743,7 @@ fn refine_height(
             .edges
             .iter()
             .filter(|(_, e)| e.faces.len() == 1)
-            .map(|(k, _)| k),
+            .map(|(k, _)| out.edges.versioned(k)),
         );
       }
     }
@@ -1193,11 +1199,11 @@ fn prism(patch: &LinkedMesh<()>, ends: impl Fn(VertexKey) -> (Vec3, Vec3)) -> Li
     below.insert(k, k2);
   }
   for [a, b, c] in tops {
-    out.add_face::<false>([below[&c], below[&b], below[&a]], ());
+    out.add_face([below[&c], below[&b], below[&a]], ());
   }
   for [a, b] in rim {
-    out.add_face::<false>([below[&a], below[&b], b], ());
-    out.add_face::<false>([below[&a], b, a], ());
+    out.add_face([below[&a], below[&b], b], ());
+    out.add_face([below[&a], b, a], ());
   }
   out
 }

@@ -10,8 +10,7 @@ use fxhash::FxHashMap;
 use mesh::{
   attrs::{self, tangent_channel, uv_channel},
   csg::Plane,
-  linked_mesh::{mesh_flags, Vec3},
-  slotmap_utils::vkey,
+  linked_mesh::{mesh_flags, Vec3, VertexKey},
   LinkedMesh, OwnedIndexedMesh,
 };
 use nalgebra::Matrix3;
@@ -573,7 +572,7 @@ fn rebuild_split_mesh(
     for (i, &from) in solved.src.iter().enumerate() {
       let mut v = [0.; 4];
       v[..attr.arity].copy_from_slice(&attr.data[from as usize * attr.arity..][..attr.arity]);
-      ch.set(vkey(i as u32 + 1, 1), v);
+      ch.set(VertexKey::dense(i as u32), v);
     }
     out.vertex_channels.insert(attr.name.clone(), ch);
   }
@@ -902,7 +901,7 @@ pub(super) fn attach_uv_tangent(
   let mut uv_ch = uv_channel().with_capacity(vtx_count);
   for i in 0..vtx_count {
     uv_ch.set(
-      vkey(i as u32 + 1, 1),
+      VertexKey::dense(i as u32),
       [uvs[i * 2] * scale, uvs[i * 2 + 1] * scale, 0., 0.],
     );
   }
@@ -912,7 +911,7 @@ pub(super) fn attach_uv_tangent(
     let mut tan_ch = tangent_channel().with_capacity(vtx_count);
     for i in 0..vtx_count {
       tan_ch.set(
-        vkey(i as u32 + 1, 1),
+        VertexKey::dense(i as u32),
         [t[i * 4], t[i * 4 + 1], t[i * 4 + 2], t[i * 4 + 3]],
       );
     }

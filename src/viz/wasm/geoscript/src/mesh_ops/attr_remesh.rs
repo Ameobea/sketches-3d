@@ -3,7 +3,6 @@
 //! keep. Coming out, attributes are sampled per face corner so seams survive as split vertices.
 use fxhash::{FxHashMap, FxHashSet};
 use mesh::linked_mesh::{mesh_flags, Mat4, Vec3, VertexKey};
-use mesh::slotmap_utils::vkey;
 use mesh::LinkedMesh;
 use smallvec::SmallVec;
 
@@ -327,7 +326,7 @@ pub(crate) fn transfer_corner_attrs(
     let mut dst = ch.empty_like().with_capacity(values.len());
     for (i, value) in values.iter().enumerate() {
       if let Some(v) = value[c] {
-        dst.set(vkey(i as u32 + 1, 1), v);
+        dst.set(VertexKey::dense(i as u32), v);
       }
     }
     mesh.vertex_channels.insert(name.clone(), dst);
@@ -369,7 +368,7 @@ mod tests {
     let mut uv = Channel::for_attr("uv", Arity::Vec2);
     let mut color = Channel::for_attr("color", Arity::Vec3);
     for (i, v) in verts.iter().enumerate() {
-      let key = vkey(i as u32 + 1, 1);
+      let key = VertexKey::dense(i as u32);
       let island = if i < 4 { 0. } else { 5. };
       uv.set(key, [v.x + island, v.z, 0., 0.]);
       let c = if i == 8 { 1. } else { v.x * 0.1 };

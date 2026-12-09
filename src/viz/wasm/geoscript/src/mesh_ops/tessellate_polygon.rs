@@ -4,7 +4,6 @@ use std::rc::Rc;
 use fxhash::{FxHashMap, FxHashSet};
 use mesh::{
   linked_mesh::{DisplacementNormalMethod, EdgeSplitPos, FaceKey, Vec3, Vertex, VertexKey},
-  slotmap_utils::{vkey, vkey_ix},
   LinkedMesh,
 };
 
@@ -563,8 +562,8 @@ fn flatten_paths(paths: &[Vec<Vec2>]) -> Result<(Vec<f32>, Vec<u32>), ErrorStack
 /// −(φ_u × φ_v) — for a flat `|p| (p.x, 0, p.y)`-style embedding that's +Y, matching
 /// `tessellate_2d_paths_multi`'s legacy XZ default; `flipped` swaps it.  The resulting single-layer
 /// cap is what `embed_path` thickens.  Also returns each output vertex's 2D domain coordinate,
-/// aligned with the mesh's vertex order (`vkey(i+1, 1)`), so callers can recover φ's frame per
-/// vertex.
+/// aligned with the mesh's vertex order (`VertexKey::dense(i)`), so callers can recover φ's frame
+/// per vertex.
 pub fn tessellate_2d_paths_embedded(
   paths: &[Vec<Vec2>],
   flipped: bool,
@@ -1303,16 +1302,13 @@ fn refine_cap(
         .or_insert_with(|| g(uv).map(Rc::new))
         .clone()
     };
-    for ek in mesh.edges.keys().collect::<Vec<_>>() {
+    for ek in mesh.edges.versioned_keys().collect::<Vec<_>>() {
       // border-adjacent edges can be dropped + recreated by an earlier split's face rebuild
-      let Some(edge) = mesh.edges.get(ek) else {
+      let Some(ek) = mesh.edges.resolve(ek) else {
         continue;
       };
-      let [va, vb] = edge.vertices;
-      let (pa, pb) = (
-        domain_uvs[vkey_ix(&va) as usize - 1],
-        domain_uvs[vkey_ix(&vb) as usize - 1],
-      );
+      let [va, vb] = mesh.edges[ek].vertices;
+      let (pa, pb) = (domain_uvs[va.ix() as usize], domain_uvs[vb.ix() as usize]);
       if (pb - pa).norm() <= DEFAULT_MIN_SEGMENT_LENGTH * 2. {
         continue;
       }
@@ -1368,7 +1364,7 @@ fn refine_cap(
       );
       mesh.vertices[new_vk].position = probe(root)?.pos(sel);
       record_crease(crease, root, k);
-      debug_assert_eq!(vkey_ix(&new_vk) as usize - 1, domain_uvs.len());
+      debug_assert_eq!(new_vk.ix() as usize, domain_uvs.len());
       domain_uvs.push(root);
     }
   }
@@ -1377,7 +1373,7 @@ fn refine_cap(
 }
 
 /// One boundary loop of a two-cap solid: per ring slot, the top-cap / offset-cap vertex index
-/// (each cap's own `vkey_ix - 1` space).  Both rails follow the same domain point sequence in
+/// (each cap's own `ix` space).  Both rails follow the same domain point sequence in
 /// wall-canonical direction (the border-edge orientation inside the *assembled*, flipped top-cap
 /// face), so slot k pairs 1:1 for wall stitching.
 pub struct TessRing {
@@ -1387,7 +1383,7 @@ pub struct TessRing {
 
 /// The assembled closed solid from [`tessellate_2d_paths_embedded_two_caps`], plus everything
 /// `embed_path` needs to sharp-mark and author attributes onto it.  Top-cap vertices are
-/// `vkey(i + 1, 1)` aligned with `top_uvs`; offset-cap vertex keys are listed in `off_vkeys`,
+/// `VertexKey::dense(i)` aligned with `top_uvs`; offset-cap vertex keys are listed in `off_vkeys`,
 /// aligned with `off_uvs`.  Wall faces are the ones in neither face set.
 pub struct TwoCapSolid {
   pub mesh: LinkedMesh<()>,
@@ -1413,8 +1409,8 @@ fn cap_border(mesh: &LinkedMesh<()>, uvs: &[Vec2]) -> CapBorder {
     if edge.faces.len() != 1 {
       continue;
     }
-    let a = vkey_ix(&edge.vertices[0]) as usize - 1;
-    let b = vkey_ix(&edge.vertices[1]) as usize - 1;
+    let a = edge.vertices[0].ix() as usize;
+    let b = edge.vertices[1].ix() as usize;
     adj.entry(a).or_default().push(b);
     adj.entry(b).or_default().push(a);
   }
@@ -1516,8 +1512,8 @@ fn conform_ring_pair(
                rel: f32,
                uv: Vec2|
    -> Result<usize, ErrorStack> {
-    let va = vkey(prev as u32 + 1, 1);
-    let vb = vkey(next as u32 + 1, 1);
+    let va = VertexKey::dense(prev as u32);
+    let vb = VertexKey::dense(next as u32);
     let ek = mesh
       .get_edge_key([va, vb])
       .ok_or_else(|| ErrorStack::new("two-cap ring conform: bracketing border edge not found"))?;
@@ -1530,9 +1526,9 @@ fn conform_ring_pair(
       DisplacementNormalMethod::Interpolate,
     );
     mesh.vertices[new_vk].position = probe(uv)?.pos(sel);
-    debug_assert_eq!(vkey_ix(&new_vk) as usize - 1, uvs.len());
+    debug_assert_eq!(new_vk.ix() as usize, uvs.len());
     uvs.push(uv);
-    Ok(vkey_ix(&new_vk) as usize - 1)
+    Ok(new_vk.ix() as usize)
   };
 
   for s in 0..m {
@@ -1654,8 +1650,8 @@ fn conform_ring_pair(
 /// face.  The wall-canonical direction is the *opposite*: `extrude_with_offsets` reverses the
 /// original faces before deriving the border direction, so its walls follow the flipped cycle.
 fn ring_matches_face_winding(mesh: &LinkedMesh<()>, ring: &[usize]) -> Option<bool> {
-  let va = vkey(ring[0] as u32 + 1, 1);
-  let vb = vkey(ring[1] as u32 + 1, 1);
+  let va = VertexKey::dense(ring[0] as u32);
+  let vb = VertexKey::dense(ring[1] as u32);
   let ek = mesh.get_edge_key([va, vb])?;
   let &fk = mesh.edges[ek].faces.first()?;
   let vs = mesh.faces[fk].vertices;
@@ -1805,24 +1801,24 @@ pub fn tessellate_2d_paths_embedded_two_caps(
   }
   let off_vkeys: Vec<VertexKey> = (0..off_uvs.len())
     .map(|j| {
-      let pos = mesh_off.vertices[vkey(j as u32 + 1, 1)].position;
+      let pos = mesh_off.vertices[VertexKey::dense(j as u32)].position;
       mesh.vertices.insert(Vertex::new(pos))
     })
     .collect();
   let mut off_faces = FxHashSet::default();
   for face in mesh_off.faces.values() {
-    let vs = face.vertices.map(|vk| off_vkeys[vkey_ix(&vk) as usize - 1]);
-    off_faces.insert(mesh.add_face::<false>(vs, ()));
+    let vs = face.vertices.map(|vk| off_vkeys[vk.ix() as usize]);
+    off_faces.insert(mesh.add_face(vs, ()));
   }
   for ring in &rings {
     let m = ring.top.len();
     for k in 0..m {
-      let v0 = vkey(ring.top[k] as u32 + 1, 1);
-      let v1 = vkey(ring.top[(k + 1) % m] as u32 + 1, 1);
+      let v0 = VertexKey::dense(ring.top[k] as u32);
+      let v1 = VertexKey::dense(ring.top[(k + 1) % m] as u32);
       let nv0 = off_vkeys[ring.off[k]];
       let nv1 = off_vkeys[ring.off[(k + 1) % m]];
-      mesh.add_face::<false>([nv1, v1, v0], ());
-      mesh.add_face::<false>([nv0, nv1, v0], ());
+      mesh.add_face([nv1, v1, v0], ());
+      mesh.add_face([nv0, nv1, v0], ());
     }
   }
 
