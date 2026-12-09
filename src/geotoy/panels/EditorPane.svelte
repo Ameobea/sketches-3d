@@ -233,6 +233,6 @@
   /* Set here rather than inherited from the panel root, so the editor's size is
    * independent of the surrounding chrome's. */
   :global(.cm-editor) {
-    font-size: 14.8px;
+    font-size: 15.2px;
   }
 </style>

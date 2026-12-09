@@ -1,0 +1,18 @@
+# Iosevka 34.9.2 custom build: copy into an Iosevka checkout as private-build-plans.toml, then
+# `npm run build -- woff2-unhinted::GeotoyMono`.
+# `trig` joins `<|` / `|>` (GeoScript fn-type brackets) and `llgg` joins `>>` (nested generics).
+
+[buildPlans.GeotoyMono]
+family = "Geotoy Mono"
+webfontFormats = ["WOFF2"]
+weights.Regular = "default.Regular"
+weights.Bold = "default.Bold"
+widths.Extended = "default.Extended"
+slopes.Upright = "default.Upright"
+slopes.Italic = "default.Italic"
+variants.inherits = "ss14"
+ligations.inherits = "default-calt"
+ligations.disables = ["trig", "llgg"]
+
+[buildPlans.GeotoyMono.subset.include]
+ranges = [[0x20, 0x7E], [0xA0, 0x17F], [0x370, 0x3FF], [0x2000, 0x206F], [0x2190, 0x21FF], [0x2200, 0x22FF], [0x2500, 0x257F], [0x25A0, 0x25FF]]

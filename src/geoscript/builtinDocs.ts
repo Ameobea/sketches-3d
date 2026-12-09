@@ -1,4 +1,10 @@
-import type { BuiltinDocs, ParamDocs, PipelineHelp, SignatureDocs } from './analysisClient';
+import type {
+  BuiltinDocs,
+  CallbackParamDocs,
+  ParamDocs,
+  PipelineHelp,
+  SignatureDocs,
+} from './analysisClient';
 import { renderType } from './typeHighlight';
 
 export interface DocsRenderOpts {
@@ -138,7 +144,7 @@ const typed = (cls: string, lead: string, ty: string) => {
   return span;
 };
 
-const renderParamHead = (p: ParamDocs, withDefault: boolean): Node[] => {
+const renderParamHead = (p: Pick<ParamDocs, 'name' | 'ty' | 'default'>, withDefault: boolean): Node[] => {
   const nodes: Node[] = [el('span', 'cm-docs-param-name', p.name || '…'), typed('cm-docs-type', ': ', p.ty)];
   if (withDefault && p.default != null) {
     nodes.push(el('span', 'cm-docs-default', ` = ${p.default}`));
@@ -146,25 +152,55 @@ const renderParamHead = (p: ParamDocs, withDefault: boolean): Node[] => {
   return nodes;
 };
 
+const SIG_INLINE_MAX = 110;
+const PARAM_INLINE_MAX = 60;
+
+/** `inline` wraps only between params; `names` drops types (the full view lists them below); `stacked` is one param per row. */
+type SigLayout = 'inline' | 'names' | 'stacked';
+
+/** Compact (signature help) shows defaults inline and has no param list to defer types to. */
+const pickLayout = (name: string, sig: SignatureDocs, compact: boolean): SigLayout => {
+  const lens = sig.params.map(
+    p => p.name.length + 2 + p.ty.length + (compact && p.default != null ? p.default.length + 3 : 0)
+  );
+  if (
+    name.length + lens.reduce((n, l) => n + l + 2, 2) <= SIG_INLINE_MAX &&
+    lens.every(l => l <= PARAM_INLINE_MAX)
+  ) {
+    return 'inline';
+  }
+  return compact || !sig.params[0]?.name ? 'stacked' : 'names';
+};
+
 const renderSignatureLine = (
   name: string,
   sig: SignatureDocs,
+  layout: SigLayout,
   activeParam: number | null,
   withDefaults: boolean,
   pipedParam: number | null = null
 ) => {
-  const line = el('div', 'cm-docs-sig');
+  const line = el('div', `cm-docs-sig cm-docs-sig-${layout}`);
   line.append(el('span', 'cm-docs-fn', name), '(');
   sig.params.forEach((p, i) => {
-    if (i > 0) {
-      line.append(', ');
-    }
-    const span = el('span', i === activeParam ? 'cm-docs-param cm-docs-param-active' : 'cm-docs-param');
+    const span = el(
+      layout === 'stacked' ? 'div' : 'span',
+      i === activeParam ? 'cm-docs-param cm-docs-param-active' : 'cm-docs-param'
+    );
     if (i === pipedParam) {
       span.classList.add('cm-docs-param-piped');
       span.title = 'Supplied by the pipeline';
     }
-    span.append(...renderParamHead(p, withDefaults));
+    span.append(
+      ...(layout === 'names' ? [el('span', 'cm-docs-param-name', p.name)] : renderParamHead(p, withDefaults))
+    );
+    if (i < sig.params.length - 1) {
+      span.append(',');
+      if (layout !== 'stacked') {
+        line.append(span, ' ');
+        return;
+      }
+    }
     line.append(span);
   });
   line.append(')');
@@ -189,23 +225,33 @@ const renderNav = (ix: number, count: number, keyHint: boolean, onSelect: (ix: n
   return nav;
 };
 
-const renderCallback = (p: ParamDocs) => {
-  const list = el('ul', 'cm-docs-params cm-docs-callback');
-  for (const param of p.callback) {
-    const li = el('li', '');
-    li.append(el('span', 'cm-docs-param-name', param.name), typed('cm-docs-type', ': ', param.ty));
-    if (param.description) {
-      li.append(' — ', renderRichText(param.description));
-    }
-    list.append(li);
-  }
-  return list;
-};
-
 const renderDescription = (text: string, cls: string) => {
   const d = el('div', cls);
   d.append(renderRichText(text));
   return d;
+};
+
+const renderParamBody = (p: ParamDocs | CallbackParamDocs): Node[] => {
+  const nodes: Node[] = [];
+  if (p.description) {
+    nodes.push(renderDescription(p.description, 'cm-docs-param-desc'));
+  }
+  if ('callback' in p && p.callback.length) {
+    const list = el('div', 'cm-docs-callback');
+    for (const param of p.callback) {
+      list.append(renderParamEntry(param, false));
+    }
+    nodes.push(list);
+  }
+  return nodes;
+};
+
+const renderParamEntry = (p: ParamDocs | CallbackParamDocs, withDefault: boolean) => {
+  const entry = el('div', 'cm-docs-param-entry');
+  const head = el('div', 'cm-docs-param-head');
+  head.append(...renderParamHead(p, withDefault));
+  entry.append(head, ...renderParamBody(p));
+  return entry;
 };
 
 export const renderDocsInto = (root: HTMLElement, docs: BuiltinDocs, opts: DocsRenderOpts) => {
@@ -221,12 +267,13 @@ export const renderDocsInto = (root: HTMLElement, docs: BuiltinDocs, opts: DocsR
   const pipeline = opts.pipeline;
   const pipedParam = pipeline?.params[ix] ?? null;
 
+  const compact = !!opts.compact;
   const header = el('div', 'cm-docs-header');
   if (count > 1) {
-    header.append(renderNav(ix, count, !!opts.compact, i => opts.onSelectSignature?.(i)));
+    header.append(renderNav(ix, count, compact, i => opts.onSelectSignature?.(i)));
   }
-  // the full view lists defaults per param below; keep its header compact
-  const sigLine = renderSignatureLine(docs.name, sig, activeParam, !!opts.compact, pipedParam);
+  const layout = pickLayout(docs.name, sig, compact);
+  const sigLine = renderSignatureLine(docs.name, sig, layout, activeParam, compact, pipedParam);
   if (opts.compatible?.[ix] === false) {
     sigLine.classList.add('cm-docs-sig-incompatible');
     sigLine.title = "The arguments given so far don't fit this overload";
@@ -234,7 +281,7 @@ export const renderDocsInto = (root: HTMLElement, docs: BuiltinDocs, opts: DocsR
   header.append(sigLine);
   root.append(header);
 
-  if (opts.compact) {
+  if (compact) {
     if (pipeline) {
       const line = el('div', 'cm-docs-pipeline');
       const target = pipedParam === null ? null : sig.params[pipedParam];
@@ -256,16 +303,17 @@ export const renderDocsInto = (root: HTMLElement, docs: BuiltinDocs, opts: DocsR
       }
     }
     const p = activeParam === null ? null : sig.params[activeParam];
-    if (p) {
-      const line = el('div', 'cm-docs-active-param');
-      line.append(...renderParamHead(p, false));
-      if (p.description) {
-        line.append(' — ', renderRichText(p.description));
+    if (p && layout === 'stacked') {
+      const body = renderParamBody(p);
+      if (body.length) {
+        const inline = el('div', 'cm-docs-param-docs');
+        inline.append(...body);
+        sigLine.children[activeParam! + 1].append(inline);
       }
-      if (p.callback.length) {
-        line.append(renderCallback(p));
-      }
-      root.append(line);
+    } else if (p) {
+      const entry = renderParamEntry(p, false);
+      entry.classList.add('cm-docs-active-param');
+      root.append(entry);
     } else if (sig.description && !pipeline) {
       root.append(renderDescription(sig.description, 'cm-docs-desc cm-docs-desc-dim'));
     }
@@ -277,18 +325,8 @@ export const renderDocsInto = (root: HTMLElement, docs: BuiltinDocs, opts: DocsR
     root.append(renderDescription(sig.description, 'cm-docs-desc'));
   }
   if (sig.params.length > 0 && sig.params[0].name) {
-    const list = el('ul', 'cm-docs-params');
-    for (const p of sig.params) {
-      const li = el('li', '');
-      li.append(...renderParamHead(p, true));
-      if (p.description) {
-        li.append(' — ', renderRichText(p.description));
-      }
-      if (p.callback.length) {
-        li.append(renderCallback(p));
-      }
-      list.append(li);
-    }
+    const list = el('div', 'cm-docs-params');
+    list.append(...sig.params.map(p => renderParamEntry(p, true)));
     root.append(list);
   }
 };

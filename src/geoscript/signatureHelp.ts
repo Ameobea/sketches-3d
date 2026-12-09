@@ -62,6 +62,20 @@ const createTooltip = (view: EditorView): TooltipView => {
   body.className = 'cm-docs';
   dom.append(body);
 
+  const revealActive = () => {
+    const row = body.querySelector<HTMLElement>('.cm-docs-sig-stacked .cm-docs-param-active');
+    if (!row) {
+      return;
+    }
+    const top = row.offsetTop;
+    const bottom = top + row.offsetHeight;
+    if (top < dom.scrollTop) {
+      dom.scrollTop = top;
+    } else if (bottom > dom.scrollTop + dom.clientHeight) {
+      dom.scrollTop = Math.min(top, bottom - dom.clientHeight);
+    }
+  };
+
   let rendered = '';
   const render = () => {
     const s = view.state.field(sigHelpField);
@@ -78,9 +92,10 @@ const createTooltip = (view: EditorView): TooltipView => {
       compact: true,
       onSelectSignature: ix => view.dispatch({ effects: selectSignature.of(ix) }),
     });
+    revealActive();
   };
   render();
-  return { dom, update: render };
+  return { dom, update: render, mount: revealActive };
 };
 
 export const sigHelpField = StateField.define<SigHelpState>({
