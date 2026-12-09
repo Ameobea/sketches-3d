@@ -26,17 +26,21 @@ pub(crate) fn mesh_append_base(m: &MeshHandle) -> (LinkedMesh<()>, Mat4, Mat4) {
   }
 }
 
-/// After moving or adding vertices of `src` to get `mesh`: drops cached displacement normals and
-/// rebuilds a complete authored shading-normal set if `src` had one (the renderer would otherwise
-/// use it verbatim).
+pub(crate) fn has_full_shading_normals(m: &LinkedMesh<()>) -> bool {
+  !m.shading_normals.is_empty() && m.shading_normals.len() == m.vertices.len()
+}
+
+/// After moving or adding vertices of a source mesh to get `mesh`: drops cached displacement
+/// normals and rebuilds a complete authored shading-normal set if the source had one (the
+/// renderer would otherwise use it verbatim).
 pub(crate) fn refresh_stale_normals(
-  src: &LinkedMesh<()>,
+  src_had_full_normals: bool,
   mesh: &mut LinkedMesh<()>,
   ctx: &crate::EvalCtx,
 ) {
   mesh.displacement_normals.clear();
   mesh.edge_displacement_normals.clear();
-  if !src.shading_normals.is_empty() && src.shading_normals.len() == src.vertices.len() {
+  if src_had_full_normals {
     mesh.recompute_shading_normals_preserving_seams(
       ctx.read_sharp_angle_threshold_degrees().to_radians(),
     );

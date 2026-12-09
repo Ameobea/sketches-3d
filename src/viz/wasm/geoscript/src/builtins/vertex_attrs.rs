@@ -17,8 +17,9 @@ use crate::{
     surface_chart::PathIndex,
   },
   seq::EagerSeq,
+  take_mesh_data,
   vertex_cb::{attr_value, VertexCb, IX_KEY},
-  ArgRef, ErrorStack, EvalCtx, ManifoldHandle, MeshHandle, Sym, Value, Vec2,
+  ArgRef, ErrorStack, EvalCtx, ManifoldHandle, MeshHandle, MeshShell, Sym, Value, Vec2,
 };
 
 // `position`/`normal` are three.js's own geometry attributes; the rest are bag keys.
@@ -149,16 +150,17 @@ pub(crate) fn refine_kwargs(
 pub(crate) fn set_attr_impl(
   ctx: &EvalCtx,
   arg_refs: &[ArgRef],
-  args: &[Value],
+  args: &mut [Value],
   kwargs: &FxHashMap<Sym, Value>,
 ) -> Result<Value, ErrorStack> {
-  let name = attr_name(arg_refs[0].resolve(args, kwargs).as_str().unwrap())?;
+  let name = attr_name(arg_refs[0].resolve(args, kwargs).as_str().unwrap())?.to_owned();
+  let name = name.as_str();
   if RESERVED.contains(&name) {
     return Err(ErrorStack::new(format!(
       "`{name}` is reserved and can't be used as an attribute name"
     )));
   }
-  let value = arg_refs[1].resolve(args, kwargs);
+  let value = arg_refs[1].resolve(args, kwargs).clone();
   let mesh = arg_refs[2].resolve(args, kwargs).as_mesh().unwrap();
   let spatial = match arg_refs[3].resolve(args, kwargs) {
     Value::Nil => None,
@@ -181,7 +183,9 @@ pub(crate) fn set_attr_impl(
     arg_refs[6].resolve(args, kwargs),
   )?;
 
-  let mut out = (*mesh.mesh).clone();
+  let shell = MeshShell::of(mesh);
+  let transform = mesh.transform;
+  let mut out = take_mesh_data(&arg_refs[2], args, kwargs);
   let mut keys: Vec<VertexKey> = out.vertices.keys().collect();
   let mut vals: Vec<[f32; 4]> = Vec::with_capacity(keys.len());
   let arity: Cell<Option<Arity>> = Cell::new(None);
@@ -204,7 +208,7 @@ pub(crate) fn set_attr_impl(
     Ok(lanes(&v))
   };
 
-  match value {
+  match &value {
     Value::Callable(cb) => {
       let cb = VertexCb::new(ctx, "set_attr", cb, &["pos", "normal"], &out)?;
       if refine.is_some() && cb.reads_vertex_data() {
@@ -235,20 +239,13 @@ pub(crate) fn set_attr_impl(
       if let Some(r) = &refine {
         let mut by_key: FxHashMap<VertexKey, [f32; 4]> =
           keys.iter().copied().zip(vals.iter().copied()).collect();
-        refine_field(
-          &mut out,
-          &mesh.transform,
-          &mut by_key,
-          r,
-          None,
-          |m, p, site| {
-            let n = site.normal(m);
-            let v = cb
-              .invoke_fixed(ctx, &[Value::Vec3(p), Value::Vec3(n)])
-              .map_err(|err| err.wrap("error calling `set_attr` callback"))?;
-            check(v)
-          },
-        )?;
+        refine_field(&mut out, &transform, &mut by_key, r, None, |m, p, site| {
+          let n = site.normal(m);
+          let v = cb
+            .invoke_fixed(ctx, &[Value::Vec3(p), Value::Vec3(n)])
+            .map_err(|err| err.wrap("error calling `set_attr` callback"))?;
+          check(v)
+        })?;
         keys = out.vertices.keys().collect();
         vals = keys.iter().map(|k| by_key[k]).collect();
       }
@@ -295,19 +292,21 @@ pub(crate) fn set_attr_impl(
     ch.set(*k, v);
   }
   out.vertex_channels.insert(name.to_owned(), ch);
-  Ok(with_mesh(mesh, out))
+  Ok(shell.wrap_same_surface(out))
 }
 
 pub(crate) fn transfer_attrs_impl(
   arg_refs: &[ArgRef],
-  args: &[Value],
+  args: &mut [Value],
   kwargs: &FxHashMap<Sym, Value>,
 ) -> Result<Value, ErrorStack> {
-  let src = arg_refs[0].resolve(args, kwargs).as_mesh().unwrap();
-  let dst = arg_refs[1].resolve(args, kwargs).as_mesh().unwrap();
-  let mut out = (*dst.mesh).clone();
-  crate::mesh_ops::mesh_ops::transfer_attrs_into(src, &mut out, &dst.transform)?;
-  Ok(with_mesh(dst, out))
+  let Value::Mesh(src) = arg_refs[0].resolve(args, kwargs).clone() else {
+    unreachable!()
+  };
+  let shell = MeshShell::of(arg_refs[1].resolve(args, kwargs).as_mesh().unwrap());
+  let mut out = take_mesh_data(&arg_refs[1], args, kwargs);
+  crate::mesh_ops::mesh_ops::transfer_attrs_into(&src, &mut out, &shell.transform)?;
+  Ok(shell.wrap_same_surface(out))
 }
 
 pub(crate) fn attr_impl(
@@ -349,19 +348,25 @@ pub(crate) fn attrs_impl(
 
 pub(crate) fn drop_attr_impl(
   arg_refs: &[ArgRef],
-  args: &[Value],
+  args: &mut [Value],
   kwargs: &FxHashMap<Sym, Value>,
 ) -> Result<Value, ErrorStack> {
-  let name = arg_refs[0].resolve(args, kwargs).as_str().unwrap();
+  let name = arg_refs[0]
+    .resolve(args, kwargs)
+    .as_str()
+    .unwrap()
+    .to_owned();
   let mesh = arg_refs[1].resolve(args, kwargs).as_mesh().unwrap();
-  let mut out = (*mesh.mesh).clone();
-  if out.vertex_channels.remove(name).is_none() {
+  if !mesh.mesh.vertex_channels.contains_key(&name) {
     return Err(ErrorStack::new(format!(
       "Mesh has no attribute `{name}` to drop; available: {}",
-      available(&out)
+      available(&mesh.mesh)
     )));
   }
-  Ok(with_mesh(mesh, out))
+  let shell = MeshShell::of(mesh);
+  let mut out = take_mesh_data(&arg_refs[1], args, kwargs);
+  out.vertex_channels.remove(&name);
+  Ok(shell.wrap_same_surface(out))
 }
 
 pub(crate) fn faces_impl(
@@ -389,10 +394,15 @@ pub(crate) fn faces_impl(
 
 pub(crate) fn smooth_attr_impl(
   arg_refs: &[ArgRef],
-  args: &[Value],
+  args: &mut [Value],
   kwargs: &FxHashMap<Sym, Value>,
 ) -> Result<Value, ErrorStack> {
-  let name = arg_refs[0].resolve(args, kwargs).as_str().unwrap();
+  let name = arg_refs[0]
+    .resolve(args, kwargs)
+    .as_str()
+    .unwrap()
+    .to_owned();
+  let name = name.as_str();
   let mesh = arg_refs[1].resolve(args, kwargs).as_mesh().unwrap();
   let iterations = arg_refs[2].resolve(args, kwargs).as_int().unwrap().max(0) as usize;
   let lambda = arg_refs[3].resolve(args, kwargs).as_float().unwrap();
@@ -407,8 +417,9 @@ pub(crate) fn smooth_attr_impl(
   };
   let pin = match arg_refs[5].resolve(args, kwargs) {
     Value::Nil => None,
-    v => Some(v.as_str().unwrap()),
+    v => Some(v.as_str().unwrap().to_owned()),
   };
+  let pin = pin.as_deref();
   for attr in [Some(name), pin].into_iter().flatten() {
     if !mesh.mesh.vertex_channels.contains_key(attr) {
       return Err(ErrorStack::new(format!(
@@ -417,9 +428,10 @@ pub(crate) fn smooth_attr_impl(
       )));
     }
   }
-  let mut out = (*mesh.mesh).clone();
+  let shell = MeshShell::of(mesh);
+  let mut out = take_mesh_data(&arg_refs[1], args, kwargs);
   out.smooth_channel(name, iterations, lambda, weights, pin);
-  Ok(with_mesh(mesh, out))
+  Ok(shell.wrap_same_surface(out))
 }
 
 pub(crate) fn bake_ao_impl(

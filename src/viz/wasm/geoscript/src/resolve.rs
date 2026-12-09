@@ -301,7 +301,8 @@ impl Resolver {
         self.cur().blocks[0].insert(name, slot);
       });
     }
-    for stmt in &mut Rc::make_mut(body).0 {
+    let body = &mut Rc::make_mut(body).0;
+    for stmt in body.iter_mut() {
       self.walk_statement(stmt);
     }
 
@@ -312,6 +313,7 @@ impl Resolver {
       }
       return None;
     }
+    crate::liveness::mark_last_uses(body, cctx.next_slot as u16);
     Some(ResolvedBody {
       id: crate::ast::next_resolved_body_id(),
       n_slots: cctx.next_slot as u16,
@@ -364,6 +366,7 @@ pub(crate) fn resolve_global(name: &str) -> Option<Value> {
     fn_entry_ix,
     fn_impl: resolve_builtin_impl(canonical),
     pre_resolved_signature: None,
+    sig_cache: Default::default(),
   })))
 }
 

@@ -1104,7 +1104,7 @@ impl<'a> Compiler<'a> {
   fn expr_is_uniform(&self, expr: &Expr) -> bool {
     match expr {
       Expr::Ident { res, .. } => match res {
-        VarRes::Local(slot) => !self.slot_is_abstract(*slot),
+        VarRes::Local(slot) | VarRes::Move(slot) => !self.slot_is_abstract(*slot),
         _ => true,
       },
       Expr::Literal { .. } => true,
@@ -1123,7 +1123,7 @@ impl<'a> Compiler<'a> {
       }
       Expr::Call { call, .. } => {
         let target_uniform = match call.target_res {
-          VarRes::Local(slot) => !self.slot_is_abstract(slot),
+          VarRes::Local(slot) | VarRes::Move(slot) => !self.slot_is_abstract(slot),
           _ => true,
         };
         target_uniform
@@ -1169,6 +1169,7 @@ impl<'a> Compiler<'a> {
       slots: &cur.mirror,
       captures: &cur.captures,
       self_ref: &cur.self_ref,
+      moves: false,
     };
     self.ctx.eval_expr_env(expr, &frame).map_err(CErr::Err)
   }
@@ -1199,7 +1200,7 @@ impl<'a> Compiler<'a> {
     let loc = expr.loc();
     match expr {
       Expr::Ident { res, .. } => match res {
-        VarRes::Local(slot) => match &self.cur().slot_abs[*slot as usize] {
+        VarRes::Local(slot) | VarRes::Move(slot) => match &self.cur().slot_abs[*slot as usize] {
           SlotState::Varying(vv) => Ok(AbsVal::V(vv.clone())),
           SlotState::Seq(s) => Ok(AbsVal::Seq(s.clone())),
           SlotState::Lit(_) => bail(
@@ -1482,7 +1483,7 @@ impl<'a> Compiler<'a> {
           let uix = self.push_uni(UniSrc::Capture(ix), val, None, None);
           (c, Some(uix))
         }
-        VarRes::Local(slot) => {
+        VarRes::Local(slot) | VarRes::Move(slot) => {
           if let SlotState::Lit(lit) = &self.cur().slot_abs[slot as usize] {
             let lit = Rc::clone(lit);
             return self.inline_literal(&lit, args, kwargs, loc);
@@ -2486,7 +2487,7 @@ impl<'a> Compiler<'a> {
       FunctionCallTarget::Literal(c) => return Some(Rc::clone(c)),
       FunctionCallTarget::Name(_) => match call.target_res {
         VarRes::Capture(ix) => self.cur().captures[ix as usize].clone(),
-        VarRes::Local(slot) if !self.slot_is_abstract(slot) => {
+        VarRes::Local(slot) | VarRes::Move(slot) if !self.slot_is_abstract(slot) => {
           self.cur().mirror.borrow()[slot as usize].clone()
         }
         _ => return None,
@@ -2521,7 +2522,7 @@ impl<'a> Compiler<'a> {
     match e {
       Expr::Closure { .. } => Ok(Cb::Lit(Rc::new(e.clone()))),
       Expr::Ident {
-        res: VarRes::Local(slot),
+        res: VarRes::Local(slot) | VarRes::Move(slot),
         ..
       } if matches!(self.cur().slot_abs[*slot as usize], SlotState::Lit(_)) => {
         let SlotState::Lit(lit) = &self.cur().slot_abs[*slot as usize] else {
@@ -3109,7 +3110,7 @@ struct Renamer<'a> {
 impl Renamer<'_> {
   fn res(&self, r: VarRes, loc: SourceLoc) -> Result<VarRes, CErr> {
     Ok(match r {
-      VarRes::Local(s) => VarRes::Local(self.base + s),
+      VarRes::Local(s) | VarRes::Move(s) => VarRes::Local(self.base + s),
       VarRes::Capture(ix) => self.caps[ix as usize],
       VarRes::SelfRef => return bail("recursive closure literal", loc),
       VarRes::Unresolved => VarRes::Unresolved,
@@ -3393,7 +3394,7 @@ fn prefilter(closure: &Closure, xy_from: Option<usize>) -> Result<(), CErr> {
       }
       match e {
         Expr::Ident {
-          res: VarRes::Local(slot),
+          res: VarRes::Local(slot) | VarRes::Move(slot),
           loc,
           ..
         } if xy_slots.contains(slot) => {
@@ -3609,6 +3610,7 @@ fn eval_uniforms_inner(
           slots: &mirrors[fi],
           captures: &captures,
           self_ref: &self_ref,
+          moves: false,
         };
         match ctx.eval_expr_env(expr, &frame) {
           Ok(v) => v,
@@ -4595,7 +4597,7 @@ pub(crate) fn param_slot_referenced(closure: &Closure, slot: usize) -> bool {
   for stmt in &closure.body.0 {
     walk_stmt_shallow(stmt, &mut |e: &Expr| match e {
       Expr::Ident {
-        res: VarRes::Local(s),
+        res: VarRes::Local(s) | VarRes::Move(s),
         ..
       } if *s as usize == slot => referenced = true,
       Expr::Closure {

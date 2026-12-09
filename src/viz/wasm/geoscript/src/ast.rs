@@ -863,6 +863,8 @@ pub enum VarRes {
   Unresolved,
   /// Slot in the invocation frame (params + locals).
   Local(u16),
+  /// `Local` at its last use on this path: evaluation takes the value out of the slot.
+  Move(u16),
   /// Index into the closure's capture array.
   Capture(u16),
   /// The closure itself (recursive reference via its binding name).
@@ -1066,7 +1068,7 @@ impl BinOp {
         };
         if let Some(callable) = callee {
           return ctx
-            .invoke_callable(callable, &[lhs], EMPTY_KWARGS)
+            .invoke_callable_owned(callable, &mut [lhs], EMPTY_KWARGS)
             .map_err(|err| err.wrap("Error invoking callable in pipeline"));
         }
       }

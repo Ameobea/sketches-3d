@@ -73,6 +73,7 @@ pub mod dmath;
 mod fit;
 mod guards;
 pub mod lights;
+mod liveness;
 pub mod material_schema;
 pub mod materials;
 pub mod mesh_ops;
@@ -432,6 +433,55 @@ pub struct PreResolvedSignature {
   def_ix: usize,
 }
 
+type SigKey = u128;
+
+/// Monomorphic inline cache for builtin calls whose signature couldn't be resolved statically,
+/// keyed by arg types: the last full binding, and the last arg shape known to bind partially.
+#[derive(Default)]
+pub struct SigCache {
+  full: RefCell<Option<Rc<(SigKey, PreResolvedSignature)>>>,
+  partial: Cell<Option<SigKey>>,
+}
+
+impl SigCache {
+  /// Low half: arg count in 4 bits, then each positional's type-flag index in 5 bits. High half:
+  /// up to two `sym << 5 | type` kwarg entries, sorted. Calls outside that shape aren't cached,
+  /// nor are path/sdf args, which can bind through value-dependent shims.
+  fn key(args: &[Value], kwargs: &FxHashMap<Sym, Value>) -> Option<SigKey> {
+    let fn_like = |v: &Value| matches!(v, Value::Path(_) | Value::Sdf2d(_));
+    if args.len() > 12 || kwargs.len() > 2 {
+      return None;
+    }
+    let mut pos = args.len() as u64;
+    for (i, arg) in args.iter().enumerate() {
+      if fn_like(arg) {
+        return None;
+      }
+      pos |= (arg.type_flag_ix() as u64) << (4 + 5 * i);
+    }
+    if kwargs.is_empty() {
+      return Some(pos as u128);
+    }
+    let mut kw = [0u64; 2];
+    for (slot, (k, v)) in kw.iter_mut().zip(kwargs) {
+      if fn_like(v) || k.0 >= 1 << 26 {
+        return None;
+      }
+      *slot = ((k.0 as u64) << 5 | v.type_flag_ix() as u64) + 1;
+    }
+    let (lo, hi) = (kw[0].min(kw[1]), kw[0].max(kw[1]));
+    Some((pos as u128) | ((lo << 32 | hi) as u128) << 64)
+  }
+
+  fn get(&self, key: SigKey) -> Option<Rc<(SigKey, PreResolvedSignature)>> {
+    self.full.borrow().as_ref().filter(|e| e.0 == key).cloned()
+  }
+
+  fn is_partial(&self, key: SigKey) -> bool {
+    self.partial.get() == Some(key)
+  }
+}
+
 pub trait DynamicCallable {
   fn as_any(&self) -> &dyn Any;
 
@@ -461,8 +511,7 @@ pub trait DynamicCallable {
   }
 }
 
-type BuiltinImpl =
-  fn(usize, &[ArgRef], &[Value], &FxHashMap<Sym, Value>, &EvalCtx) -> Result<Value, ErrorStack>;
+type BuiltinImpl = builtins::fn_defs::BuiltinFnImpl;
 
 pub enum Callable {
   Builtin {
@@ -470,6 +519,7 @@ pub enum Callable {
     fn_impl: BuiltinImpl,
     /// This will be set in the case that a single signature can be resolved in advance
     pre_resolved_signature: Option<PreResolvedSignature>,
+    sig_cache: SigCache,
   },
   PartiallyAppliedFn(PartiallyAppliedFn),
   Closure(Closure),
@@ -607,8 +657,8 @@ impl Callable {
     match self {
       Callable::Builtin {
         fn_entry_ix,
-        fn_impl: _,
         pre_resolved_signature,
+        ..
       } => match pre_resolved_signature {
         Some(sig) => {
           let fn_signature_defs = &fn_sigs().entries[*fn_entry_ix].1.signatures;
@@ -795,6 +845,72 @@ impl MeshHandle {
       material: self.material.clone(),
     }
   }
+}
+
+/// The handle fields an edited copy of a mesh inherits, captured so the source can then be
+/// given up to `take_mesh_data`.
+pub(crate) struct MeshShell {
+  pub transform: Matrix4<f32>,
+  pub material: Option<Rc<Material>>,
+  aabb: Option<Aabb>,
+  bvh: Option<Rc<TriBvh>>,
+  n_verts: usize,
+}
+
+impl MeshShell {
+  pub(crate) fn of(src: &MeshHandle) -> Self {
+    MeshShell {
+      transform: src.transform,
+      material: src.material.clone(),
+      aabb: *src.aabb.borrow(),
+      bvh: src.bvh.borrow().clone(),
+      n_verts: src.mesh.vertices.len(),
+    }
+  }
+
+  /// `mesh` under the source's transform + material, keeping the AABB (the surface is
+  /// unchanged) and, while the vertex set is, the BVH.
+  pub(crate) fn wrap_same_surface(self, mesh: LinkedMesh<()>) -> Value {
+    let same_topology = mesh.vertices.len() == self.n_verts;
+    Value::Mesh(Rc::new(MeshHandle {
+      mesh: Rc::new(mesh),
+      transform: self.transform,
+      manifold_handle: Rc::new(ManifoldHandle::new_empty()),
+      aabb: RefCell::new(self.aabb),
+      bvh: RefCell::new(self.bvh.filter(|_| same_topology)),
+      material: self.material,
+    }))
+  }
+
+  pub(crate) fn wrap(self, mesh: LinkedMesh<()>) -> Value {
+    Value::Mesh(Rc::new(MeshHandle::new_with(
+      Rc::new(mesh),
+      self.transform,
+      self.material,
+    )))
+  }
+}
+
+#[cfg(test)]
+thread_local!(pub(crate) static MESH_DATA_TAKES: Cell<usize> = const { Cell::new(0) });
+
+/// Data of a mesh arg for an op that edits a copy of it: moved out — leaving the arg's handle
+/// empty — when the arg is positional and holds the only reference, cloned otherwise.
+pub(crate) fn take_mesh_data(
+  arg_ref: &ArgRef,
+  args: &mut [Value],
+  kwargs: &FxHashMap<Sym, Value>,
+) -> LinkedMesh<()> {
+  if let ArgRef::Positional(ix) = arg_ref {
+    if let Value::Mesh(handle) = &mut args[*ix] {
+      if let Some(handle) = Rc::get_mut(handle) {
+        #[cfg(test)]
+        MESH_DATA_TAKES.set(MESH_DATA_TAKES.get() + 1);
+        return std::mem::take(Rc::make_mut(&mut handle.mesh));
+      }
+    }
+  }
+  (*arg_ref.resolve(args, kwargs).as_mesh().unwrap().mesh).clone()
 }
 
 impl Debug for MeshHandle {
@@ -1381,6 +1497,92 @@ impl Value {
   }
 }
 
+/// Same-typed scalar arithmetic and comparisons, bypassing def dispatch; must agree exactly with
+/// `BinOp::apply` (checked by `test_numeric_binop_fast_matches_apply`).
+#[inline(always)]
+fn numeric_binop_fast(op: BinOp, lhs: &Value, rhs: &Value) -> Option<Value> {
+  Some(match (lhs, rhs) {
+    (Value::Int(a), Value::Int(b)) => {
+      let (a, b) = (*a, *b);
+      match op {
+        BinOp::Add => Value::Int(a + b),
+        BinOp::Sub => Value::Int(a - b),
+        BinOp::Mul => Value::Int(a * b),
+        BinOp::Div => Value::Float(a as f32 / b as f32),
+        BinOp::Mod if b != 0 => Value::Int(a % b),
+        BinOp::Gt => Value::Bool(a > b),
+        BinOp::Lt => Value::Bool(a < b),
+        BinOp::Gte => Value::Bool(a >= b),
+        BinOp::Lte => Value::Bool(a <= b),
+        BinOp::Eq => Value::Bool(a == b),
+        BinOp::Neq => Value::Bool(a != b),
+        _ => return None,
+      }
+    }
+    (Value::Float(a), Value::Float(b)) => {
+      let (a, b) = (*a, *b);
+      match op {
+        BinOp::Add => Value::Float(a + b),
+        BinOp::Sub => Value::Float(a - b),
+        BinOp::Mul => Value::Float(a * b),
+        BinOp::Div => Value::Float(a / b),
+        BinOp::Mod => Value::Float(a % b),
+        BinOp::Gt => Value::Bool(a > b),
+        BinOp::Lt => Value::Bool(a < b),
+        BinOp::Gte => Value::Bool(a >= b),
+        BinOp::Lte => Value::Bool(a <= b),
+        BinOp::Eq => Value::Bool(a == b),
+        BinOp::Neq => Value::Bool(a != b),
+        _ => return None,
+      }
+    }
+    _ => return None,
+  })
+}
+
+#[test]
+fn test_numeric_binop_fast_matches_apply() {
+  ast::maybe_init_op_def_shorthands();
+  let ctx = EvalCtx::default();
+  let ints = [-7i64, -1, 0, 1, 3, 1 << 20];
+  let floats = [-2.5f32, -0., 0., 1., 3.25, f32::NAN, f32::INFINITY];
+  let vals: Vec<(Value, Value)> = ints
+    .iter()
+    .flat_map(|&a| ints.iter().map(move |&b| (Value::Int(a), Value::Int(b))))
+    .chain(floats.iter().flat_map(|&a| {
+      floats
+        .iter()
+        .map(move |&b| (Value::Float(a), Value::Float(b)))
+    }))
+    .collect();
+  let ops = [
+    BinOp::Add,
+    BinOp::Sub,
+    BinOp::Mul,
+    BinOp::Div,
+    BinOp::Mod,
+    BinOp::Gt,
+    BinOp::Lt,
+    BinOp::Gte,
+    BinOp::Lte,
+    BinOp::Eq,
+    BinOp::Neq,
+  ];
+  for op in ops {
+    for (a, b) in &vals {
+      let Some(fast) = numeric_binop_fast(op, a, b) else {
+        continue;
+      };
+      let slow = op.apply(&ctx, a.clone(), b.clone(), None).unwrap();
+      assert_eq!(
+        format!("{fast:?}"),
+        format!("{slow:?}"),
+        "{op:?} {a:?} {b:?}"
+      );
+    }
+  }
+}
+
 /// First signature def whose two positional arg types accept the given single-bit type flags,
 /// mirroring `get_binop_def_ix`'s first-match-wins resolution.
 pub(crate) fn resolve_def_ix_for_flag_pair(
@@ -1456,6 +1658,12 @@ fn clone_value_slow(val: &Value) -> Value {
     Value::Path(p) => Value::Path(Rc::clone(p)),
     Value::Sampler(s) => Value::Sampler(Rc::clone(s)),
     Value::Sdf2d(s) => Value::Sdf2d(Rc::clone(s)),
+  }
+}
+
+impl Default for Value {
+  fn default() -> Self {
+    Value::Nil
   }
 }
 
@@ -2698,6 +2906,61 @@ pub(crate) struct FrameEnv<'a> {
   slots: &'a RefCell<Vec<Value>>,
   captures: &'a [Value],
   self_ref: &'a Rc<Callable>,
+  /// Whether `VarRes::Move` reads may take from `slots`; off for evaluators that run a body's
+  /// expressions out of order or repeatedly against one frame.
+  moves: bool,
+}
+
+pub(crate) enum Args<'a> {
+  Ref(&'a [Value]),
+  Owned(&'a mut [Value]),
+}
+
+impl Args<'_> {
+  fn view(&self) -> &[Value] {
+    match self {
+      Args::Ref(args) => args,
+      Args::Owned(args) => args,
+    }
+  }
+
+  fn take(&mut self, ix: usize) -> Value {
+    match self {
+      Args::Ref(args) => args[ix].clone(),
+      Args::Owned(args) => std::mem::take(&mut args[ix]),
+    }
+  }
+}
+
+/// (every required param is supplied, some param is supplied): a call binding some but not all
+/// required params partially applies.
+fn closure_binding(
+  closure: &Closure,
+  n_args: usize,
+  kwargs: &FxHashMap<Sym, Value>,
+) -> (bool, bool) {
+  if kwargs.is_empty() {
+    let full = closure
+      .params
+      .iter()
+      .skip(n_args)
+      .all(|p| p.default_val.is_some());
+    return (full, n_args > 0 && !closure.params.is_empty());
+  }
+  let mut binder = ArgumentBinder::new(n_args, |name| kwargs.get(&name).map(|_| ()));
+  let (mut full, mut any) = (true, false);
+  for param in closure.params.iter() {
+    let name = match param.ident {
+      DestructurePattern::Ident(name, _) => Some(name),
+      _ => None,
+    };
+    match binder.next(name, param.default_val.is_some()) {
+      ArgumentSource::Missing => full = false,
+      ArgumentSource::Default => {}
+      _ => any = true,
+    }
+  }
+  (full, any)
 }
 
 /// Handle to an interned symbol.
@@ -3248,6 +3511,7 @@ impl EvalCtx {
     Ok(Value::Float(sdf.eval(*p)))
   }
 
+  #[inline(never)]
   fn eval_fn_call(&self, env: &FrameEnv, call: &FunctionCall) -> Result<Value, ErrorStack> {
     let mut args_opt = None;
     if !call.args.is_empty() {
@@ -3281,30 +3545,33 @@ impl EvalCtx {
       kwargs_opt = Some(kwargs);
     }
 
-    let do_call =
-      |callable: &Rc<Callable>, args: Option<Vec<Value>>, kwargs: Option<FxHashMap<Sym, Value>>| {
-        let ret = self
-          .invoke_callable(
-            callable,
-            args.as_ref().unwrap_or(EMPTY_ARGS),
-            kwargs.as_ref().unwrap_or(EMPTY_KWARGS),
-          )
-          .map_err(|err| err.wrap("Error invoking callable"));
+    let do_call = |callable: &Rc<Callable>,
+                   mut args: Option<Vec<Value>>,
+                   kwargs: Option<FxHashMap<Sym, Value>>| {
+      let ret = self
+        .invoke_callable_owned(
+          callable,
+          args.as_deref_mut().unwrap_or_default(),
+          kwargs.as_ref().unwrap_or(EMPTY_KWARGS),
+        )
+        .map_err(|err| err.wrap("Error invoking callable"));
 
-        if let Some(args) = args {
-          self.restore_args_scratch(args);
-        }
-        if let Some(kwargs) = kwargs {
-          self.restore_kwargs_scratch(kwargs);
-        }
+      if let Some(args) = args {
+        self.restore_args_scratch(args);
+      }
+      if let Some(kwargs) = kwargs {
+        self.restore_kwargs_scratch(kwargs);
+      }
 
-        ret
-      };
+      ret
+    };
 
     match &call.target {
       FunctionCallTarget::Name(name) => {
         let resolved_target = match call.target_res {
-          VarRes::Local(slot) => Some(env.slots.borrow()[slot as usize].clone()),
+          VarRes::Local(slot) | VarRes::Move(slot) => {
+            Some(env.slots.borrow()[slot as usize].clone())
+          }
           VarRes::Capture(ix) => Some(env.captures[ix as usize].clone()),
           VarRes::SelfRef => Some(Value::Callable(Rc::clone(env.self_ref))),
           VarRes::Unresolved => None,
@@ -3364,66 +3631,189 @@ impl EvalCtx {
     self.eval_expr_unverified(expr, env)
   }
 
+  /// Hot leaf arms stay inline; everything else is outlined so this frame stays small, which
+  /// keeps the prologue/epilogue of the most frequently entered function cheap.
   fn eval_expr_unverified(&self, expr: &Expr, env: &FrameEnv) -> Result<Value, ErrorStack> {
     match expr {
+      Expr::Literal { value, .. } => Ok(value.clone()),
+      Expr::Ident {
+        res: VarRes::Local(slot),
+        ..
+      } => Ok(env.slots.borrow()[*slot as usize].clone()),
+      Expr::Ident {
+        res: VarRes::Move(slot),
+        ..
+      } => {
+        let slot = &mut env.slots.borrow_mut()[*slot as usize];
+        Ok(if env.moves {
+          std::mem::take(slot)
+        } else {
+          slot.clone()
+        })
+      }
+      Expr::Ident {
+        res: VarRes::Capture(ix),
+        ..
+      } => Ok(env.captures[*ix as usize].clone()),
       Expr::Call { call, .. } => self
         .eval_fn_call(env, call)
         .map_err(|err| self.locate_err(err, expr.loc())),
-      Expr::BinOp {
-        op,
-        lhs,
-        rhs,
-        pre_resolved_def_ix,
-        ..
-      } => {
-        let lhs = self.eval_expr_env(lhs, env)?;
+      Expr::BinOp { .. } => self.eval_binop(expr, env),
+      Expr::Conditional { .. } => self.eval_conditional(expr, env),
+      _ => self.eval_expr_cold(expr, env),
+    }
+  }
 
-        // `??` short-circuits: non-nil lhs is returned without evaluating rhs
-        if matches!(op, BinOp::Nullish) {
-          if !matches!(lhs, Value::Nil) {
-            return Ok(lhs);
-          }
-          return self.eval_expr_env(rhs, env);
-        }
-
-        // special-case short-circuiting for boolean ops
-        if matches!(op, BinOp::And | BinOp::Or) {
-          let lhs_bool = match lhs.as_bool() {
-            Some(b) => b,
-            None => {
-              return Err(self.locate_err(
-                ErrorStack::new(format!(
-                  "Left-hand side of `{op:?}` must be a boolean, found: {lhs:?}"
-                )),
-                expr.loc(),
-              ))
+  #[inline(never)]
+  fn eval_binop(&self, expr: &Expr, env: &FrameEnv) -> Result<Value, ErrorStack> {
+    let Expr::BinOp {
+      op,
+      lhs,
+      rhs,
+      pre_resolved_def_ix,
+      ..
+    } = expr
+    else {
+      unreachable!()
+    };
+    if let (BinOp::Pipeline, Expr::Call { call, .. }) = (op, &**rhs) {
+      let target = match (&call.target, call.target_res) {
+        (FunctionCallTarget::Literal(callable), _) => Some(Rc::clone(callable)),
+        (_, VarRes::Local(slot)) => env.slots.borrow()[slot as usize].as_callable().cloned(),
+        (_, VarRes::Capture(ix)) => env.captures[ix as usize].as_callable().cloned(),
+        _ => None,
+      };
+      if let Some(callable) = target.filter(|c| {
+        matches!(
+          &**c,
+          Callable::Closure(_)
+            | Callable::Builtin {
+              pre_resolved_signature: None,
+              ..
             }
-          };
-
-          match op {
-            BinOp::And => {
-              if !lhs_bool {
-                return Ok(Value::Bool(false));
-              }
-            }
-            BinOp::Or => {
-              if lhs_bool {
-                return Ok(Value::Bool(true));
-              }
-            }
-            _ => unreachable!(),
-          }
-        }
-
-        let rhs = self.eval_expr_env(rhs, env)?;
-        op.apply(self, lhs, rhs, *pre_resolved_def_ix)
-          .map_err(|err| {
-            self.locate_err(
-              err.wrap(format!("Error applying binary operator `{op:?}`")),
-              expr.loc(),
-            )
-          })
+        )
+      }) {
+        return self.eval_call_pipeline(expr, call, &callable, env);
       }
+    }
+    let lhs = self.eval_expr_env(lhs, env)?;
+
+    // `??` short-circuits: non-nil lhs is returned without evaluating rhs
+    if matches!(op, BinOp::Nullish) {
+      if !matches!(lhs, Value::Nil) {
+        return Ok(lhs);
+      }
+      return self.eval_expr_env(rhs, env);
+    }
+
+    // special-case short-circuiting for boolean ops
+    if matches!(op, BinOp::And | BinOp::Or) {
+      let lhs_bool = match lhs.as_bool() {
+        Some(b) => b,
+        None => {
+          return Err(self.locate_err(
+            ErrorStack::new(format!(
+              "Left-hand side of `{op:?}` must be a boolean, found: {lhs:?}"
+            )),
+            expr.loc(),
+          ))
+        }
+      };
+
+      match op {
+        BinOp::And => {
+          if !lhs_bool {
+            return Ok(Value::Bool(false));
+          }
+        }
+        BinOp::Or => {
+          if lhs_bool {
+            return Ok(Value::Bool(true));
+          }
+        }
+        _ => unreachable!(),
+      }
+    }
+
+    let rhs = self.eval_expr_env(rhs, env)?;
+    if let Some(out) = numeric_binop_fast(*op, &lhs, &rhs) {
+      return Ok(out);
+    }
+    op.apply(self, lhs, rhs, *pre_resolved_def_ix)
+      .map_err(|err| {
+        self.locate_err(
+          err.wrap(format!("Error applying binary operator `{op:?}`")),
+          expr.loc(),
+        )
+      })
+  }
+
+  /// `lhs | f(args)` for a builtin or closure `f`: when `f(args)` binds only partially, calls
+  /// `f(args, lhs)` directly — exactly what invoking that partial application would do — instead
+  /// of materializing it. Errors are wrapped and located as on the general path.
+  #[inline(never)]
+  fn eval_call_pipeline(
+    &self,
+    expr: &Expr,
+    call: &FunctionCall,
+    callable: &Rc<Callable>,
+    env: &FrameEnv,
+  ) -> Result<Value, ErrorStack> {
+    let Expr::BinOp {
+      lhs,
+      rhs,
+      pre_resolved_def_ix,
+      ..
+    } = expr
+    else {
+      unreachable!()
+    };
+    let lhs = self.eval_expr_env(lhs, env)?;
+    let mut args = self.get_args_scratch();
+    let mut kwargs = self.get_kwargs_scratch();
+    let out = (|| {
+      let in_rhs = |err| self.locate_err(err, rhs.loc());
+      for arg in &call.args {
+        args.push(self.eval_expr_env(arg, env).map_err(in_rhs)?);
+      }
+      for (k, v) in &call.kwargs {
+        kwargs.insert(*k, self.eval_expr_env(v, env).map_err(in_rhs)?);
+      }
+      let partial = match &**callable {
+        Callable::Builtin { sig_cache, .. } => {
+          SigCache::key(&args, &kwargs).is_some_and(|key| sig_cache.is_partial(key))
+        }
+        Callable::Closure(closure) => {
+          closure_binding(closure, args.len(), &kwargs) == (false, true)
+        }
+        _ => unreachable!(),
+      };
+      let piped = if partial {
+        args.push(lhs);
+        self
+          .invoke_callable_owned(callable, &mut args, &kwargs)
+          .map_err(|err| err.wrap("Error invoking callable in pipeline"))
+      } else {
+        let rhs_val = self
+          .invoke_callable_owned(callable, &mut args, &kwargs)
+          .map_err(|err| in_rhs(err.wrap("Error invoking callable")))?;
+        BinOp::Pipeline.apply(self, lhs, rhs_val, *pre_resolved_def_ix)
+      };
+      piped.map_err(|err| {
+        self.locate_err(
+          err.wrap("Error applying binary operator `Pipeline`"),
+          expr.loc(),
+        )
+      })
+    })();
+    self.restore_args_scratch(args);
+    self.restore_kwargs_scratch(kwargs);
+    out
+  }
+
+  #[inline(never)]
+  fn eval_expr_cold(&self, expr: &Expr, env: &FrameEnv) -> Result<Value, ErrorStack> {
+    match expr {
       Expr::PrefixOp {
         op, expr: inner, ..
       } => {
@@ -3471,9 +3861,8 @@ impl EvalCtx {
       }
       Expr::Ident { name, res, .. } => {
         let val = match res {
-          VarRes::Local(slot) => env.slots.borrow()[*slot as usize].clone(),
-          VarRes::Capture(ix) => env.captures[*ix as usize].clone(),
           VarRes::SelfRef => Value::Callable(Rc::clone(env.self_ref)),
+          VarRes::Local(_) | VarRes::Move(_) | VarRes::Capture(_) => unreachable!(),
           VarRes::Unresolved => {
             return Err(self.locate_err(
               self.with_resolved_sym(*name, |name| {
@@ -3487,7 +3876,6 @@ impl EvalCtx {
         };
         Ok(val)
       }
-      Expr::Literal { value, .. } => Ok(value.clone()),
       Expr::ArrayLiteral {
         elements: elems, ..
       } => {
@@ -3580,47 +3968,56 @@ impl EvalCtx {
           .eval_field_access(&lhs, &field, field2.as_ref())
           .map_err(|err| self.locate_err(err, expr.loc()))
       }
-      Expr::Conditional {
-        cond,
-        then,
-        else_if_exprs,
-        else_expr,
-        ..
-      } => {
-        let cond = self.eval_expr_env(cond, env)?;
-        let Value::Bool(cond) = cond else {
-          return Err(self.locate_err(
-            ErrorStack::new(format!(
-              "Condition passed to if statement must be a boolean; found: {cond:?}"
-            )),
-            expr.loc(),
-          ));
-        };
-        if cond {
-          return self.eval_expr_env(then, env);
-        }
-        for (else_if_cond, else_if_body) in else_if_exprs {
-          let else_if_cond = self.eval_expr_env(else_if_cond, env)?;
-          let Value::Bool(else_if_cond) = else_if_cond else {
-            return Err(self.locate_err(
-              ErrorStack::new(format!(
-                "Condition passed to else-if statement must be a boolean; found: {else_if_cond:?}"
-              )),
-              expr.loc(),
-            ));
-          };
-          if else_if_cond {
-            return self.eval_expr_env(else_if_body, env);
-          }
-        }
-        if let Some(else_expr) = else_expr {
-          return self.eval_expr_env(else_expr, env);
-        }
-
-        Ok(Value::Nil)
-      }
       Expr::Block { statements, .. } => self.eval_statements(statements, env),
+      Expr::Literal { .. } | Expr::Call { .. } | Expr::BinOp { .. } | Expr::Conditional { .. } => {
+        unreachable!()
+      }
     }
+  }
+
+  #[inline(never)]
+  fn eval_conditional(&self, expr: &Expr, env: &FrameEnv) -> Result<Value, ErrorStack> {
+    let Expr::Conditional {
+      cond,
+      then,
+      else_if_exprs,
+      else_expr,
+      ..
+    } = expr
+    else {
+      unreachable!()
+    };
+    let cond = self.eval_expr_env(cond, env)?;
+    let Value::Bool(cond) = cond else {
+      return Err(self.locate_err(
+        ErrorStack::new(format!(
+          "Condition passed to if statement must be a boolean; found: {cond:?}"
+        )),
+        expr.loc(),
+      ));
+    };
+    if cond {
+      return self.eval_expr_env(then, env);
+    }
+    for (else_if_cond, else_if_body) in else_if_exprs {
+      let else_if_cond = self.eval_expr_env(else_if_cond, env)?;
+      let Value::Bool(else_if_cond) = else_if_cond else {
+        return Err(self.locate_err(
+          ErrorStack::new(format!(
+            "Condition passed to else-if statement must be a boolean; found: {else_if_cond:?}"
+          )),
+          expr.loc(),
+        ));
+      };
+      if else_if_cond {
+        return self.eval_expr_env(else_if_body, env);
+      }
+    }
+    if let Some(else_expr) = else_expr {
+      return self.eval_expr_env(else_expr, env);
+    }
+
+    Ok(Value::Nil)
   }
 
   #[inline]
@@ -3674,6 +4071,7 @@ impl EvalCtx {
       slots: &slots,
       captures,
       self_ref: &self_ref,
+      moves: true,
     };
     self.eval_statements(statements, &frame)
   }
@@ -3806,7 +4204,11 @@ impl EvalCtx {
         ))
       })?;
       acc = self
-        .invoke_callable(callable, &[acc, value, Value::Int(i as i64)], EMPTY_KWARGS)
+        .invoke_callable_owned(
+          callable,
+          &mut [acc, value, Value::Int(i as i64)],
+          EMPTY_KWARGS,
+        )
         .map_err(|err| err.wrap("Error invoking callable in fold"))?;
     }
 
@@ -3856,9 +4258,9 @@ impl EvalCtx {
         ))
       })?;
       acc = self
-        .invoke_callable(
+        .invoke_callable_owned(
           fn_value,
-          &[acc, value, Value::Int(i as i64 + 1)],
+          &mut [acc, value, Value::Int(i as i64 + 1)],
           EMPTY_KWARGS,
         )
         .map_err(|err| err.wrap("Error invoking callable in reduce"))?;
@@ -3954,12 +4356,14 @@ impl EvalCtx {
   }
 
   /// Closure invocation: params + locals live in a flat pooled slot array; no scopes are
-  /// allocated.
+  /// allocated. Owned positional args are moved into the frame rather than cloned; those only
+  /// arrive here once the call is known to bind fully, so the partial-application path never
+  /// sees a partly-moved arg list.
   fn invoke_closure_resolved(
     &self,
     callable: &Rc<Callable>,
     closure: &Closure,
-    args: &[Value],
+    mut args: Args,
     kwargs: &FxHashMap<Sym, Value>,
   ) -> Result<Value, ErrorStack> {
     let meta: &ResolvedBody = &closure.resolved;
@@ -3970,10 +4374,11 @@ impl EvalCtx {
       slots: &slots,
       captures: &closure.captures,
       self_ref: callable,
+      moves: true,
     };
     let env = &frame;
 
-    let mut binder = ArgumentBinder::new(args.len(), |name| kwargs.get(&name));
+    let mut binder = ArgumentBinder::new(args.view().len(), |name| kwargs.get(&name));
     let mut any_args_valid = false;
     let mut invalid_arg_ix = None;
     for (param_ix, param) in closure.params.iter().enumerate() {
@@ -3984,10 +4389,26 @@ impl EvalCtx {
       };
       let source = binder.next(name, param.default_val.is_some());
       let val = match source {
+        ArgumentSource::Positional(ix) if matches!(args, Args::Owned(_)) => {
+          any_args_valid = true;
+          let arg = args.take(ix);
+          match closure.param_hint(param_ix) {
+            Some(hint) => match hint.fit(self, &arg) {
+              Ok(fitted) => fitted.unwrap_or(arg),
+              Err(err) => {
+                return Err(err.wrap(format!(
+                  "Type error for positional closure arg `{:?}`",
+                  param.ident.debug(self)
+                )))
+              }
+            },
+            None => arg,
+          }
+        }
         ArgumentSource::Positional(_) | ArgumentSource::Keyword(..) => {
           let arg = match source {
             ArgumentSource::Keyword(_, arg) => arg,
-            ArgumentSource::Positional(ix) => &args[ix],
+            ArgumentSource::Positional(ix) => &args.view()[ix],
             _ => unreachable!(),
           };
           any_args_valid = true;
@@ -4041,7 +4462,7 @@ impl EvalCtx {
         return Ok(Value::Callable(Rc::new(Callable::PartiallyAppliedFn(
           PartiallyAppliedFn {
             inner: Rc::clone(callable),
-            args: args.to_owned(),
+            args: args.view().to_owned(),
             kwargs: kwargs.clone(),
           },
         ))));
@@ -4122,6 +4543,7 @@ impl EvalCtx {
       slots: &slots,
       captures: &closure.captures,
       self_ref: callable,
+      moves: true,
     };
     let depth = self.call_depth.get();
     if depth >= MAX_CALL_DEPTH {
@@ -4149,6 +4571,41 @@ impl EvalCtx {
     Ok(out)
   }
 
+  /// `invoke_callable` for a caller that gives up its args: closures take them by move (leaving
+  /// `Nil` behind), so a value passed as a temporary or last use reaches the callee uniquely held.
+  pub(crate) fn invoke_callable_owned(
+    &self,
+    callable: &Rc<Callable>,
+    args: &mut [Value],
+    kwargs: &FxHashMap<Sym, Value>,
+  ) -> Result<Value, ErrorStack> {
+    match &**callable {
+      Callable::Builtin { .. } => self.invoke_builtin_owned(callable, args, kwargs),
+      Callable::Closure(closure) => {
+        let args = if closure_binding(closure, args.len(), kwargs).0 {
+          Args::Owned(args)
+        } else {
+          Args::Ref(args)
+        };
+        self.invoke_closure_resolved(callable, closure, args, kwargs)
+      }
+      Callable::PartiallyAppliedFn(paf) => {
+        let mut combined = Vec::with_capacity(paf.args.len() + args.len());
+        combined.extend(paf.args.iter().cloned());
+        combined.extend(args.iter_mut().map(std::mem::take));
+        if kwargs.is_empty() {
+          return self.invoke_callable_owned(&paf.inner, &mut combined, &paf.kwargs);
+        }
+        let mut combined_kwargs = paf.kwargs.clone();
+        for (key, value) in kwargs {
+          combined_kwargs.insert(*key, value.clone());
+        }
+        self.invoke_callable_owned(&paf.inner, &mut combined, &combined_kwargs)
+      }
+      _ => self.invoke_callable(callable, args, kwargs),
+    }
+  }
+
   fn invoke_callable(
     &self,
     callable: &Rc<Callable>,
@@ -4156,37 +4613,9 @@ impl EvalCtx {
     kwargs: &FxHashMap<Sym, Value>,
   ) -> Result<Value, ErrorStack> {
     match &**callable {
-      Callable::Builtin {
-        fn_entry_ix,
-        fn_impl,
-        pre_resolved_signature,
-      } => {
-        let memo = optimizer::runtime_memo_lookup(self, callable, args, kwargs);
-        if let Some(hit) = memo
-          .as_ref()
-          .and_then(|lookup| optimizer::const_eval_cache_get(self, lookup))
-        {
-          return Ok(hit);
-        }
-        let start = memo.as_ref().and_then(|lookup| lookup.started_ms());
-        let out = self.invoke_builtin(
-          callable,
-          *fn_entry_ix,
-          *fn_impl,
-          pre_resolved_signature,
-          args,
-          kwargs,
-        )?;
-        // Admission keeps a memoizable call in a loop from flooding the cache: only calls that
-        // were worth skipping are stored, and only so many per run.
-        if let (Some(lookup), Some(start)) = (memo, start) {
-          let budget = self.runtime_memo_budget.get();
-          if budget > 0 && tex_vectorize::now_ms() - start >= RUNTIME_MEMO_MIN_MS {
-            self.runtime_memo_budget.set(budget - 1);
-            optimizer::const_eval_cache_store(self, lookup, out.clone());
-          }
-        }
-        Ok(out)
+      Callable::Builtin { .. } => {
+        let mut args: SmallVec<[Value; 8]> = args.iter().cloned().collect();
+        self.invoke_builtin_owned(callable, &mut args, kwargs)
       }
       Callable::PartiallyAppliedFn(paf) => {
         let mut combined_args = paf.args.clone();
@@ -4203,7 +4632,9 @@ impl EvalCtx {
 
         self.invoke_callable(&paf.inner, &combined_args, &combined_kwargs)
       }
-      Callable::Closure(closure) => self.invoke_closure_resolved(callable, closure, args, kwargs),
+      Callable::Closure(closure) => {
+        self.invoke_closure_resolved(callable, closure, Args::Ref(args), kwargs)
+      }
       Callable::ComposedFn(ComposedFn { inner }) => {
         let acc = args;
         let mut iter = inner.iter();
@@ -4220,13 +4651,93 @@ impl EvalCtx {
     }
   }
 
+  #[inline]
+  fn invoke_builtin_owned(
+    &self,
+    callable: &Rc<Callable>,
+    args: &mut [Value],
+    kwargs: &FxHashMap<Sym, Value>,
+  ) -> Result<Value, ErrorStack> {
+    let Callable::Builtin {
+      fn_entry_ix,
+      fn_impl,
+      pre_resolved_signature,
+      sig_cache,
+    } = &**callable
+    else {
+      unreachable!()
+    };
+    if args
+      .iter()
+      .chain(kwargs.values())
+      .any(|v| matches!(v, Value::Mesh(_) | Value::Texture(_)))
+    {
+      return self.invoke_builtin_memoized(callable, args, kwargs);
+    }
+    self.invoke_builtin(
+      callable,
+      *fn_entry_ix,
+      *fn_impl,
+      pre_resolved_signature,
+      sig_cache,
+      args,
+      kwargs,
+    )
+  }
+
+  #[inline(never)]
+  fn invoke_builtin_memoized(
+    &self,
+    callable: &Rc<Callable>,
+    args: &mut [Value],
+    kwargs: &FxHashMap<Sym, Value>,
+  ) -> Result<Value, ErrorStack> {
+    let Callable::Builtin {
+      fn_entry_ix,
+      fn_impl,
+      pre_resolved_signature,
+      sig_cache,
+    } = &**callable
+    else {
+      unreachable!()
+    };
+    let memo = optimizer::runtime_memo_lookup(self, callable, args, kwargs);
+    if let Some(hit) = memo
+      .as_ref()
+      .and_then(|lookup| optimizer::const_eval_cache_get(self, lookup))
+    {
+      return Ok(hit);
+    }
+    let start = memo.as_ref().and_then(|lookup| lookup.started_ms());
+    let out = self.invoke_builtin(
+      callable,
+      *fn_entry_ix,
+      *fn_impl,
+      pre_resolved_signature,
+      sig_cache,
+      args,
+      kwargs,
+    )?;
+    // Admission keeps a memoizable call in a loop from flooding the cache: only calls that
+    // were worth skipping are stored, and only so many per run.
+    if let (Some(lookup), Some(start)) = (memo, start) {
+      let budget = self.runtime_memo_budget.get();
+      if budget > 0 && tex_vectorize::now_ms() - start >= RUNTIME_MEMO_MIN_MS {
+        self.runtime_memo_budget.set(budget - 1);
+        optimizer::const_eval_cache_store(self, lookup, out.clone());
+      }
+    }
+    Ok(out)
+  }
+
   fn invoke_builtin(
     &self,
     callable: &Rc<Callable>,
     fn_entry_ix: usize,
     fn_impl: BuiltinImpl,
     pre_resolved_signature: &Option<PreResolvedSignature>,
-    args: &[Value],
+    sig_cache: &SigCache,
+    args: &mut [Value],
     kwargs: &FxHashMap<Sym, Value>,
   ) -> Result<Value, ErrorStack> {
     match pre_resolved_signature {
@@ -4234,6 +4745,11 @@ impl EvalCtx {
         fn_impl(*def_ix, arg_refs, args, kwargs, self)
       }
       None => {
+        let key = SigCache::key(args, kwargs);
+        if let Some(hit) = key.and_then(|key| sig_cache.get(key)) {
+          return fn_impl(hit.1.def_ix, &hit.1.arg_refs, args, kwargs, self)
+            .map_err(|err| self.wrap_builtin_err(err, fn_entry_ix));
+        }
         let entry = &fn_sigs().entries[fn_entry_ix];
         let builtin_name = entry.0;
         let fn_signature_defs = entry.1.signatures;
@@ -4241,24 +4757,44 @@ impl EvalCtx {
         let (def_ix, arg_refs) = match arg_refs {
           GetArgsOutput::Valid { def_ix, arg_refs } => (def_ix, arg_refs),
           GetArgsOutput::PartiallyApplied => {
+            if key.is_some() {
+              sig_cache.partial.set(key);
+            }
             return Ok(Value::Callable(Rc::new(Callable::PartiallyAppliedFn(
               PartiallyAppliedFn {
                 inner: Rc::clone(callable),
                 args: args.to_owned(),
                 kwargs: kwargs.clone(),
               },
-            ))))
+            ))));
           }
         };
-        fn_impl(def_ix, &arg_refs, args, kwargs, self)
+        match key {
+          Some(key) => {
+            let entry = Rc::new((
+              key,
+              PreResolvedSignature {
+                arg_refs: arg_refs.into_vec(),
+                def_ix,
+              },
+            ));
+            *sig_cache.full.borrow_mut() = Some(Rc::clone(&entry));
+            fn_impl(def_ix, &entry.1.arg_refs, args, kwargs, self)
+          }
+          None => fn_impl(def_ix, &arg_refs, args, kwargs, self),
+        }
       }
     }
-    .map_err(|err| {
-      err.wrap(format!(
-        "Error invoking builtin function `{}`",
-        fn_sigs().entries[fn_entry_ix].0
-      ))
-    })
+    .map_err(|err| self.wrap_builtin_err(err, fn_entry_ix))
+  }
+
+  #[cold]
+  #[inline(never)]
+  fn wrap_builtin_err(&self, err: ErrorStack, fn_entry_ix: usize) -> ErrorStack {
+    err.wrap(format!(
+      "Error invoking builtin function `{}`",
+      fn_sigs().entries[fn_entry_ix].0
+    ))
   }
 
   pub(crate) fn eval_static_field_access(
@@ -5626,6 +6162,7 @@ fn dummy_self_ref() -> Rc<Callable> {
     fn_entry_ix: get_builtin_fn_sig_entry_ix("print").unwrap(),
     fn_impl: resolve_builtin_impl("print"),
     pre_resolved_signature: None,
+    sig_cache: Default::default(),
   })
 }
 
@@ -5680,6 +6217,7 @@ pub fn eval_resolved_program(
     slots: &slots,
     captures: &cap_vals,
     self_ref: &self_ref,
+    moves: true,
   };
 
   let mut last = Value::Nil;
@@ -6942,6 +7480,35 @@ render(meshes)
       / mesh.mesh.vertices.len() as f32;
     assert_eq!(center, Vec3::new(i as f32, 0., i as f32));
   }
+}
+
+#[test]
+fn test_pipeline_into_partial_calls() {
+  // args come from params so the rhs calls stay unfolded and run on the interpreter's pipeline path
+  let src = r#"
+add3 = |a, b, c| a + b + c
+make = |k| |x| x * k
+dflt = |a, b = 10| a - b
+kw = |x, scale, offset = 0| x * scale + offset
+run = |one, two, up| [
+  one | add3(two, 3),
+  two | make(5 * one),
+  3 | dflt(one),
+  4 | kw(scale=two),
+  5 | kw(scale=two, offset=one),
+  vec3(1, 2, 3) | dot(up),
+]
+r = run(1, 2, vec3(0, 1, 0))
+"#;
+  let ctx = parse_and_eval_program(src).unwrap();
+  let Value::Sequence(r) = ctx.get_global("r").unwrap() else {
+    panic!()
+  };
+  assert_eq!(
+    format!("{:?}", seq_as_eager(&*r).unwrap().inner),
+    "[Int(6), Int(10), Int(-9), Int(8), Int(11), Float(2)]"
+  );
+  assert!(parse_and_eval_program("f = |a| a\ng = |v| v | f()\nx = g(1)").is_err());
 }
 
 #[test]

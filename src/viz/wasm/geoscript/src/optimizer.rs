@@ -600,6 +600,7 @@ fn rng_seed_setter() -> Rc<Callable> {
     fn_entry_ix: get_builtin_fn_sig_entry_ix(RNG_SEED_SETTER).unwrap(),
     fn_impl: resolve_builtin_impl(RNG_SEED_SETTER),
     pre_resolved_signature: None,
+    sig_cache: Default::default(),
   })
 }
 
@@ -2326,6 +2327,7 @@ fn fold_constants<'a>(
             fn_entry_ix,
             fn_impl,
             pre_resolved_signature: None,
+            sig_cache: Default::default(),
           }));
         }
       }
@@ -2381,6 +2383,7 @@ fn fold_constants<'a>(
           fn_entry_ix,
           fn_impl,
           pre_resolved_signature,
+          ..
         } = &**callable
         {
           if pre_resolved_signature.is_none() {
@@ -2395,6 +2398,7 @@ fn fold_constants<'a>(
               fn_entry_ix: *fn_entry_ix,
               fn_impl: *fn_impl,
               pre_resolved_signature,
+              sig_cache: Default::default(),
             }));
           }
         }
@@ -2634,6 +2638,7 @@ fn fold_constants<'a>(
               fn_entry_ix,
               fn_impl: resolve_builtin_impl(builtin_name),
               pre_resolved_signature: None,
+              sig_cache: Default::default(),
             })),
             loc,
           };
@@ -3419,6 +3424,7 @@ fn foldable_input_callable(
           fn_entry_ix: get_builtin_fn_sig_entry_ix(name)?,
           fn_impl: resolve_builtin_impl(name),
           pre_resolved_signature: None,
+          sig_cache: Default::default(),
         }))
       }),
     },

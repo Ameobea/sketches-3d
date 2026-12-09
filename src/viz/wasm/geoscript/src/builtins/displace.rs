@@ -20,26 +20,38 @@ use crate::{
   guards::extract_guards,
   mesh_ops::{
     displace::{coincident_groups, edge_dir, extrude_region, face_dir, group_dir},
-    mesh_ops::refresh_stale_normals,
+    mesh_ops::{has_full_shading_normals, refresh_stale_normals},
     refine::{refine_field, refine_region, Crease, Lanes, Offer, Refine, Region, Site},
     surface_chart::surface_chart,
     tessellate_polygon::clear_straddle,
   },
+  take_mesh_data,
   vertex_cb::VertexCb,
-  ArgRef, Callable, ErrorStack, EvalCtx, MeshHandle, Sym, Value,
+  ArgRef, Callable, ErrorStack, EvalCtx, MeshHandle, MeshShell, Sym, Value,
 };
 
-fn handle(src: &MeshHandle, mesh: LinkedMesh<()>) -> Value {
-  Value::Mesh(Rc::new(MeshHandle::new_with(
-    Rc::new(mesh),
-    src.transform,
-    src.material.clone(),
-  )))
+/// A mesh arg about to be given up for its data, with what its edited copy needs from it.
+struct Src {
+  shell: MeshShell,
+  full_normals: bool,
 }
 
-fn wrap(ctx: &EvalCtx, src: &MeshHandle, mut mesh: LinkedMesh<()>) -> Value {
-  refresh_stale_normals(&src.mesh, &mut mesh, ctx);
-  handle(src, mesh)
+impl Src {
+  fn of(m: &MeshHandle) -> Self {
+    Src {
+      shell: MeshShell::of(m),
+      full_normals: has_full_shading_normals(&m.mesh),
+    }
+  }
+
+  fn wrap(self, ctx: &EvalCtx, mut mesh: LinkedMesh<()>) -> Value {
+    refresh_stale_normals(self.full_normals, &mut mesh, ctx);
+    self.shell.wrap(mesh)
+  }
+}
+
+fn wrap(ctx: &EvalCtx, src: &MeshHandle, mesh: LinkedMesh<()>) -> Value {
+  Src::of(src).wrap(ctx, mesh)
 }
 
 /// A height callback's args: `|pos, normal|`, plus for `emboss` the selecting field's value at
@@ -857,12 +869,12 @@ fn height_offsets<'a>(
   ctx: &EvalCtx,
   builtin: &'static str,
   height_val: &'a Value,
-  mesh: &MeshHandle,
+  mut out: LinkedMesh<()>,
+  transform: &Matrix4<f32>,
   refine: &Option<Refine>,
   shade: bool,
   dist: Option<&Dist>,
 ) -> Result<Offsets<'a>, ErrorStack> {
-  let mut out = (*mesh.mesh).clone();
   let shade = shade
     && matches!(height_val, Value::Callable(_))
     && !matches!(Height::new(ctx, builtin, height_val, &out)?, Height::Cb(cb) if cb.reads_vertex_data());
@@ -894,15 +906,7 @@ fn height_offsets<'a>(
     // Refined on the height alone: the mitered direction slides points sideways near creases,
     // which a comparison of offset vectors would chase with splits on a surface that is flat.
     creases = refine_height(
-      ctx,
-      &mut out,
-      &mesh.transform,
-      &height,
-      height_val,
-      &mut vals,
-      r,
-      None,
-      dist,
+      ctx, &mut out, transform, &height, height_val, &mut vals, r, None, dist,
     )?;
   }
   // Seam twins take their mean height, so fields that differ across a seam (anything read from
@@ -973,11 +977,21 @@ fn field_normals(ctx: &EvalCtx, o: &Offsets) -> Result<Vec<(VertexKey, Vec3)>, E
 fn displaced(
   ctx: &EvalCtx,
   height: &Value,
-  mesh: &MeshHandle,
+  mesh: LinkedMesh<()>,
+  transform: &Matrix4<f32>,
   refine: &Option<Refine>,
   split_seams: bool,
 ) -> Result<(LinkedMesh<()>, bool), ErrorStack> {
-  let mut o = height_offsets(ctx, "displace", height, mesh, refine, split_seams, None)?;
+  let mut o = height_offsets(
+    ctx,
+    "displace",
+    height,
+    mesh,
+    transform,
+    refine,
+    split_seams,
+    None,
+  )?;
   let normals = if o.shade {
     field_normals(ctx, &o).map_err(|err| err.wrap("error calling `displace` height callback"))?
   } else {
@@ -1043,7 +1057,7 @@ fn displaced(
 pub(crate) fn displace_impl(
   ctx: &EvalCtx,
   arg_refs: &[ArgRef],
-  args: &[Value],
+  args: &mut [Value],
   kwargs: &FxHashMap<Sym, Value>,
 ) -> Result<Value, ErrorStack> {
   let mesh = arg_refs[1].resolve(args, kwargs).as_mesh().unwrap();
@@ -1054,23 +1068,33 @@ pub(crate) fn displace_impl(
     arg_refs[3].resolve(args, kwargs),
     arg_refs[4].resolve(args, kwargs),
   )?;
-  let height = arg_refs[0].resolve(args, kwargs);
+  let src = Src::of(mesh);
+  let height = arg_refs[0].resolve(args, kwargs).clone();
   let split_seams = arg_refs[5].resolve(args, kwargs).as_bool().unwrap();
-  let (out, shaded) = displaced(ctx, height, mesh, &refine, split_seams)?;
+  let data = take_mesh_data(&arg_refs[1], args, kwargs);
+  let (out, shaded) = displaced(
+    ctx,
+    &height,
+    data,
+    &src.shell.transform,
+    &refine,
+    split_seams,
+  )?;
   Ok(if shaded {
-    handle(mesh, out)
+    src.shell.wrap(out)
   } else {
-    wrap(ctx, mesh, out)
+    src.wrap(ctx, out)
   })
 }
 
 pub(crate) fn warp_impl(
   ctx: &EvalCtx,
   arg_refs: &[ArgRef],
-  args: &[Value],
+  args: &mut [Value],
   kwargs: &FxHashMap<Sym, Value>,
 ) -> Result<Value, ErrorStack> {
-  let warp_fn = arg_refs[0].resolve(args, kwargs).as_callable().unwrap();
+  let warp_fn = Rc::clone(arg_refs[0].resolve(args, kwargs).as_callable().unwrap());
+  let warp_fn = &warp_fn;
   let mesh = arg_refs[1].resolve(args, kwargs).as_mesh().unwrap();
   let refine = refine_kwargs(
     "warp",
@@ -1079,7 +1103,8 @@ pub(crate) fn warp_impl(
     arg_refs[3].resolve(args, kwargs),
     arg_refs[4].resolve(args, kwargs),
   )?;
-  let mut out = (*mesh.mesh).clone();
+  let src = Src::of(mesh);
+  let mut out = take_mesh_data(&arg_refs[1], args, kwargs);
   let cb = VertexCb::new(ctx, "warp", warp_fn, &["pos", "normal"], &out)?;
   if refine.is_some() && cb.reads_vertex_data() {
     return Err(refine_needs_pos_only("warp"));
@@ -1120,12 +1145,12 @@ pub(crate) fn warp_impl(
     for (k, [x, y, z, _]) in keys.into_iter().zip(warped) {
       out.vertices[k].position = Vec3::new(x, y, z);
     }
-    return Ok(wrap(ctx, mesh, out));
+    return Ok(src.wrap(ctx, out));
   };
   let mut vals: FxHashMap<VertexKey, Lanes> = keys.into_iter().zip(warped).collect();
   refine_field(
     &mut out,
-    &mesh.transform,
+    &src.shell.transform,
     &mut vals,
     r,
     None,
@@ -1140,7 +1165,7 @@ pub(crate) fn warp_impl(
     let [x, y, z, _] = vals[&k];
     v.position = Vec3::new(x, y, z);
   }
-  Ok(wrap(ctx, mesh, out))
+  Ok(src.wrap(ctx, out))
 }
 
 fn fill_channel(m: &mut LinkedMesh<()>, name: &str, value: f32) {
@@ -1295,7 +1320,8 @@ fn emboss_solid(
     ctx,
     "emboss",
     height,
-    &handle(Rc::new(patch), patch_xf),
+    patch,
+    &patch_xf,
     refine,
     false,
     Some(&Dist::Mask(mask.get_or_create_bvh())),

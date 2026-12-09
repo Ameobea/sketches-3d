@@ -188,10 +188,11 @@ pub struct FnExample {
   pub composition_id: usize,
 }
 
+/// `args` is the caller's to give up: an impl may take a uniquely-held value out of it.
 pub type BuiltinFnImpl = fn(
   def_ix: usize,
   arg_refs: &[ArgRef],
-  args: &[Value],
+  args: &mut [Value],
   kwargs: &FxHashMap<Sym, Value>,
   ctx: &EvalCtx,
 ) -> Result<Value, ErrorStack>;
@@ -199,7 +200,7 @@ pub type BuiltinFnImpl = fn(
 fn unimplemented(
   _: usize,
   _: &[ArgRef],
-  _: &[Value],
+  _: &mut [Value],
   _: &FxHashMap<Sym, Value>,
   _: &EvalCtx,
 ) -> Result<Value, ErrorStack> {

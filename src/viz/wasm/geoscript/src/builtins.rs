@@ -66,8 +66,8 @@ use crate::{
     ApplyTransformsSeq, ChainSeq, EagerSeq, FilterSeq, FlattenSeq, IteratorSeq, MapIterMode,
     MeshVertsSeq, PointDistributeSeq, ScanSeq, SkipSeq, SkipWhileSeq, TakeSeq, TakeWhileSeq,
   },
-  seq_as_eager, ArgRef, Callable, Closure, ComposedFn, ErrorStack, EvalCtx, MapSeq, Value, Vec2,
-  Vec4,
+  seq_as_eager, take_mesh_data, ArgRef, Callable, Closure, ComposedFn, ErrorStack, EvalCtx, MapSeq,
+  MeshShell, Value, Vec2, Vec4,
 };
 use crate::{vertex_cb::VertexCb, ManifoldHandle, MeshHandle, Sequence, Sym, EMPTY_KWARGS};
 
@@ -1049,7 +1049,7 @@ pub(crate) fn map_impl(
         ArgRef::Positional(2),
         ArgRef::Positional(2),
       ],
-      &[fn_value.clone(), seq.clone(), Value::Nil],
+      &mut [fn_value.clone(), seq.clone(), Value::Nil],
       EMPTY_KWARGS,
     ),
     // map(fn, texture): per-pixel map
@@ -4512,12 +4512,12 @@ fn compute_normals_impl(
   ctx: &EvalCtx,
   def_ix: usize,
   arg_refs: &[ArgRef],
-  args: &[Value],
+  args: &mut [Value],
   kwargs: &FxHashMap<Sym, Value>,
 ) -> Result<Value, ErrorStack> {
   match def_ix {
     0 => {
-      let mesh = arg_refs[0].resolve(args, kwargs).as_mesh().unwrap();
+      let shell = MeshShell::of(arg_refs[0].resolve(args, kwargs).as_mesh().unwrap());
       let smooth_angle = arg_refs[1].resolve(args, kwargs);
       let smooth_angle_deg = match smooth_angle {
         _ if let Some(a) = smooth_angle.as_float() => a,
@@ -4536,15 +4536,10 @@ fn compute_normals_impl(
         )));
       }
 
-      let mut out = (*mesh.mesh).clone();
+      let mut out = take_mesh_data(&arg_refs[0], args, kwargs);
       out.recompute_shading_normals_preserving_seams(smooth_angle_deg.to_radians());
       out.flags |= mesh_flags::NO_WELD;
-
-      Ok(Value::Mesh(Rc::new(MeshHandle::new_with(
-        Rc::new(out),
-        mesh.transform,
-        mesh.material.clone(),
-      ))))
+      Ok(shell.wrap(out))
     }
     _ => unimplemented!(),
   }
@@ -4740,7 +4735,11 @@ fn extrude_impl(
         }
       }
 
-      crate::mesh_ops::mesh_ops::refresh_stale_normals(&mesh.mesh, &mut out_mesh, ctx);
+      crate::mesh_ops::mesh_ops::refresh_stale_normals(
+        crate::mesh_ops::mesh_ops::has_full_shading_normals(&mesh.mesh),
+        &mut out_mesh,
+        ctx,
+      );
       Ok(Value::Mesh(Rc::new(MeshHandle::new_with(
         Rc::new(out_mesh),
         mesh.transform,
@@ -4796,7 +4795,11 @@ fn extrude_along_normals_impl(
         }
       }
 
-      crate::mesh_ops::mesh_ops::refresh_stale_normals(&mesh.mesh, &mut out_mesh, ctx);
+      crate::mesh_ops::mesh_ops::refresh_stale_normals(
+        crate::mesh_ops::mesh_ops::has_full_shading_normals(&mesh.mesh),
+        &mut out_mesh,
+        ctx,
+      );
       Ok(Value::Mesh(Rc::new(MeshHandle::new_with(
         Rc::new(out_mesh),
         mesh.transform,
@@ -5521,7 +5524,7 @@ fn connected_components_impl(
 fn tessellate_impl(
   def_ix: usize,
   arg_refs: &[ArgRef],
-  args: &[Value],
+  args: &mut [Value],
   kwargs: &FxHashMap<Sym, Value>,
 ) -> Result<Value, ErrorStack> {
   match def_ix {
@@ -5531,19 +5534,15 @@ fn tessellate_impl(
         return Err(ErrorStack::new("`target_edge_length` must be > 0"));
       }
       let mesh_handle = arg_refs[1].resolve(args, kwargs).as_mesh().unwrap();
-      let transform = mesh_handle.transform;
 
-      let mut mesh = (*mesh_handle.mesh).clone();
+      let shell = MeshShell::of(mesh_handle);
+      let mut mesh = take_mesh_data(&arg_refs[1], args, kwargs);
       tessellation::tessellate_mesh(
         &mut mesh,
         target_edge_length,
         DisplacementNormalMethod::Interpolate,
       );
-      Ok(Value::Mesh(Rc::new(MeshHandle::new_with(
-        Rc::new(mesh),
-        transform,
-        mesh_handle.material.clone(),
-      ))))
+      Ok(shell.wrap(mesh))
     }
     _ => unimplemented!(),
   }
@@ -5553,7 +5552,7 @@ fn subdivide_by_plane_impl(
   ctx: &EvalCtx,
   def_ix: usize,
   arg_refs: &[ArgRef],
-  args: &[Value],
+  args: &mut [Value],
   kwargs: &FxHashMap<Sym, Value>,
 ) -> Result<Value, ErrorStack> {
   fn unhandled_transform_error() -> ErrorStack {
@@ -5566,7 +5565,7 @@ fn subdivide_by_plane_impl(
 
   match def_ix {
     0 => {
-      let plane_normal = arg_refs[0].resolve(args, kwargs).as_vec3().unwrap();
+      let plane_normal = *arg_refs[0].resolve(args, kwargs).as_vec3().unwrap();
       let plane_offset = arg_refs[1].resolve(args, kwargs).as_float().unwrap();
       let mesh_handle = arg_refs[2].resolve(args, kwargs).as_mesh().unwrap();
 
@@ -5575,17 +5574,14 @@ fn subdivide_by_plane_impl(
         return Err(unhandled_transform_error());
       }
 
-      let mut mesh = (*mesh_handle.mesh).clone();
+      let shell = MeshShell::of(mesh_handle);
+      let mut mesh = take_mesh_data(&arg_refs[2], args, kwargs);
       mesh.subdivide_by_plane(&Plane {
         normal: plane_normal.normalize(),
         w: plane_offset,
       });
 
-      Ok(Value::Mesh(Rc::new(MeshHandle::new_with(
-        Rc::new(mesh),
-        mesh_handle.transform,
-        mesh_handle.material.clone(),
-      ))))
+      Ok(shell.wrap(mesh))
     }
     1 => {
       let mesh_handle = arg_refs[2].resolve(args, kwargs).as_mesh().unwrap();
@@ -5622,18 +5618,15 @@ fn subdivide_by_plane_impl(
         return Err(unhandled_transform_error());
       }
 
-      let mut mesh = (*mesh_handle.mesh).clone();
+      let shell = MeshShell::of(mesh_handle);
+      let mut mesh = take_mesh_data(&arg_refs[2], args, kwargs);
       for (normal, offset) in plane_normals.iter().zip(plane_offsets.iter()) {
         mesh.subdivide_by_plane(&Plane {
           normal: normal.normalize(),
           w: *offset,
         });
       }
-      Ok(Value::Mesh(Rc::new(MeshHandle::new_with(
-        Rc::new(mesh),
-        mesh_handle.transform,
-        mesh_handle.material.clone(),
-      ))))
+      Ok(shell.wrap(mesh))
     }
     _ => unimplemented!(),
   }
@@ -5642,13 +5635,13 @@ fn subdivide_by_plane_impl(
 fn subdivide_by_line_impl(
   def_ix: usize,
   arg_refs: &[ArgRef],
-  args: &[Value],
+  args: &mut [Value],
   kwargs: &FxHashMap<Sym, Value>,
 ) -> Result<Value, ErrorStack> {
   match def_ix {
     0 => {
-      let line_origin = arg_refs[0].resolve(args, kwargs).as_vec3().unwrap();
-      let line_dir = arg_refs[1].resolve(args, kwargs).as_vec3().unwrap();
+      let line_origin = *arg_refs[0].resolve(args, kwargs).as_vec3().unwrap();
+      let line_dir = *arg_refs[1].resolve(args, kwargs).as_vec3().unwrap();
       let mesh_handle = arg_refs[2].resolve(args, kwargs).as_mesh().unwrap();
       let eps = arg_refs[3].resolve(args, kwargs).as_float().unwrap();
 
@@ -5671,14 +5664,11 @@ fn subdivide_by_line_impl(
         ));
       }
 
-      let mut mesh = (*mesh_handle.mesh).clone();
-      mesh.subdivide_by_line(*line_origin, *line_dir, eps);
+      let shell = MeshShell::of(mesh_handle);
+      let mut mesh = take_mesh_data(&arg_refs[2], args, kwargs);
+      mesh.subdivide_by_line(line_origin, line_dir, eps);
 
-      Ok(Value::Mesh(Rc::new(MeshHandle::new_with(
-        Rc::new(mesh),
-        mesh_handle.transform,
-        mesh_handle.material.clone(),
-      ))))
+      Ok(shell.wrap(mesh))
     }
     _ => unimplemented!(),
   }
@@ -7137,19 +7127,15 @@ fn origin_to_geometry_impl(
   ctx: &EvalCtx,
   def_ix: usize,
   arg_refs: &[ArgRef],
-  args: &[Value],
+  args: &mut [Value],
   kwargs: &FxHashMap<Sym, Value>,
 ) -> Result<Value, ErrorStack> {
   match def_ix {
     0 => {
-      let mesh = arg_refs[0].resolve(args, kwargs).as_mesh().unwrap();
-      let mut new_mesh = (*mesh.mesh).clone();
+      let shell = MeshShell::of(arg_refs[0].resolve(args, kwargs).as_mesh().unwrap());
+      let mut new_mesh = take_mesh_data(&arg_refs[0], args, kwargs);
       new_mesh.origin_to_geometry();
-      Ok(Value::Mesh(Rc::new(MeshHandle::new_with(
-        Rc::new(new_mesh),
-        mesh.transform,
-        mesh.material.clone(),
-      ))))
+      Ok(shell.wrap(new_mesh))
     }
     1 => {
       let path = expect_path(arg_refs[0].resolve(args, kwargs), "origin_to_geometry")?;
@@ -7163,7 +7149,7 @@ fn apply_transforms_impl(
   _ctx: &EvalCtx,
   def_ix: usize,
   arg_refs: &[ArgRef],
-  args: &[Value],
+  args: &mut [Value],
   kwargs: &FxHashMap<Sym, Value>,
 ) -> Result<Value, ErrorStack> {
   match def_ix {
@@ -7174,13 +7160,11 @@ fn apply_transforms_impl(
       if mesh.transform == Matrix4::identity() {
         return Ok(val.clone());
       }
-      let mut new_mesh = (*mesh.mesh).clone();
-      new_mesh.bake_transform(mesh.transform);
-      Ok(Value::Mesh(Rc::new(MeshHandle::new_with(
-        Rc::new(new_mesh),
-        Matrix4::identity(),
-        mesh.material.clone(),
-      ))))
+      let mut shell = MeshShell::of(mesh);
+      let mut new_mesh = take_mesh_data(&arg_refs[0], args, kwargs);
+      new_mesh.bake_transform(shell.transform);
+      shell.transform = Matrix4::identity();
+      Ok(shell.wrap(new_mesh))
     }
     1 => {
       let path_val = arg_refs[0].resolve(args, kwargs);
@@ -7897,41 +7881,38 @@ fn trim_path_impl(
 fn flip_normals_impl(
   def_ix: usize,
   arg_refs: &[ArgRef],
-  args: &[Value],
+  args: &mut [Value],
   kwargs: &FxHashMap<Sym, Value>,
 ) -> Result<Value, ErrorStack> {
   match def_ix {
     0 => {
-      let mesh = arg_refs[0].resolve(args, kwargs).as_mesh().unwrap();
-      let mut new_mesh = (*mesh.mesh).clone();
+      let mut shell = MeshShell::of(arg_refs[0].resolve(args, kwargs).as_mesh().unwrap());
+      let mut new_mesh = take_mesh_data(&arg_refs[0], args, kwargs);
       new_mesh.flip_normals();
-      Ok(Value::Mesh(Rc::new(MeshHandle {
-        aabb: mesh.aabb.clone(),
-        manifold_handle: Rc::new(ManifoldHandle::new_empty()),
-        bvh: RefCell::new(None),
-        transform: mesh.transform,
-        mesh: Rc::new(new_mesh),
-        material: mesh.material.clone(),
-      })))
+      shell.bvh = None;
+      Ok(shell.wrap_same_surface(new_mesh))
     }
     _ => unimplemented!(),
   }
 }
 
-fn reflected_mesh(mesh: &MeshHandle, normal: Vec3, offset: f32) -> Value {
-  let mut new_mesh = (*mesh.mesh).clone();
+fn reflected_mesh(
+  mesh_arg: &ArgRef,
+  args: &mut [Value],
+  kwargs: &FxHashMap<Sym, Value>,
+  normal: Vec3,
+  offset: f32,
+) -> Value {
+  let shell = MeshShell::of(mesh_arg.resolve(args, kwargs).as_mesh().unwrap());
+  let mut new_mesh = take_mesh_data(mesh_arg, args, kwargs);
   new_mesh.reflect(normal, offset);
-  Value::Mesh(Rc::new(MeshHandle::new_with(
-    Rc::new(new_mesh),
-    mesh.transform,
-    mesh.material.clone(),
-  )))
+  shell.wrap(new_mesh)
 }
 
 fn reflect_impl(
   def_ix: usize,
   arg_refs: &[ArgRef],
-  args: &[Value],
+  args: &mut [Value],
   kwargs: &FxHashMap<Sym, Value>,
 ) -> Result<Value, ErrorStack> {
   if def_ix >= REFLECT_PATH_DEF_IX {
@@ -7955,14 +7936,13 @@ fn reflect_impl(
   if len < 1e-9 {
     return Err(ErrorStack::new("reflect: `normal` must be non-zero"));
   }
-  let mesh = mesh_arg.resolve(args, kwargs).as_mesh().unwrap();
-  Ok(reflected_mesh(mesh, normal / len, offset))
+  Ok(reflected_mesh(mesh_arg, args, kwargs, normal / len, offset))
 }
 
 fn reflect_axis_impl(
   def_ix: usize,
   arg_refs: &[ArgRef],
-  args: &[Value],
+  args: &mut [Value],
   kwargs: &FxHashMap<Sym, Value>,
   normal: Vec3,
 ) -> Result<Value, ErrorStack> {
@@ -7987,8 +7967,7 @@ fn reflect_axis_impl(
     ),
     _ => unimplemented!(),
   };
-  let mesh = mesh_arg.resolve(args, kwargs).as_mesh().unwrap();
-  Ok(reflected_mesh(mesh, normal, offset))
+  Ok(reflected_mesh(mesh_arg, args, kwargs, normal, offset))
 }
 
 fn partition_faces_impl(
@@ -8807,13 +8786,13 @@ fn subpaths_impl(args: &[Value]) -> Result<Value, ErrorStack> {
 pub(crate) struct BuiltinCall<'a> {
   pub def_ix: usize,
   pub arg_refs: &'a [ArgRef],
-  pub args: &'a [Value],
+  pub args: &'a mut [Value],
   pub kwargs: &'a FxHashMap<Sym, Value>,
   pub ctx: &'a EvalCtx,
 }
 
-impl<'a> BuiltinCall<'a> {
-  pub fn arg(&self, ix: usize) -> &'a Value {
+impl BuiltinCall<'_> {
+  pub fn arg(&self, ix: usize) -> &Value {
     self.arg_refs[ix].resolve(self.args, self.kwargs)
   }
 }
@@ -8834,7 +8813,7 @@ macro_rules! builtin_fn {
       fn [<builtin_ $name _impl>](
         def_ix: usize,
         arg_refs: &[ArgRef],
-        args: &[Value],
+        args: &mut [Value],
         kwargs: &FxHashMap<Sym, Value>,
         ctx: &EvalCtx,
       ) -> Result<Value, ErrorStack> {
@@ -8864,7 +8843,7 @@ macro_rules! imp {
       fn [<builtin_ $name>](
         $def_ix: usize,
         $arg_refs: &[ArgRef],
-        $args: &[Value],
+        $args: &mut [Value],
         $kwargs: &FxHashMap<Sym, Value>,
         $ctx: &EvalCtx,
       ) -> Result<Value, ErrorStack> {

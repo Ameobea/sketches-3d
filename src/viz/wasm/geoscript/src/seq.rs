@@ -91,7 +91,7 @@ impl Sequence for MapSeq {
     Box::new(inner.map(move |(i, res)| {
       match res {
         Ok(v) => ctx
-          .invoke_callable(&cb, &[v, Value::Int(i as i64)], EMPTY_KWARGS)
+          .invoke_callable_owned(&cb, &mut [v, Value::Int(i as i64)], EMPTY_KWARGS)
           .map_err(|err| err.wrap("cb passed to map produced an error")),
         Err(err) => Err(err),
       }
@@ -164,8 +164,8 @@ impl<'a> Iterator for ScanIter<'a> {
     if let Some(res) = self.inner.next() {
       match res {
         (ix, Ok(v)) => {
-          let args = &[self.acc.clone(), v, Value::Int(ix as i64)];
-          match self.ctx.invoke_callable(&self.cb, args, EMPTY_KWARGS) {
+          let args = &mut [self.acc.clone(), v, Value::Int(ix as i64)];
+          match self.ctx.invoke_callable_owned(&self.cb, args, EMPTY_KWARGS) {
             Ok(new_acc) => {
               self.acc = new_acc;
               Some(Ok(self.acc.clone()))
