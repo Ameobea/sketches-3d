@@ -21,6 +21,14 @@ export interface ParamDocs {
   /** Absent for required params. */
   default?: string;
   description: string;
+  /** For a documented callback: the parameters it is called with. */
+  callback: CallbackParamDocs[];
+}
+
+export interface CallbackParamDocs {
+  name: string;
+  ty: string;
+  description: string;
 }
 
 export interface SignatureDocs {
@@ -38,6 +46,10 @@ export interface BuiltinDocs {
 export interface HoverInfo {
   /** Pre-formatted text; empty when `builtin` is set (nanoserde omits `None` fields). */
   content: string;
+  /** Set when `content` ends with `: <ty>`. */
+  ty?: string;
+  /** More about the binding, shown under `content`. */
+  detail?: string;
   builtin?: BuiltinDocs;
   active_signature?: number;
   start_line: number;

@@ -99,10 +99,10 @@ pub fn bind_signature(
         continue;
       }
     };
-    if flags & arg.valid_types == 0 {
+    if flags & arg.ty.mask == 0 {
       return None;
     }
-    result.certain &= flags & !arg.valid_types == 0;
+    result.certain &= flags & !arg.ty.mask == 0;
     bound(param_ix, source);
   }
   (allow_excess || binder.consumed == positional_count).then_some(result)

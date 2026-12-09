@@ -37,11 +37,22 @@ pub struct SymbolDef {
   pub loc: SourceLoc,
   pub ty: AbstractType,
   pub kind: SymbolKind,
+  /// For a parameter of a closure passed straight to a builtin: its place in that callback.
+  pub callback: Option<CallbackParam>,
   /// Scope depth where this was defined (0 = top-level).
   pub scope_depth: u32,
   /// Extent of the block/closure this was defined in; `None` at the top level, and for scopes
   /// whose bounds couldn't be resolved (e.g. anything inside the prelude).
   pub scope_range: Option<SourceRange>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CallbackParam {
+  pub builtin: &'static str,
+  pub arg: &'static str,
+  /// The parameter's name in the builtin's signature, if it gives one.
+  pub name: Option<String>,
+  pub description: &'static str,
 }
 
 /// A symbol reference (usage) found during analysis.

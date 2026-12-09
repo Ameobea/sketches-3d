@@ -56,7 +56,7 @@ pub fn check_exit_positions(program: &Program) -> Vec<(SourceLoc, String)> {
   c.errs
 }
 
-pub(crate) fn desugar_exits(ctx: &EvalCtx, program: &mut Program) -> Result<(), ErrorStack> {
+pub fn desugar_exits(ctx: &EvalCtx, program: &mut Program) -> Result<(), ErrorStack> {
   if let Some((loc, msg)) = check_exit_positions(program).into_iter().next() {
     let (line, col) = ctx.resolve_loc(loc);
     return Err(ErrorStack::new(msg).with_loc(line, col));
@@ -273,7 +273,7 @@ fn rewrite(ctx: &EvalCtx, stmts: &[Statement], kind: Kind) -> Result<Vec<Stateme
       expr,
       type_hint,
       ..
-    } => (Some(Bind::Name(*name, *name_loc, *type_hint)), expr),
+    } => (Some(Bind::Name(*name, *name_loc, type_hint.clone())), expr),
     Statement::DestructureAssignment { lhs, rhs, .. } => (Some(Bind::Pattern(lhs.clone())), rhs),
     Statement::Return { .. } | Statement::Break { .. } => unreachable!(),
   };
@@ -336,7 +336,7 @@ fn rewrite(ctx: &EvalCtx, stmts: &[Statement], kind: Kind) -> Result<Vec<Stateme
 }
 
 enum Bind {
-  Name(Sym, SourceLoc, Option<crate::ArgType>),
+  Name(Sym, SourceLoc, Option<crate::ty::TypeHint>),
   Pattern(DestructurePattern),
 }
 
@@ -347,7 +347,7 @@ impl Bind {
         name: *name,
         name_loc: *name_loc,
         expr,
-        type_hint: *type_hint,
+        type_hint: type_hint.clone(),
         slot: None,
       },
       Bind::Pattern(lhs) => Statement::DestructureAssignment {

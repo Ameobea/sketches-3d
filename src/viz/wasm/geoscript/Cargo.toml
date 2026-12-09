@@ -4,12 +4,15 @@ version = "0.1.0"
 authors = ["Casey Primozic <casey@cprimozic.net>"]
 edition = "2021"
 
+[features]
+# Checks every evaluated or folded value against its inferred type (see `verify.rs`).
+verify_types = []
+
 [dependencies]
 pest = "2.8"
 pest_derive = "2.8"
 fxhash = "0.2"
 phf = { version = "0.14", features = ["macros"] }
-phf_shared = { version = "0.14" }
 nalgebra = "0.35"
 log = "0.4"
 rand = { version = "0.10", default-features = false }

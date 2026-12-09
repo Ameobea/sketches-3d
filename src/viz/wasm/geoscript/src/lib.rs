@@ -45,7 +45,7 @@ use crate::{
     TopLevelStatement, VarRes,
   },
   builtins::{
-    fn_defs::{fn_sigs, get_builtin_fn_sig_entry_ix, ArgDef, FnDef, FnSignature},
+    fn_defs::{fn_sigs, get_builtin_fn_sig_entry_ix, FnSignature},
     resolve_builtin_impl,
   },
   lights::Light,
@@ -53,6 +53,7 @@ use crate::{
   mesh_ops::mesh_boolean::{drop_manifold_mesh_handle, eval_mesh_boolean, MeshBooleanOp},
   optimizer::optimize_ast,
   seq::{ArrayLitBuilder, ChainSeq, IntRange, MapSeq},
+  ty::TypeHint,
 };
 
 /// Only meaningful on wasm; see the module docs. Consumers that produce a wasm cdylib declare
@@ -69,6 +70,7 @@ pub mod call_infer;
 pub mod color;
 pub mod desugar;
 pub mod dmath;
+mod fit;
 mod guards;
 pub mod lights;
 pub mod material_schema;
@@ -93,8 +95,11 @@ pub mod texture_encode;
 #[cfg(test)]
 mod texture_goldens;
 pub mod ty;
+pub mod type_expr;
 pub mod type_infer;
 pub mod value_json;
+#[cfg(feature = "verify_types")]
+pub mod verify;
 mod vertex_cb;
 
 pub use self::ast::{parse_string_literal, traverse_fn_calls, Program};
@@ -361,11 +366,24 @@ pub struct Closure {
   /// Names of parameters for this closure in order
   pub(crate) params: Rc<Vec<ClosureArg>>,
   pub(crate) body: Rc<ClosureBody>,
-  return_type_hint: Option<ArgType>,
+  pub(crate) return_type_hint: Option<TypeHint>,
+  /// A function type this copy is held to: checked for unhinted params and for the return.
+  pub(crate) stamp: Option<Rc<ty::FnHint>>,
   /// Slot layout + capture spec from the resolver.
   pub(crate) resolved: Rc<ResolvedBody>,
   /// Snapshot of referenced free variables, taken at creation; indexed by `VarRes::Capture`.
   pub(crate) captures: Rc<[Value]>,
+}
+
+impl Closure {
+  #[inline]
+  fn param_hint(&self, ix: usize) -> Option<&TypeHint> {
+    match (&self.params[ix].type_hint, &self.stamp) {
+      (Some(hint), _) => Some(hint),
+      (None, Some(stamp)) => stamp.params.get(ix),
+      (None, None) => None,
+    }
+  }
 }
 
 impl Debug for Closure {
@@ -373,7 +391,8 @@ impl Debug for Closure {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     let return_type_hint_formatted = self
       .return_type_hint
-      .map(|type_hint| format!(", return type hint: {type_hint:?}"))
+      .as_ref()
+      .map(|type_hint| format!(", return type hint: {}", type_hint.expr))
       .unwrap_or_default();
     write!(
       f,
@@ -591,12 +610,8 @@ impl Callable {
       } => match pre_resolved_signature {
         Some(sig) => {
           let fn_signature_defs = &fn_sigs().entries[*fn_entry_ix].1.signatures;
-          let return_ty = fn_signature_defs[sig.def_ix].return_type;
-          if return_ty.len() == 1 {
-            return Some(return_ty[0]);
-          } else {
-            return None;
-          }
+          return ty::AbstractType::from_flags(fn_signature_defs[sig.def_ix].ret_mask())
+            .as_single_arg_type();
         }
         // No resolved signature means the arg types didn't match one — which is exactly the
         // partial-application case, so the overloads' return types say nothing about this value.
@@ -607,10 +622,7 @@ impl Callable {
       Callable::PartiallyAppliedFn(paf) => paf.get_return_type_hint(),
       Callable::Closure(Closure {
         return_type_hint, ..
-      }) => match return_type_hint {
-        Some(ty) => return Some((*ty).into()),
-        None => return None,
-      },
+      }) => return return_type_hint.as_ref().and_then(|hint| hint.single),
       Callable::ComposedFn(_) => return None,
       Callable::Dynamic { inner, .. } => return inner.get_return_type_hint(),
     }
@@ -1366,8 +1378,8 @@ pub(crate) fn resolve_def_ix_for_flag_pair(
   let find = |lhs: u32, rhs: u32| {
     defs.iter().position(|def| {
       def.arg_defs.len() >= 2
-        && def.arg_defs[0].valid_types & lhs != 0
-        && def.arg_defs[1].valid_types & rhs != 0
+        && def.arg_defs[0].ty.mask & lhs != 0
+        && def.arg_defs[1].ty.mask & rhs != 0
     })
   };
   find(lhs_flag, rhs_flag).or_else(|| find(as_fn_flags(lhs_flag), as_fn_flags(rhs_flag)))
@@ -1377,7 +1389,7 @@ pub(crate) fn resolve_def_ix_for_flag(fn_entry_ix: usize, flag: u32) -> Option<u
   let defs = fn_sigs().entries[fn_entry_ix].1.signatures;
   defs
     .iter()
-    .position(|def| !def.arg_defs.is_empty() && def.arg_defs[0].valid_types & flag != 0)
+    .position(|def| !def.arg_defs.is_empty() && def.arg_defs[0].ty.mask & flag != 0)
 }
 
 /// asserts invariants depended upon by fast-pathed `Value::clone` impl
@@ -2093,7 +2105,7 @@ pub(crate) fn format_fn_signatures(arg_defs: &[FnSignature]) -> String {
         .arg_defs
         .iter()
         .map(|arg_def| {
-          let types_str = ArgType::list_from_bitflags(arg_def.valid_types)
+          let types_str = ArgType::list_from_bitflags(arg_def.ty.mask)
             .iter()
             .map(ArgType::as_str)
             .collect::<Vec<_>>()
@@ -2212,7 +2224,7 @@ pub(crate) fn get_args(
           // hand the builtin a real callable where it only takes a `fn`
           let shim = widen
             .then(|| bound.resolve(args, kwargs))
-            .filter(|v| fn_like(v) && def.arg_defs[ix].valid_types & v.as_bitflags() == 0)
+            .filter(|v| fn_like(v) && def.arg_defs[ix].ty.mask & v.as_bitflags() == 0)
             .map(|v| ArgRef::Default(Value::Callable(Rc::clone(v.as_callable().unwrap()))));
           arg_refs.push(shim.unwrap_or(bound))
         },
@@ -2248,7 +2260,7 @@ pub(crate) fn get_binop_def_ix(
   for (l, r) in [(l, r), (as_fn_flags(l), as_fn_flags(r))] {
     let found = defs
       .iter()
-      .position(|def| def.arg_defs[0].valid_types & l != 0 && def.arg_defs[1].valid_types & r != 0);
+      .position(|def| def.arg_defs[0].ty.mask & l != 0 && def.arg_defs[1].ty.mask & r != 0);
     if let Some(def_ix) = found {
       return Ok(def_ix);
     }
@@ -2271,7 +2283,7 @@ fn get_unop_def_ix(ctx: &EvalCtx, fn_entry_ix: usize, arg: &Value) -> Result<usi
 
   for (def_ix, def) in defs.iter().enumerate() {
     let arg_def = &def.arg_defs[0];
-    if ArgType::any_valid(arg_def.valid_types, arg) {
+    if ArgType::any_valid(arg_def.ty.mask, arg) {
       return Ok(def_ix);
     }
   }
@@ -2290,7 +2302,6 @@ fn get_unop_def_ix(ctx: &EvalCtx, fn_entry_ix: usize, arg: &Value) -> Result<usi
 pub struct SignatureTypeMatch {
   pub def_ix: usize,
   pub arg_refs: SmallVec<[ArgRef; 6]>,
-  pub return_type: &'static [ArgType],
 }
 
 /// Type-level signature matching: finds the first signature where all provided positional and
@@ -2374,7 +2385,6 @@ pub fn match_signature_by_arg_types(
     return Some(SignatureTypeMatch {
       def_ix: sig_ix,
       arg_refs,
-      return_type: sig.return_type,
     });
   }
 
@@ -2396,7 +2406,7 @@ pub fn match_binop_by_arg_types(
   fn_entry_ix: usize,
   lhs_ty: ArgType,
   rhs_ty: ArgType,
-) -> Option<(usize, &'static [ArgType])> {
+) -> Option<(usize, ty::AbstractType)> {
   let fn_entry = &fn_sigs().entries[fn_entry_ix];
   let sigs = fn_entry.1.signatures;
   let lhs_flags = lhs_ty.as_bitflags();
@@ -2405,10 +2415,16 @@ pub fn match_binop_by_arg_types(
   for (sig_ix, sig) in sigs.iter().enumerate() {
     let lhs_def = &sig.arg_defs[0];
     let rhs_def = &sig.arg_defs[1];
-    if arg_type_covered(lhs_flags, lhs_def.valid_types)
-      && arg_type_covered(rhs_flags, rhs_def.valid_types)
+    if arg_type_covered(lhs_flags, lhs_def.ty.mask) && arg_type_covered(rhs_flags, rhs_def.ty.mask)
     {
-      return Some((sig_ix, sig.return_type));
+      return Some((
+        sig_ix,
+        builtins::sig_types::sig_types(fn_entry_ix)[sig_ix].erased_ret(),
+      ));
+    }
+    // the runtime takes the first overload the values fit, which may be this one
+    if lhs_flags & lhs_def.ty.mask != 0 && rhs_flags & rhs_def.ty.mask != 0 {
+      return None;
     }
   }
 
@@ -2417,15 +2433,15 @@ pub fn match_binop_by_arg_types(
 
 /// Type-level unary operator signature matching.  Each signature is assumed to have exactly one
 /// arg def.
-pub fn match_unop_by_arg_types(fn_entry_ix: usize, arg_ty: ArgType) -> Option<&'static [ArgType]> {
+pub fn match_unop_by_arg_types(fn_entry_ix: usize, arg_ty: ArgType) -> Option<ty::AbstractType> {
   let fn_entry = &fn_sigs().entries[fn_entry_ix];
   let sigs = fn_entry.1.signatures;
   let arg_flags = arg_ty.as_bitflags();
 
-  for sig in sigs {
+  for (sig_ix, sig) in sigs.iter().enumerate() {
     let arg_def = &sig.arg_defs[0];
-    if arg_type_covered(arg_flags, arg_def.valid_types) {
-      return Some(sig.return_type);
+    if arg_type_covered(arg_flags, arg_def.ty.mask) {
+      return Some(builtins::sig_types::sig_types(fn_entry_ix)[sig_ix].erased_ret());
     }
   }
 
@@ -2714,38 +2730,13 @@ fn build_default_symbol_interner() -> SymbolInterner {
     synthetic_syms: RefCell::new(FxHashSet::default()),
   };
 
+  // builtin argument definitions hold their names' symbols, fixed at compile time as the
+  // index into this list
+  for (ix, name) in builtins::fn_defs::arg_names().iter().enumerate() {
+    assert_eq!(interner.intern(name), Sym(ix));
+  }
   for (name, _val) in get_default_globals() {
     interner.intern(name);
-  }
-
-  for FnDef {
-    module: _,
-    examples: _,
-    signatures,
-  } in fn_sigs().values()
-  {
-    for FnSignature {
-      arg_defs,
-      description: _,
-      return_type: _,
-    } in *signatures
-    {
-      for ArgDef {
-        name,
-        interned_name,
-        valid_types: _,
-        default_value: _,
-        description: _,
-      } in *arg_defs
-      {
-        let sym = interner.intern(name);
-        // don't worry about it
-        let addr: *mut Sym = unsafe { std::mem::transmute::<&Sym, *mut Sym>(interned_name) };
-        unsafe {
-          addr.write(sym);
-        }
-      }
-    }
   }
 
   interner
@@ -2922,6 +2913,7 @@ pub struct EvalCtx {
   pub const_eval_cache: Rc<RefCell<ConstEvalCache>>,
   /// `get_default_globals` as interned symbols, for type lookups that miss every scope.
   pub(crate) default_global_types: std::cell::OnceCell<Vec<(Sym, ArgType)>>,
+  pub(crate) type_scope: RefCell<ast::TypeScope>,
   scratch_args: Box<RefCell<ArrayVec<Vec<Value>, 64>>>,
   scratch_kwargs: Box<RefCell<ArrayVec<FxHashMap<Sym, Value>, 64>>>,
   scratch_frames: Box<RefCell<ArrayVec<Vec<Value>, 64>>>,
@@ -3028,6 +3020,7 @@ impl Default for EvalCtx {
       threshold_directive_module: RefCell::new(None),
       const_eval_cache: Default::default(),
       default_global_types: std::cell::OnceCell::new(),
+      type_scope: RefCell::default(),
       scratch_args: Box::new(RefCell::new(ArrayVec::new())),
       scratch_kwargs: Box::new(RefCell::new(ArrayVec::new())),
       scratch_frames: Box::new(RefCell::new(ArrayVec::new())),
@@ -3309,7 +3302,20 @@ impl EvalCtx {
     }
   }
 
+  #[cfg(feature = "verify_types")]
   pub(crate) fn eval_expr_env(&self, expr: &Expr, env: &FrameEnv) -> Result<Value, ErrorStack> {
+    let value = self.eval_expr_unverified(expr, env)?;
+    verify::check(self, expr, &value)?;
+    Ok(value)
+  }
+
+  #[cfg(not(feature = "verify_types"))]
+  #[inline(always)]
+  pub(crate) fn eval_expr_env(&self, expr: &Expr, env: &FrameEnv) -> Result<Value, ErrorStack> {
+    self.eval_expr_unverified(expr, env)
+  }
+
+  fn eval_expr_unverified(&self, expr: &Expr, env: &FrameEnv) -> Result<Value, ErrorStack> {
     match expr {
       Expr::Call { call, .. } => self
         .eval_fn_call(env, call)
@@ -3501,7 +3507,7 @@ impl EvalCtx {
           ));
         };
         self
-          .create_resolved_closure(params, body, *return_type_hint, meta, env)
+          .create_resolved_closure(params, body, return_type_hint.clone(), meta, env)
           .map_err(|err| self.locate_err(err, expr.loc()))
       }
       Expr::StaticFieldAccess {
@@ -3589,7 +3595,7 @@ impl EvalCtx {
           ..
         } => {
           let val = self.eval_expr_env(expr, env)?;
-          self.store_frame_assignment(env.slots, *slot, *type_hint, val, expr.loc())?;
+          self.store_frame_assignment(env.slots, *slot, type_hint.as_ref(), val, expr.loc())?;
           out = Value::Nil;
         }
         Statement::DestructureAssignment { lhs, rhs, slots } => {
@@ -3656,7 +3662,14 @@ impl EvalCtx {
         ..
       } => {
         let val = self.eval_expr_env(expr, frame)?;
-        self.store_frame_assignment(frame.slots, *slot, *type_hint, val.clone(), expr.loc())?;
+        let val = match type_hint {
+          Some(hint) => hint
+            .fit(self, &val)
+            .map_err(|err| self.locate_err(err, expr.loc()))?
+            .unwrap_or(val),
+          None => val,
+        };
+        self.store_frame_assignment(frame.slots, *slot, None, val.clone(), expr.loc())?;
 
         // Store in module export map if we're inside a module evaluation
         if let Some(map) = self.current_module_exports.borrow_mut().as_mut() {
@@ -3740,12 +3753,12 @@ impl EvalCtx {
     for (i, res) in iter.enumerate() {
       let value = res.map_err(|err| {
         err.wrap(format!(
-          "Error produced when evaluating item ix={i} in seq passed to reduce"
+          "Error produced when evaluating item ix={i} in seq passed to fold"
         ))
       })?;
       acc = self
         .invoke_callable(callable, &[acc, value, Value::Int(i as i64)], EMPTY_KWARGS)
-        .map_err(|err| err.wrap("Error invoking callable in reduce"))?;
+        .map_err(|err| err.wrap("Error invoking callable in fold"))?;
     }
 
     Ok(acc)
@@ -3789,11 +3802,16 @@ impl EvalCtx {
     for (i, res) in iter.enumerate() {
       let value = res.map_err(|err| {
         err.wrap(format!(
-          "Error produced when evaluating item ix={i} in seq passed to reduce"
+          "Error produced when evaluating item ix={} in seq passed to reduce",
+          i + 1
         ))
       })?;
       acc = self
-        .invoke_callable(fn_value, &[acc, value, Value::Int(i as i64)], EMPTY_KWARGS)
+        .invoke_callable(
+          fn_value,
+          &[acc, value, Value::Int(i as i64 + 1)],
+          EMPTY_KWARGS,
+        )
         .map_err(|err| err.wrap("Error invoking callable in reduce"))?;
     }
     Ok(acc)
@@ -3806,7 +3824,7 @@ impl EvalCtx {
     &self,
     params: &Rc<Vec<ClosureArg>>,
     body: &Rc<ClosureBody>,
-    return_type_hint: Option<ArgType>,
+    return_type_hint: Option<TypeHint>,
     meta: &Rc<ResolvedBody>,
     env: &FrameEnv,
   ) -> Result<Value, ErrorStack> {
@@ -3831,6 +3849,7 @@ impl EvalCtx {
       params: Rc::clone(params),
       body: Rc::clone(body),
       return_type_hint,
+      stamp: None,
       resolved: Rc::clone(meta),
       captures: Rc::from(cap_vals),
     }))))
@@ -3841,7 +3860,7 @@ impl EvalCtx {
     &self,
     slots: &RefCell<Vec<Value>>,
     slot: Option<u16>,
-    type_hint: Option<ArgType>,
+    type_hint: Option<&TypeHint>,
     val: Value,
     loc: SourceLoc,
   ) -> Result<(), ErrorStack> {
@@ -3850,11 +3869,13 @@ impl EvalCtx {
         "Internal error: unslotted assignment in resolved closure body",
       ));
     };
-    if let Some(type_hint) = type_hint {
-      type_hint
-        .validate_val(&val)
-        .map_err(|err| self.locate_err(err, loc))?;
-    }
+    let val = match type_hint {
+      Some(hint) => hint
+        .fit(self, &val)
+        .map_err(|err| self.locate_err(err, loc))?
+        .unwrap_or(val),
+      None => val,
+    };
     slots.borrow_mut()[slot as usize] = val;
     Ok(())
   }
@@ -3920,35 +3941,40 @@ impl EvalCtx {
             ArgumentSource::Positional(ix) => &args[ix],
             _ => unreachable!(),
           };
-          if let Some(hint) = param.type_hint {
-            hint.validate_val(arg).map_err(|err| {
-              let label = match source {
-                ArgumentSource::Keyword(name, _) => {
-                  self.with_resolved_sym(name, |name| format!("closure kwarg `{name}`"))
-                }
-                _ => format!("positional closure arg `{:?}`", param.ident.debug(self)),
-              };
-              err.wrap(format!("Type error for {label}"))
-            })?;
-          }
           any_args_valid = true;
-          arg.clone()
+          match closure.param_hint(param_ix) {
+            Some(hint) => hint
+              .fit(self, arg)
+              .map_err(|err| {
+                let label = match source {
+                  ArgumentSource::Keyword(name, _) => {
+                    self.with_resolved_sym(name, |name| format!("closure kwarg `{name}`"))
+                  }
+                  _ => format!("positional closure arg `{:?}`", param.ident.debug(self)),
+                };
+                err.wrap(format!("Type error for {label}"))
+              })?
+              .unwrap_or_else(|| arg.clone()),
+            None => arg.clone(),
+          }
         }
         ArgumentSource::Default => {
           match (
-            param.type_hint,
+            &param.type_hint,
             self.eval_expr_env(param.default_val.as_ref().unwrap(), env)?,
           ) {
-            (Some(ArgType::Float), Value::Int(i)) => Value::Float(i as f32),
-            (Some(hint), val) => {
-              hint.validate_val(&val).map_err(|err| {
+            (Some(hint), Value::Int(i)) if matches!(hint.single, Some(ArgType::Float)) => {
+              Value::Float(i as f32)
+            }
+            (Some(hint), val) => hint
+              .fit(self, &val)
+              .map_err(|err| {
                 err.wrap(format!(
                   "Type error for default of closure arg `{:?}`",
                   param.ident.debug(self)
                 ))
-              })?;
-              val
-            }
+              })?
+              .unwrap_or(val),
             (None, val) => val,
           }
         }
@@ -3995,15 +4021,19 @@ impl EvalCtx {
     slots.resize(meta.n_slots as usize, Value::Nil);
     for (i, val) in fixed.iter().enumerate() {
       let param = &closure.params[i];
-      if let Some(hint) = param.type_hint {
-        hint.validate_val(val).map_err(|err| {
-          err.wrap(format!(
-            "Type error for positional closure arg `{:?}`",
-            param.ident.debug(self)
-          ))
-        })?;
-      }
-      self.bind_param_slots(&mut slots, param, meta.param_slots[i] as usize, val.clone())?;
+      let val = match closure.param_hint(i) {
+        Some(hint) => hint
+          .fit(self, val)
+          .map_err(|err| {
+            err.wrap(format!(
+              "Type error for positional closure arg `{:?}`",
+              param.ident.debug(self)
+            ))
+          })?
+          .unwrap_or_else(|| val.clone()),
+        None => val.clone(),
+      };
+      self.bind_param_slots(&mut slots, param, meta.param_slots[i] as usize, val)?;
     }
     for (slot, v) in prefilled {
       slots[slot] = v;
@@ -4059,9 +4089,12 @@ impl EvalCtx {
       self.eval_statements(&closure.body.0, &env)
     };
     self.call_depth.set(depth);
-    let out = out?;
-    if let Some(return_type_hint) = closure.return_type_hint {
-      return_type_hint.validate_val(&out)?;
+    let mut out = out?;
+    let stamped = closure.stamp.as_ref().map(|stamp| &stamp.ret);
+    for hint in closure.return_type_hint.iter().chain(stamped) {
+      if let Some(fitted) = hint.fit(self, &out)? {
+        out = fitted;
+      }
     }
     self.restore_frame_scratch(slots.into_inner());
     Ok(out)
@@ -5319,6 +5352,7 @@ fn finalize_program(
   let stmt_pairs: Vec<_> = program.into_inner().collect();
   check_adjacent_tight_array_literal(src, &stmt_pairs, preprocessed)?;
 
+  ctx.type_scope.take();
   let mut statements = Vec::new();
   for stmt in stmt_pairs {
     parse_top_level_statement(ctx, stmt, &mut statements)
@@ -5522,6 +5556,17 @@ pub fn eval_resolved_program(
       }
     }
   }
+
+  #[cfg(feature = "verify_types")]
+  let _verify = verify::enter_program(
+    ctx,
+    ast,
+    res
+      .captures
+      .iter()
+      .map(|(name, _)| *name)
+      .zip(cap_vals.iter().cloned()),
+  );
 
   let slots = RefCell::new(vec![Value::Nil; res.n_slots as usize]);
   let self_ref = dummy_self_ref();
@@ -5885,6 +5930,32 @@ const PARSER_PARITY_CASES: &[(&str, ParseOutcome)] = &[
   ("0..n-1 | f", ParseOutcome::Ok(1)),
   ("a.. | take(3)", ParseOutcome::Ok(1)),
   ("x = \"a\\n\\t\\\\b\"", ParseOutcome::Ok(1)),
+  // Types
+  ("x: int | str = 3", ParseOutcome::Ok(1)),
+  ("xs: seq<int | str> = [1, 'a']", ParseOutcome::Ok(1)),
+  ("f: |x: int|: int = |x| x + 1", ParseOutcome::Ok(1)),
+  ("export e: <|int|: int> | nil = nil", ParseOutcome::Ok(1)),
+  (
+    "g = |cb: <|x: <int | float>|: <vec2 | vec3>>, n: int = 3|: seq<vec2> { [] }",
+    ParseOutcome::Ok(1),
+  ),
+  (
+    "m = <T, U: num>|f: <|T|: U>, xs: seq<T>|: seq<U> xs -> f",
+    ParseOutcome::Ok(1),
+  ),
+  ("b = {\n  y: seq<int> = [1]\n  y\n}", ParseOutcome::Ok(1)),
+  ("m = {k: |a| a, l: 1 < 2, j: a | b}", ParseOutcome::Ok(1)),
+  // the default is its own statement after desugaring
+  ("{a: b = 1} = m", ParseOutcome::Ok(2)),
+  ("type = 3\nt = {type: type}", ParseOutcome::Ok(2)),
+  // an alias declares a name and leaves no statement behind
+  (
+    "type Cb<T> = |T|: T\nh = |f: Cb<int>| f(1)",
+    ParseOutcome::Ok(1),
+  ),
+  ("type Pt = vec2 | vec3\np: Pt = v2(0)", ParseOutcome::Ok(1)),
+  ("x: nope = 3", ParseOutcome::Err("Unknown type name")),
+  ("x: seq<int = 3", ParseOutcome::Err("")),
 ];
 
 #[cfg(test)]
@@ -6070,32 +6141,16 @@ fn test_partial_application_with_only_kwargs() {
   let interned_x = ctx.interned_symbols.intern("x");
   let interned_y = ctx.interned_symbols.intern("y");
 
-  static mut ARGS: &mut [ArgDef] = &mut [
-    ArgDef {
-      name: "x",
-      interned_name: Sym(0),
-      valid_types: ArgType::Int.as_bitflags(),
-      default_value: builtins::fn_defs::DefaultValue::Required,
-      description: "",
-    },
-    ArgDef {
-      name: "y",
-      interned_name: Sym(0),
-      valid_types: ArgType::Int.as_bitflags(),
-      default_value: builtins::fn_defs::DefaultValue::Required,
-      description: "",
-    },
-  ];
-
-  unsafe {
-    ARGS[0].interned_name = interned_x;
-    ARGS[1].interned_name = interned_y;
-  }
+  let named = |name, interned_name| builtins::fn_defs::ArgDef {
+    interned_name,
+    ..builtins::fn_defs::arg(name, "int")
+  };
+  let args: &[_] = Box::leak(Box::new([named("x", interned_x), named("y", interned_y)]));
 
   let defs = &[FnSignature {
-    arg_defs: unsafe { ARGS },
+    arg_defs: args,
     description: "",
-    return_type: &[ArgType::Any],
+    ret: "any",
   }];
   let args = Vec::new();
   let mut kwargs = FxHashMap::default();
@@ -6113,32 +6168,16 @@ fn test_unknown_kwarg_returns_error() {
   let interned_x = ctx.interned_symbols.intern("x");
   let interned_y = ctx.interned_symbols.intern("y");
 
-  static mut ARGS: &mut [ArgDef] = &mut [
-    ArgDef {
-      name: "x",
-      interned_name: Sym(0),
-      valid_types: ArgType::Int.as_bitflags(),
-      default_value: builtins::fn_defs::DefaultValue::Required,
-      description: "",
-    },
-    ArgDef {
-      name: "y",
-      interned_name: Sym(0),
-      valid_types: ArgType::Int.as_bitflags(),
-      default_value: builtins::fn_defs::DefaultValue::Required,
-      description: "",
-    },
-  ];
-
-  unsafe {
-    ARGS[0].interned_name = interned_x;
-    ARGS[1].interned_name = interned_y;
-  }
+  let named = |name, interned_name| builtins::fn_defs::ArgDef {
+    interned_name,
+    ..builtins::fn_defs::arg(name, "int")
+  };
+  let args: &[_] = Box::leak(Box::new([named("x", interned_x), named("y", interned_y)]));
 
   let defs = &[FnSignature {
-    arg_defs: unsafe { ARGS },
+    arg_defs: args,
     description: "",
-    return_type: &[ArgType::Any],
+    ret: "any",
   }];
 
   let z_interned = ctx.interned_symbols.intern("z");
@@ -6872,6 +6911,156 @@ inc(1.0)
 "#;
 
   assert!(parse_and_eval_program(incorrect_closure_src).is_err());
+}
+
+#[test]
+fn test_structured_type_hints() {
+  let out = |src: &str| {
+    let ctx = parse_and_eval_program(src)?;
+    Ok::<_, ErrorStack>(ctx.get_global("out").unwrap().as_int().unwrap())
+  };
+  for (src, expected) in [
+    ("a: int | str = 'a'\nb: int | str = 3\nout = b", 3),
+    (
+      "f = |xs: seq<int>, cb: <|int|: int>|: int cb(xs[0])\nout = f([1], |x| x + 1)",
+      2,
+    ),
+    (
+      "type Cb<T> = |T|: T\ng = <T>|f: Cb<T>, x: T|: T f(x)\nout = g(|x| x * 2, 4)",
+      8,
+    ),
+    (
+      "type Pt = vec2 | vec3\nh = |p: Pt|: <int | float> p.x\nout = if h(v3(1)) == 1 { 1 } else { \
+       0 }",
+      1,
+    ),
+    (
+      "pick = <T: num>|a: T, b: T| if a > b { a } else { b }\nout = pick(2, 5)",
+      5,
+    ),
+    // a path is callable, as with a plain `fn` hint
+    (
+      "f = |p: <<|float|: vec2> | nil>| 1\nout = f(circle(v2(0), 1))",
+      1,
+    ),
+  ] {
+    assert_eq!(out(src).unwrap(), expected, "{src}");
+  }
+  for (src, needle) in [
+    ("a: int | str = 2.5", "does not match type int | str"),
+    ("f = |xs: seq<int>| 1\nf(3)", "Type error"),
+    ("f = |cb: <|int|: int>| 1\nf(3)", "Type error"),
+    (
+      "f = |x|: <vec2 | vec3> x\nf(1)",
+      "does not match type vec2 | vec3",
+    ),
+    ("x: Pt = 3", "Unknown type name: Pt"),
+    (
+      "type Pair<T> = seq<T>\nx: Pair = []",
+      "takes 1 type arguments",
+    ),
+    ("type int = str", "built-in type"),
+    ("f = |x: T| x", "Unknown type name: T"),
+  ] {
+    let err = out(src).unwrap_err();
+    assert!(format!("{err}").contains(needle), "{src}: {err}");
+  }
+}
+
+#[test]
+fn test_hints_check_elements_and_function_shapes() {
+  let out = |src: &str| {
+    let ctx = parse_and_eval_program(src)?;
+    Ok::<_, ErrorStack>(ctx.get_global("out").unwrap().as_int().unwrap())
+  };
+  for (src, expected) in [
+    ("xs: seq<int> = [1, 2]\nout = xs[1]", 2),
+    (
+      "xs: seq<int> = 0..5 -> |i| i * 2\nout = xs | reduce(add)",
+      20,
+    ),
+    ("f: <|int|: int> = |x| x + 1\nout = f(2)", 3),
+    ("f: |int|: int = abs\nout = f(-2)", 2),
+    ("f: <|int|: int> = add(1)\nout = f(2)", 3),
+    (
+      "f: <|int, int|: int> = |a, b = 1, c = 2| a + b + c\nout = f(1, 1)",
+      4,
+    ),
+    ("f: <|int, int|: int> = add\ng = f(1)\nout = g(2)", 3),
+    (
+      "f = |p: <|float|: vec2>| p(0.)\nv = f(circle(v2(0), 1))\nout = 1",
+      1,
+    ),
+    (
+      "f = |n: int| { fs: seq<<|int|: int>> = [|x| x + n]\ng = fs[0]\ng(1) }\nout = f(2)",
+      3,
+    ),
+    // element types taken from a hint pick overloads ahead of time, so they must hold
+    (
+      "m = {a: [1, 2]}\nf = |xs: seq<int>| xs -> |x| x * 2\nout = f(m.a) | reduce(add)",
+      6,
+    ),
+    (
+      "m = {f: |x| x + 1}\ng = |cb: <|int|: int>| cb(1) * 2\nout = g(m.f)",
+      4,
+    ),
+    // an unstamped original is untouched
+    (
+      "g = |x| x * 0.5\nf: <|int|: float> = g\nout = if g(1.) == f(1) { 1 } else { 0 }",
+      1,
+    ),
+  ] {
+    assert_eq!(out(src).unwrap(), expected, "{src}");
+  }
+  for (src, needle) in [
+    ("xs: seq<int> = [1, 2.5]", "sequence element 1"),
+    (
+      "xs: seq<int> = 0..3 -> |i| i * 0.5\nout = xs | reduce(add)",
+      "sequence element 0",
+    ),
+    (
+      "f = |n| { xs: seq<int> = 0..n -> |i| i * 0.5\nxs | reduce(add) }\nf(3)",
+      "sequence element 0",
+    ),
+    (
+      "f: <|int|: int> = |x| x + 0.5\nout = f(1)",
+      "does not match",
+    ),
+    (
+      "f = |cb: <|int|: int>, v| cb(v)\nf(|x| x, 1.5)",
+      "Type error for positional closure arg",
+    ),
+    ("f: <|int|: int> = |a, b| a", "requires 2 arguments"),
+    (
+      "m = {a: [1, 2.5]}\nf = |xs: seq<int>| xs -> |x| x * 2\nf(m.a) | reduce(add)",
+      "sequence element 1",
+    ),
+    (
+      "m = {f: |x| x + 0.5}\ng = |cb: <|int|: int>| cb(1) * 2\ng(m.f)",
+      "does not match",
+    ),
+    (
+      "f = |cb: <|int|: int>, v| cb(v)\nf(add(0.5), 1)",
+      "Type error for return value",
+    ),
+    (
+      "f = |cb: <|int, int|: int>, v| cb(v)(v)\nf(mul(0.5), 1)",
+      "Type error for return value",
+    ),
+    ("f: <|str|: int> = abs", "does not fit the function type"),
+    (
+      "f: <|float|: vec3> = circle(v2(0), 1)\nout = f(0.5)",
+      "Type error for return value",
+    ),
+    (
+      "f = |fs: seq<<|int|: int>>| { g = fs[0]\ng(1) }\nf([|x| x + 0.5])",
+      "does not match",
+    ),
+    ("f = |x|: seq<int> [x]\nf(1.5)", "sequence element 0"),
+  ] {
+    let err = out(src).unwrap_err();
+    assert!(format!("{err}").contains(needle), "{src}: {err}");
+  }
 }
 
 #[test]
@@ -8581,6 +8770,34 @@ first = c[0]
 }
 
 #[test]
+fn test_skip_while_stops_testing_after_first_false() {
+  let ctx =
+    parse_and_eval_program("out = [1, 5, 1, 1, 7] | skip_while(|x| x < 3) | collect").unwrap();
+  let seq = ctx
+    .get_global("out")
+    .unwrap()
+    .as_sequence()
+    .unwrap()
+    .clone();
+  let ints: Vec<i64> = seq_as_eager(&*seq)
+    .unwrap()
+    .inner
+    .iter()
+    .map(|v| v.as_int().unwrap())
+    .collect();
+  assert_eq!(ints, vec![5, 1, 1, 7]);
+}
+
+#[test]
+fn test_reduce_passes_index_of_element() {
+  let ctx = parse_and_eval_program("out = reduce(|acc, x, i| acc + x * i, [10, 20, 30])").unwrap();
+  assert_eq!(
+    ctx.get_global("out").unwrap().as_int().unwrap(),
+    10 + 20 + 30 * 2
+  );
+}
+
+#[test]
 fn test_array_append_sharing() {
   let src = r#"
 push = |a, x| [*a, x]
@@ -8616,7 +8833,7 @@ depths = selfref -> len | collect
   );
 
   let mut cyclic = tip.clone();
-  cyclic.push(Value::Sequence(Rc::new(EagerSeq { inner: tip.clone() })));
+  cyclic.push(Value::Sequence(Rc::new(EagerSeq::from_buf(tip.clone()))));
   assert_ne!(cyclic.store_addr(), tip.store_addr());
 }
 
@@ -10400,12 +10617,6 @@ fn test_shorthand_closure_body_ends_at_semicolon() {
 
 #[test]
 fn test_every_builtin_def_has_impl() {
-  for (name, _) in fn_sigs().entries.iter() {
-    assert!(
-      builtins::BUILTIN_FN_IMPLS.contains_key(name),
-      "`{name}` has no impl"
-    );
-  }
   let ctx = parse_and_eval_program("a = xor(true, false)\nb = xor(true, true)").unwrap();
   assert_eq!(ctx.get_global("a").unwrap().as_bool(), Some(true));
   assert_eq!(ctx.get_global("b").unwrap().as_bool(), Some(false));

@@ -623,7 +623,6 @@ dependencies = [
  "pest",
  "pest_derive",
  "phf",
- "phf_shared",
  "png",
  "point_distribute",
  "rand 0.10.3",

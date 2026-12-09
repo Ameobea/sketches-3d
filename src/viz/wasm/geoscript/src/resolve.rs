@@ -26,7 +26,9 @@ use crate::{
     ProgramResolution, ResolvedBody, Statement, TopLevelStatement, VarRes,
   },
   builtins::{fn_defs::get_builtin_fn_sig_entry_ix, resolve_builtin_impl, FUNCTION_ALIASES},
-  get_default_globals, ArgType, Callable, Closure, ErrorStack, EvalCtx, Program, Scope, Sym, Value,
+  get_default_globals,
+  ty::TypeHint,
+  Callable, Closure, ErrorStack, EvalCtx, Program, Scope, Sym, Value,
 };
 
 #[derive(Default)]
@@ -384,7 +386,7 @@ pub(crate) fn resolve_new_closure(
   scope: &Scope,
   mut params: Rc<Vec<ClosureArg>>,
   mut body: Rc<ClosureBody>,
-  return_type_hint: Option<ArgType>,
+  return_type_hint: Option<TypeHint>,
 ) -> Result<Closure, ErrorStack> {
   let mut r = Resolver::default();
   let meta = r.slot_closure(None, &mut params, &mut body);
@@ -416,6 +418,7 @@ pub(crate) fn resolve_new_closure(
     params,
     body,
     return_type_hint,
+    stamp: None,
     resolved: Rc::new(meta),
     captures: Rc::from(cap_vals),
   })

@@ -113,7 +113,7 @@
 13_control_flow array_reduce[0] 32x32x1 hash=4b750fb3b537eec7 mean=0.701418 min=0.015625 max=1.278289
 13_control_flow captured_weights[0] 32x32x1 hash=02aa1fec70ce1f53 mean=-0.000389 min=-0.017525 max=0.017154
 13_control_flow guard_in_loop[0] 32x32x1 hash=158e2ba30a10bf38 mean=-0.043550 min=-1.962779 max=1.921262
-13_control_flow reduce_index[0] 32x32x1 hash=839466af0a3835fb mean=-0.099543 min=-4.486351 max=4.391457
+13_control_flow reduce_index[0] 32x32x1 hash=04f048df5f8a266a mean=-0.223971 min=-10.094292 max=9.880777
 13_control_flow any_all[0] 32x32x1 hash=15cb979cc6da46e8 mean=0.413086 min=0.000000 max=1.000000
 13_control_flow structural_ops[0] 32x32x1 hash=77311b45ef9b2d5a mean=-0.298628 min=-13.459055 max=13.174370
 13_control_flow pinned_bounds[0] 32x32x1 hash=6b959ed3ddb0c00f mean=-0.024886 min=-1.121588 max=1.097864

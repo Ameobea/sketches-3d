@@ -56,6 +56,10 @@ pub struct AnalysisDiagnostic {
 #[derive(Clone, Debug, SerJson)]
 pub struct HoverInfo {
   pub content: String,
+  /// The binding's type when `content` ends with `: <type>`, for the client to highlight.
+  pub ty: Option<String>,
+  /// More about the binding, shown under `content`.
+  pub detail: Option<String>,
   pub builtin: Option<BuiltinDocs>,
   /// Overload matched at a call site, when known.
   pub active_signature: Option<usize>,
@@ -181,8 +185,9 @@ impl AnalysisCtx {
       builtin_names.insert(alias.to_string());
     }
 
+    let eval_ctx = EvalCtx::default();
     AnalysisCtx {
-      eval_ctx: EvalCtx::default(),
+      eval_ctx,
       builtin_names,
     }
   }
@@ -758,8 +763,8 @@ y = x
       .hover("v = {\n  if 1 > 0 { break 1 }\n  2.5\n}", 1, 1, false, "")
       .unwrap();
     assert!(
-      hover.content.contains("int") && hover.content.contains("float"),
-      "Expected 'int | float' union in hover, got: {}",
+      hover.content.contains("num"),
+      "Expected 'num' in hover, got: {}",
       hover.content
     );
 
@@ -1046,8 +1051,8 @@ base = spectral_noise(
 
   #[test]
   fn test_pipeline_into_fully_applied_call_with_unknown_args() {
-    // The v3 coords are closure params of unknown type, but `v3(x, y, 10)` is still statically a
-    // complete `vec3` (matched by arity), so the `mesh | vec3` error must still surface.
+    // The v3 coords are closure params of unknown type, so `v3(x, y, 10)` is a `vec3` or a
+    // texture; neither can follow `mesh |`, so the error must still surface.
     let src = "f = |x, y| box(0.8, 0.8, 20) | v3(x, y, 10)";
     let result = analyze(src);
     assert!(
@@ -1387,7 +1392,7 @@ my_fn = |x: int|: int {
       .hover("f = |x: int|: int { x + 1 }", 1, 1, false, "")
       .expect("hover for `f`");
     assert!(
-      hover.content.contains("fn(") && hover.content.contains("→"),
+      hover.content.contains("|x: int|: int"),
       "expected callable signature in hover, got: {}",
       hover.content
     );

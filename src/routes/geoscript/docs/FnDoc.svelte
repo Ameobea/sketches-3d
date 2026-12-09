@@ -29,7 +29,7 @@
           <span class="arg">
             <span class="arg-name">{arg.name || '...'}</span>
             {#if arg.name}<span>{': '}</span>{/if}
-            <span class="arg-types">{arg.valid_types.join(' | ')}</span>
+            <span class="arg-types">{arg.ty}</span>
             {#if arg.default_value !== 'Required'}
               <span class="arg-default">{arg.default_value.Optional[0]}</span>
             {/if}
@@ -39,12 +39,7 @@
         {/each}
         <span>)</span>
         <span>{': '}</span>
-        {#each sig.return_type as ty, k}
-          <span class="return-type">{ty}</span>
-          {#if k < sig.return_type.length - 1}
-            {'|'}
-          {/if}
-        {/each}
+        <span class="return-type">{sig.return_ty}</span>
       </div>
       {#if sig.description}
         <div class="sig-description" use:richText={sig.description}></div>
@@ -58,13 +53,24 @@
                 <div class="arg-def">
                   {#if arg.name}
                     <span class="arg-name">{arg.name}</span>
-                    <span class="arg-types" style="margin-left: -9px">: {arg.valid_types.join(' | ')}</span>
+                    <span class="arg-types" style="margin-left: -9px">: {arg.ty}</span>
                     {#if arg.default_value !== 'Required'}
                       <span class="arg-default" style="margin-left: -8px">
                         {arg.default_value.Optional[0]}
                       </span>
                     {/if}
                     {#if arg.description}<div class="arg-desc" use:richText={arg.description}></div>{/if}
+                    {#if arg.callback.length}
+                      <ul class="callback-params">
+                        {#each arg.callback as [name, ty, doc]}
+                          <li>
+                            <span class="arg-name">{name}</span>
+                            <span class="arg-types" style="margin-left: -9px">: {ty}</span>
+                            {#if doc}<span class="arg-desc" use:richText={doc}></span>{/if}
+                          </li>
+                        {/each}
+                      </ul>
+                    {/if}
                   {:else}
                     <span class="arg-name">...</span>
                   {/if}
@@ -164,6 +170,11 @@
 
   .return-type {
     color: #fabd2f;
+  }
+
+  .arg-types,
+  .return-type {
+    font-variant-ligatures: none;
   }
 
   .arg-name,

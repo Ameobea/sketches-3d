@@ -14,8 +14,15 @@ use geoscript::{
 fn real_dynamic_profile_infers_every_intermediate_path() {
   let src = include_str!("../test_data/dynamic_profile.geo");
   let ctx = AnalysisCtx::new();
+  // `.. | first | scale(..)` may pass nil on: a warning, not an error
   let diagnostics = ctx.analyze(src, false, "").diagnostics;
-  assert!(diagnostics.is_empty(), "{diagnostics:?}");
+  let errors = |d: &&crate::AnalysisDiagnostic| d.severity == crate::DiagnosticSeverity::Error;
+  assert_eq!(
+    diagnostics.iter().filter(errors).count(),
+    0,
+    "{diagnostics:?}"
+  );
+  assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
   let program = geoscript::parse_program_src(&ctx.eval_ctx, src).unwrap();
   let analysis = Analysis::build(&ctx.eval_ctx, &program);
   let mut count = 0;
@@ -28,7 +35,7 @@ fn real_dynamic_profile_infers_every_intermediate_path() {
         == Some(true)
     {
       assert!(
-        matches!(def.ty, AbstractType::Concrete(ArgType::Path)),
+        matches!(def.ty.as_single_arg_type(), Some(ArgType::Path)),
         "{def:?}"
       );
       let (line, col) = ctx.eval_ctx.resolve_loc(def.loc);
@@ -60,7 +67,11 @@ result = p(2.0)"#;
   assert_eq!(help.docs.signatures[0].params.len(), 1);
   assert_eq!(help.docs.signatures[0].params[0].name, "b");
   let hover = ctx.hover(src, 2, 1, false, "").unwrap();
-  assert!(hover.content.contains("fn(b: float)"), "{hover:?}");
+  assert!(hover.content.contains("|b: float|: int"), "{hover:?}");
+
+  let src = "f = |a, b| a\np = f(1)";
+  let hover = ctx.hover(src, 2, 1, false, "").unwrap();
+  assert!(hover.content.contains("|b|: ?"), "{hover:?}");
 }
 
 #[test]
@@ -94,7 +105,13 @@ fn assert_result(src: &str, expected: &str) {
     Some(expected),
     "{src}"
   );
-  assert_eq!(runtime_type(src, "result").as_str(), expected, "{src}");
+  // the runtime tag has no element type
+  let runtime = runtime_type(src, "result");
+  assert_eq!(
+    runtime.as_str(),
+    expected.split('<').next().unwrap(),
+    "{src}"
+  );
 }
 
 #[test]
@@ -129,7 +146,7 @@ result = f(1)"#;
     r#"f = |a: int, b: int| a+b
 p = f(1)
 result = [1, 2, 3] -> p | collect"#,
-    "seq",
+    "seq<int>",
   );
 }
 
@@ -270,7 +287,7 @@ result = profile"#;
         == Some(true)
     }) {
       assert!(
-        matches!(def.ty, AbstractType::Concrete(ArgType::Path)),
+        matches!(def.ty.as_single_arg_type(), Some(ArgType::Path)),
         "{name}: {:?}",
         def.ty
       );
@@ -281,18 +298,18 @@ result = profile"#;
     .iter()
     .find(|call| ctx.eval_ctx.resolve_loc(call.loc).0 == 3)
     .unwrap();
-  assert_eq!(first_lerp.matched_sig_ix, None);
+  assert_eq!(first_lerp.matched_sig_ix, Some(0));
   let AbstractType::Callable(callable) = core_type(src) else {
     panic!("expected callable");
   };
   assert!(matches!(
-    *callable.return_type,
-    AbstractType::Concrete(ArgType::Path)
+    callable.return_type.as_single_arg_type(),
+    Some(ArgType::Path)
   ));
   let args = [
     AbstractType::Unknown,
     AbstractType::Unknown,
-    AbstractType::Concrete(ArgType::Float),
+    AbstractType::of(ArgType::Float),
   ];
   let result = resolve_builtin_call(
     &ctx.eval_ctx,
@@ -301,8 +318,8 @@ result = profile"#;
     &[],
   );
   assert!(matches!(
-    result.return_ty,
-    AbstractType::Concrete(ArgType::Path)
+    result.return_ty.as_single_arg_type(),
+    Some(ArgType::Path)
   ));
   assert_eq!(result.matched_signature, None);
   assert!(result.error.is_none());
@@ -312,7 +329,7 @@ result = profile"#;
     &[
       AbstractType::Unknown,
       AbstractType::Unknown,
-      AbstractType::Concrete(ArgType::String),
+      AbstractType::of(ArgType::String),
     ],
     &[],
   );
@@ -326,7 +343,10 @@ fn uncertain_complete_and_partial_outcomes_stay_distinct() {
   let result = resolve_call(
     &ctx,
     &target,
-    &[AbstractType::Union(vec![ArgType::Int, ArgType::Vec2])],
+    &[AbstractType::from_return_type(&[
+      ArgType::Int,
+      ArgType::Vec2,
+    ])],
     &[],
   );
   assert_eq!(result.matched_signature, None);
@@ -337,10 +357,7 @@ fn uncertain_complete_and_partial_outcomes_stay_distinct() {
   let partial = resolve_call(
     &ctx,
     &target,
-    &[
-      AbstractType::Concrete(ArgType::Float),
-      AbstractType::Unknown,
-    ],
+    &[AbstractType::of(ArgType::Float), AbstractType::Unknown],
     &[],
   );
   assert!(partial.return_ty.possible_type_flags() & ArgType::Callable.as_bitflags() != 0);
@@ -368,8 +385,8 @@ fn known_results_flow_through_dynamic_builtin_calls() {
     panic!("expected callable");
   };
   assert!(matches!(
-    *callable.return_type,
-    AbstractType::Concrete(ArgType::Path)
+    callable.return_type.as_single_arg_type(),
+    Some(ArgType::Path)
   ));
   // Optimizing the still-dynamic closure must also accept the inferred path intermediates.
   geoscript::optimizer::optimize_ast(&ctx, &mut program).unwrap();

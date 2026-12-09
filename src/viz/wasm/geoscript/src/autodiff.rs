@@ -178,7 +178,7 @@ impl<'a> DerivCtx<'a> {
     }
     let ctx = self.ctx;
     let ty = match known {
-      Some(ty) => AbstractType::Concrete(ty),
+      Some(ty) => AbstractType::of(ty),
       None => infer_expr(ctx, &mut self.type_env, &expr),
     };
     let sym = self.fresh("t");
@@ -188,7 +188,7 @@ impl<'a> DerivCtx<'a> {
       name: sym,
       name_loc: loc,
       expr,
-      type_hint: known,
+      type_hint: known.map(Into::into),
     });
     Expr::Ident {
       res: VarRes::Unresolved,
@@ -1626,9 +1626,9 @@ pub(crate) fn build_directional_derivative(
        parameter",
     ));
   };
-  let Some(param_ty) = param.type_hint else {
+  let Some(param_ty) = param.type_hint.as_ref().and_then(|hint| hint.single) else {
     return Err(ErrorStack::new(
-      "autodiff: the differentiated closure's parameter must have an explicit type annotation \
+      "autodiff: the differentiated closure's parameter must be annotated with a single type \
        (e.g. `|p: vec2| ...`)",
     ));
   };
@@ -1642,7 +1642,7 @@ pub(crate) fn build_directional_derivative(
 
   let mut type_env = TypeEnv::new(ctx);
   type_env.push_scope();
-  type_env.define(*param_sym, AbstractType::Concrete(param_ty));
+  type_env.define(*param_sym, AbstractType::of(param_ty));
 
   let mut dcx = DerivCtx {
     ctx,
@@ -1661,8 +1661,8 @@ pub(crate) fn build_directional_derivative(
         "autodiff: pass-through parameters of a differentiated closure must be plain names",
       ));
     };
-    if let Some(ty) = extra.type_hint {
-      dcx.type_env.define(*sym, AbstractType::Concrete(ty));
+    if let Some(ty) = extra.type_hint.as_ref().and_then(|hint| hint.single) {
+      dcx.type_env.define(*sym, AbstractType::of(ty));
     }
     dcx.env.insert(
       *sym,
@@ -1735,9 +1735,9 @@ pub(crate) fn build_gradient(ctx: &EvalCtx, input: &Closure) -> Result<Value, Er
        parameter",
     ));
   };
-  let Some(param_ty) = param.type_hint else {
+  let Some(param_ty) = param.type_hint.as_ref().and_then(|hint| hint.single) else {
     return Err(ErrorStack::new(
-      "autodiff: the `grad` closure's parameter must have an explicit type annotation",
+      "autodiff: the `grad` closure's parameter must be annotated with a single type",
     ));
   };
   let seeds: Vec<Value> = match param_ty {
@@ -2290,7 +2290,10 @@ du = deriv(phi, vec2(1, 0))
         "f = |p: vec2| p[0] * 2.0\nd = deriv(f, vec2(1, 0))",
         "parameter-dependent value",
       ),
-      ("f = |p| p * 2\nd = deriv(f, 1.0)", "type annotation"),
+      (
+        "f = |p| p * 2\nd = deriv(f, 1.0)",
+        "annotated with a single type",
+      ),
       (
         "f = |p: vec2|: vec3 { vec3(p.x, 0, p.y) }\nd = deriv(f, 1.0)",
         "does not match",

@@ -3,12 +3,16 @@ use geoscript::{builtins::fn_defs::FnDef, ty::AbstractType};
 use crate::{
   analysis::Analysis,
   format::{builtin_docs, format_arg_type, format_partial_application},
-  parse_lenient, source_scan, AnalysisCtx, HoverInfo, SymbolKind,
+  parse_lenient,
+  scope::SymbolDef,
+  source_scan, AnalysisCtx, HoverInfo, SymbolKind,
 };
 
 fn plain(content: String, line: u32, col: u32, end_col: u32) -> HoverInfo {
   HoverInfo {
     content,
+    ty: None,
+    detail: None,
     builtin: None,
     active_signature: None,
     start_line: line,
@@ -28,6 +32,8 @@ fn builtin(
 ) -> HoverInfo {
   HoverInfo {
     content: String::new(),
+    ty: None,
+    detail: None,
     builtin: Some(builtin_docs(name, fn_def)),
     active_signature,
     start_line: line,
@@ -38,22 +44,41 @@ fn builtin(
 }
 
 fn describe_binding(
-  kind: &str,
   name: &str,
-  ty: Option<&AbstractType>,
+  def: Option<&SymbolDef>,
   ctx: &AnalysisCtx,
-) -> String {
-  if let Some(AbstractType::PartiallyApplied(paf)) = ty {
-    return format!(
-      "({kind}) {name}\n\n{}",
-      format_partial_application(paf, &ctx.eval_ctx)
-    );
+  (line, col, end_col): (u32, u32, u32),
+) -> HoverInfo {
+  let kind = match def.map(|def| def.kind) {
+    Some(SymbolKind::ClosureParam) => "parameter",
+    Some(SymbolKind::Import) => "import",
+    _ => "variable",
+  };
+  if let Some(AbstractType::PartiallyApplied(paf)) = def.map(|def| &def.ty) {
+    let partial = format_partial_application(paf, &ctx.eval_ctx);
+    return plain(format!("({kind}) {name}\n\n{partial}"), line, col, end_col);
   }
-  let type_suffix = ty
-    .and_then(|t| t.display_str())
-    .map(|s| format!(": {s}"))
-    .unwrap_or_default();
-  format!("({kind}) {name}{type_suffix}")
+  let ty = def.and_then(|def| def.ty.display_str());
+  let type_suffix = ty.as_ref().map(|s| format!(": {s}")).unwrap_or_default();
+  let detail = def.and_then(|def| def.callback.as_ref()).map(|place| {
+    let which = match &place.name {
+      Some(name) => format!("`{name}`"),
+      None => "a parameter".to_owned(),
+    };
+    let of = format!(
+      "{which} of the `{}` callback of `{}`",
+      place.arg, place.builtin
+    );
+    match place.description {
+      "" => of,
+      description => format!("{of}\n\n{description}"),
+    }
+  });
+  HoverInfo {
+    ty,
+    detail,
+    ..plain(format!("({kind}) {name}{type_suffix}"), line, col, end_col)
+  }
 }
 
 pub(crate) fn hover(
@@ -80,13 +105,12 @@ pub(crate) fn hover(
     let end_col = col + name.len() as u32;
 
     if line == target_line && target_col >= col && target_col < end_col {
-      let kind = match def.kind {
-        SymbolKind::Variable => "variable",
-        SymbolKind::ClosureParam => "parameter",
-        SymbolKind::Import => "import",
-      };
-      let content = describe_binding(kind, &name, Some(&def.ty), ctx);
-      return Some(plain(content, line, col, end_col));
+      return Some(describe_binding(
+        &name,
+        Some(def),
+        ctx,
+        (line, col, end_col),
+      ));
     }
   }
 
@@ -135,13 +159,8 @@ pub(crate) fn hover(
           return Some(builtin(real_name, fn_def, None, line, col, end_col));
         }
       }
-      let ty = sym_ref.resolved_def.map(|id| &analysis.definition(id).ty);
-      return Some(plain(
-        describe_binding("variable", &name, ty, ctx),
-        line,
-        col,
-        end_col,
-      ));
+      let def = sym_ref.resolved_def.map(|id| analysis.definition(id));
+      return Some(describe_binding(&name, def, ctx, (line, col, end_col)));
     }
   }
 
@@ -167,13 +186,14 @@ fn hover_kwarg(
     return None;
   }
   let (_canonical, fn_def) = ctx.lookup_builtin(&call.fn_name)?;
-  let arg = fn_def
+  let (sig, arg) = fn_def
     .signatures
     .iter()
-    .flat_map(|sig| sig.arg_defs)
-    .find(|arg| arg.name == kwarg_name)?;
+    .flat_map(|sig| sig.arg_defs.iter().map(move |arg| (sig, arg)))
+    .find(|(_, arg)| arg.name == kwarg_name)?;
 
-  let mut content = format!("(parameter) **{kwarg_name}**: `{}`", format_arg_type(arg));
+  let ty = format_arg_type(sig, arg);
+  let mut content = format!("(parameter) **{kwarg_name}**: `{ty}`");
   if !arg.description.is_empty() {
     content.push_str(&format!("\n{}", arg.description));
   }

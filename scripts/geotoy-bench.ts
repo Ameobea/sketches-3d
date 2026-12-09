@@ -12,6 +12,13 @@
  * (CLI token from `GEOTOY_CLI_TOKEN` or `.env.geotoy-cli`), so the deployed frontend + wasm are
  * what gets timed, and appends a trimmed record to `bench_history/prod/` for trend tracking.
  *
+ * The dev frontend serves `src/` live, so nothing under `src/` may change during a dev run: a
+ * wasm rebuild mixes measurements, and a source edit hot-reloads the page mid-benchmark (or
+ * breaks it outright, after which every composition waits out its full timeout). The run is
+ * stopped when the wasm changes, when the dev server serves a different wasm than the one on
+ * disk, or when a trivial probe program stops rendering. If the
+ * probe fails with nothing edited, the dev server is serving stale modules: restart it.
+ *
  *   bun scripts/geotoy-bench.ts run --out bench_results/<label> [--target dev|prod] [--ids 100-136,140]
  *       [--iterations 5] [--min-time 2] [--max-iterations 50] [--warmup 2] [--mode cold|warm] [--render] [--trace] [--tab <name>]
  *       [--timeout <s>] [--db <path>] [--service <url>] [--resume] [--history <dir>]
@@ -27,6 +34,7 @@ import { basename, join } from 'path';
 
 const ROOT = join(import.meta.dir, '..');
 const WASM_PATH = join(ROOT, 'src', 'viz', 'wasmComp', 'geoscript_repl_bg.wasm');
+const DEV_FRONTEND = process.env.GEOTOY_DEV_URL ?? 'http://localhost:4800';
 const DEV_SERVICE = 'http://localhost:5812/render_transient';
 const PROD_SERVICE = 'https://3d.ameo.design/geotoy_api/render/transient';
 const DEV_DB = join(ROOT, 'geoscript_backend', 'geoscript_backend.sqlite3');
@@ -36,6 +44,10 @@ const HISTORY_DIR = join(ROOT, 'bench_history', 'prod');
 /** The backend proxy buffers the whole response under a 15 min client timeout. */
 const PROD_PROXY_TIMEOUT_MS = 15 * 60_000;
 const PROD_HOST = 'debian@ameo.dev';
+const PROBE_TIMEOUT_MS = 90_000;
+/** Dev-DB compositions that never finish inside the timeout (10 min each by default), so a
+ *  run only waits on them. Naming one in `--ids` still runs it. */
+const DEV_NEVER_FINISH = new Set([64, 75]);
 
 const args = process.argv.slice(2);
 const cmd = args[0];
@@ -322,6 +334,16 @@ const wasmInfo = () => {
   };
 };
 
+/** The dev server has been seen to keep serving an old build after the wasm was rebuilt. */
+const dieIfServedWasmIsStale = async (expected: string) => {
+  const url = `${DEV_FRONTEND}/src/viz/wasmComp/geoscript_repl_bg.wasm`;
+  const served = await fetch(url).then(res => res.arrayBuffer());
+  const sha256 = createHash('sha256').update(Buffer.from(served)).digest('hex').slice(0, 16);
+  if (sha256 !== expected) {
+    die(`The dev server serves wasm ${sha256}, not the ${expected} on disk: restart it.`);
+  }
+};
+
 /** Include the external geometry engines; identical Rust Wasm does not imply identical runs. */
 const assetInfo = () =>
   Object.fromEntries(
@@ -422,7 +444,7 @@ const runCommand = async () => {
          ORDER BY c.id`
       )
       .all() as Row[]
-  ).filter(r => !only || only.has(r.id));
+  ).filter(r => (only ? only.has(r.id) : prod || !DEV_NEVER_FINISH.has(r.id)));
   if (!rows.length) die('no compositions matched');
 
   const config = {
@@ -489,7 +511,49 @@ const runCommand = async () => {
     writeFileSync(join(outDir, 'report.json'), JSON.stringify(report, null, 2));
   };
 
+  // A trivial program through the same path tells a broken frontend from a slow composition.
+  const probe = async (): Promise<string | null> => {
+    const node = { id: 'r', name: '_root', source: 'box(1) | render', instances: [], children: [] };
+    const tree = { version: 1, rootId: 'r', globalsSource: '', nodes: { r: node } };
+    const body = JSON.stringify({
+      tree: { version: 2, trees: [{ id: 'main', kind: 'mesh', name: 'main', tree }] },
+      metadata: { activeTreeId: 'main' },
+      options: {
+        dev: !prod,
+        timeoutMs: PROBE_TIMEOUT_MS,
+        bench: { iterations: 1, minTimeMs: 0, maxIterations: 1, warmup: 0, mode, render: false },
+      },
+    });
+    try {
+      const signal = AbortSignal.timeout(PROBE_TIMEOUT_MS + 30_000);
+      const res = await fetch(service, { method: 'POST', headers, body, signal });
+      const { bench, error } = (await res.json()) as { bench?: BenchEnvelope; error?: string };
+      return bench ? null : (error ?? `${res.status} with no bench payload`);
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    }
+  };
+  const dieIfFrontendBroken = async (when: string) => {
+    const error = await probe();
+    if (error == null) {
+      return;
+    }
+    flush(Date.now() - t0);
+    die(
+      `The frontend cannot render a trivial program (${when}), so this is not about any one composition.\n` +
+        `  ${error.split('\n').slice(0, 12).join('\n  ')}\n` +
+        (prod
+          ? ''
+          : '  Was something under src/ edited or rebuilt during the run? If not, the dev server is ' +
+            'serving stale modules: restart it. Then rerun with --resume.')
+    );
+  };
+
   const t0 = Date.now();
+  if (!prod) {
+    await dieIfServedWasmIsStale(report.wasm.sha256);
+  }
+  await dieIfFrontendBroken('before the run');
   for (const row of rows) {
     if (!prod && JSON.stringify(assetInfo()) !== JSON.stringify(report.assets)) {
       flush(Date.now() - t0);
@@ -583,6 +647,12 @@ const runCommand = async () => {
         console.log(`✗ ${row.id} ${row.title}: ${entry.error.split('\n')[0].slice(0, 200)}`);
       }
       break;
+    }
+    if (!entry.ok) {
+      if (!prod) {
+        await dieIfServedWasmIsStale(report.wasm.sha256);
+      }
+      await dieIfFrontendBroken(`after ${row.id} failed`);
     }
     writeFileSync(entryPath(row.id), JSON.stringify(entry, null, 2));
     report.compositions.push(entry);

@@ -22,9 +22,11 @@ use crate::{
     fn_defs::{fn_sigs, get_builtin_fn_sig_entry_ix},
     resolve_builtin_impl, FUNCTION_ALIASES,
   },
+  call_infer::{resolve_literal_call, resolve_operator, resolve_pipeline, ArgKey},
   map_key_from_value, match_binop_by_arg_types,
   resolve::resolve_global,
   seq::ArrayLitBuilder,
+  ty::{AbstractType, TypeHint},
   type_infer::infer_expr,
   ArgType, Callable, Closure, ErrorStack, EvalCtx, Program, Scope, Sym, Value, Vec2, Vec3,
 };
@@ -548,8 +550,15 @@ fn hash_expr(
 ) -> Option<()> {
   std::mem::discriminant(expr).hash(hasher);
   match expr {
-    Expr::BinOp { op, lhs, rhs, .. } => {
+    Expr::BinOp {
+      op,
+      lhs,
+      rhs,
+      pre_resolved_def_ix,
+      ..
+    } => {
       std::mem::discriminant(op).hash(hasher);
+      pre_resolved_def_ix.hash(hasher);
       hash_expr(lhs, hasher, uses, config)?;
       hash_expr(rhs, hasher, uses, config)?;
       Some(())
@@ -716,10 +725,6 @@ fn hash_expr(
   }
 }
 
-fn hash_type_name(type_name: ArgType, hasher: &mut SipHasher) {
-  std::mem::discriminant(&type_name).hash(hasher);
-}
-
 fn hash_destructure_pattern(pattern: &DestructurePattern, hasher: &mut SipHasher) -> Option<()> {
   std::mem::discriminant(pattern).hash(hasher);
   match pattern {
@@ -755,10 +760,7 @@ fn hash_closure_arg(
   config: ExprHashConfig,
 ) -> Option<()> {
   hash_destructure_pattern(&arg.ident, hasher)?;
-  std::mem::discriminant(&arg.type_hint).hash(hasher);
-  if let Some(type_hint) = arg.type_hint {
-    hash_type_name(type_hint, hasher);
-  }
+  arg.type_hint.hash(hasher);
   std::mem::discriminant(&arg.default_val).hash(hasher);
   if let Some(default_val) = &arg.default_val {
     hash_expr(default_val, hasher, uses, config)?;
@@ -781,10 +783,7 @@ fn hash_statement(
       ..
     } => {
       name.hash(hasher);
-      std::mem::discriminant(type_hint).hash(hasher);
-      if let Some(type_hint) = type_hint {
-        hash_type_name(*type_hint, hasher);
-      }
+      type_hint.hash(hasher);
       hash_expr(expr, hasher, uses, config)
     }
     Statement::DestructureAssignment { lhs, rhs, .. } => {
@@ -812,7 +811,7 @@ fn hash_statement(
 fn hash_closure_parts(
   params: &Rc<Vec<ClosureArg>>,
   body: &Rc<crate::ast::ClosureBody>,
-  return_type_hint: &Option<ArgType>,
+  return_type_hint: &Option<TypeHint>,
   hasher: &mut SipHasher,
   uses: &mut Uses,
   config: ExprHashConfig,
@@ -821,10 +820,7 @@ fn hash_closure_parts(
   for param in params.iter() {
     hash_closure_arg(param, hasher, uses, config)?;
   }
-  std::mem::discriminant(return_type_hint).hash(hasher);
-  if let Some(type_hint) = return_type_hint {
-    hash_type_name(*type_hint, hasher);
-  }
+  return_type_hint.hash(hasher);
   body.0.len().hash(hasher);
   for stmt in body.0.iter() {
     hash_statement(stmt, hasher, uses, config)?;
@@ -883,8 +879,16 @@ fn hash_callable(
 ) -> Option<()> {
   std::mem::discriminant(&**callable).hash(hasher);
   match &**callable {
-    Callable::Builtin { fn_entry_ix, .. } => {
+    Callable::Builtin {
+      fn_entry_ix,
+      pre_resolved_signature,
+      ..
+    } => {
       fn_entry_ix.hash(hasher);
+      pre_resolved_signature
+        .as_ref()
+        .map(|sig| sig.def_ix)
+        .hash(hasher);
       Some(())
     }
     Callable::Closure(closure) => {
@@ -896,6 +900,10 @@ fn hash_callable(
         uses,
         config,
       )?;
+      if let Some(stamp) = &closure.stamp {
+        stamp.params.hash(hasher);
+        stamp.ret.hash(hasher);
+      }
       // Two closures can share params+body but hold different capture snapshots
       // (e.g. minted by the same const-evaled factory with different args); the
       // captures are as much an input as the args.
@@ -1385,13 +1393,43 @@ fn fold_associative_literal_chain(
   Ok(false)
 }
 
+/// What the enclosing expression knows about how `expr` will be used.
+#[derive(Clone, Copy)]
+enum Usage<'a> {
+  Unknown,
+  /// a call that the pipeline will complete with one more positional argument of this type
+  Piped(&'a AbstractType),
+  /// a closure only ever called with these parameter types
+  CalledWith(&'a [AbstractType]),
+}
+
 pub(crate) fn optimize_expr<'a>(
   ctx: &EvalCtx,
   local_scope: &'a mut ScopeTracker,
   expr: &mut Expr,
   allow_rng_const_eval: bool,
 ) -> Result<(), ErrorStack> {
-  fold_constants(ctx, local_scope, expr, allow_rng_const_eval)
+  optimize_expr_used(ctx, local_scope, expr, Usage::Unknown, allow_rng_const_eval)
+}
+
+fn optimize_expr_used<'a>(
+  ctx: &EvalCtx,
+  local_scope: &'a mut ScopeTracker,
+  expr: &mut Expr,
+  usage: Usage,
+  allow_rng_const_eval: bool,
+) -> Result<(), ErrorStack> {
+  #[cfg(feature = "verify_types")]
+  let inferred = (!expr.is_literal()).then(|| {
+    let mut env = local_scope.build_type_env(ctx);
+    infer_expr(ctx, &mut env, expr)
+  });
+  fold_constants(ctx, local_scope, expr, usage, allow_rng_const_eval)?;
+  #[cfg(feature = "verify_types")]
+  if let (Some(ty), Expr::Literal { value, .. }) = (&inferred, &*expr) {
+    crate::verify::check_value(ctx, expr.loc(), ty, value, "fold")?;
+  }
+  Ok(())
 }
 
 fn same_arg_type(a: Option<ArgType>, b: Option<ArgType>) -> bool {
@@ -1557,10 +1595,53 @@ pub(crate) fn optimize_synthesized_closure_body(
   Ok(())
 }
 
+fn is_closure_literal(expr: &Expr) -> bool {
+  matches!(expr, Expr::Closure { .. })
+}
+
+/// The parameter types each closure-literal argument of a builtin call will be called with.
+/// Empty unless the overload is proven, since another overload may call them differently.
+fn callback_param_types(
+  ctx: &EvalCtx,
+  local_scope: &ScopeTracker,
+  callable: &Callable,
+  args: &[Expr],
+  kwargs: &FxHashMap<Sym, Expr>,
+  piped: Option<&AbstractType>,
+) -> Vec<(ArgKey, Vec<AbstractType>)> {
+  if !matches!(callable, Callable::Builtin { .. })
+    || !args.iter().chain(kwargs.values()).any(is_closure_literal)
+  {
+    return Vec::new();
+  }
+  let mut env = local_scope.build_type_env(ctx);
+  let arg_tys: Vec<_> = args
+    .iter()
+    .map(|arg| infer_expr(ctx, &mut env, arg))
+    .collect();
+  let kwarg_tys: Vec<_> = kwargs
+    .iter()
+    .map(|(name, arg)| (*name, infer_expr(ctx, &mut env, arg)))
+    .collect();
+  let own = resolve_literal_call(ctx, callable, &arg_tys, &kwarg_tys);
+  let resolution = match (piped, &own.return_ty) {
+    (None, _) => own,
+    (Some(piped), partial @ AbstractType::PartiallyApplied(_)) => {
+      resolve_pipeline(ctx, piped, partial)
+    }
+    _ => return Vec::new(),
+  };
+  match resolution.matched_signature {
+    Some(_) => resolution.callbacks,
+    None => Vec::new(),
+  }
+}
+
 fn fold_constants<'a>(
   ctx: &EvalCtx,
   local_scope: &'a mut ScopeTracker,
   expr: &mut Expr,
+  usage: Usage,
   allow_rng_const_eval: bool,
 ) -> Result<(), ErrorStack> {
   match expr {
@@ -1613,7 +1694,37 @@ fn fold_constants<'a>(
       if !did_opt_lhs {
         optimize_expr(ctx, local_scope, lhs, allow_rng_const_eval)?;
       }
-      optimize_expr(ctx, local_scope, rhs, allow_rng_const_eval)?;
+      let typed_callback = match (*op, &**rhs) {
+        (BinOp::Map, rhs) => is_closure_literal(rhs),
+        (BinOp::Pipeline, Expr::Call { call, .. }) => call
+          .args
+          .iter()
+          .chain(call.kwargs.values())
+          .any(is_closure_literal),
+        _ => false,
+      };
+      let lhs_ty = typed_callback.then(|| {
+        let mut env = local_scope.build_type_env(ctx);
+        infer_expr(ctx, &mut env, lhs)
+      });
+      match (*op, &lhs_ty) {
+        (BinOp::Map, Some(lhs_ty)) => {
+          let mut env = local_scope.build_type_env(ctx);
+          let rhs_ty = infer_expr(ctx, &mut env, rhs);
+          let mapped = resolve_operator(ctx, "map", &[rhs_ty, lhs_ty.clone()]);
+          let params = match (mapped.matched_signature, mapped.callbacks.first()) {
+            (Some(_), Some((_, params))) => params.as_slice(),
+            _ => &[],
+          };
+          let usage = Usage::CalledWith(params);
+          optimize_expr_used(ctx, local_scope, rhs, usage, allow_rng_const_eval)?;
+        }
+        (_, Some(lhs_ty)) => {
+          let usage = Usage::Piped(lhs_ty);
+          optimize_expr_used(ctx, local_scope, rhs, usage, allow_rng_const_eval)?;
+        }
+        _ => optimize_expr(ctx, local_scope, rhs, allow_rng_const_eval)?,
+      }
 
       if matches!(op, BinOp::Add | BinOp::Mul) {
         let mut changed = false;
@@ -1995,11 +2106,42 @@ fn fold_constants<'a>(
         }
       }
 
-      for arg in args.iter_mut() {
-        optimize_expr(ctx, local_scope, arg, allow_rng_const_eval)?;
+      // Closure literals wait for the other arguments' types.  Their bodies never fold rng
+      // draws, so this does not reorder the fold-time rng stream.
+      for arg in args.iter_mut().chain(kwargs.values_mut()) {
+        if !is_closure_literal(arg) {
+          optimize_expr(ctx, local_scope, arg, allow_rng_const_eval)?;
+        }
       }
-      for (_, expr) in kwargs.iter_mut() {
-        optimize_expr(ctx, local_scope, expr, allow_rng_const_eval)?;
+      let callbacks = match &*target {
+        FunctionCallTarget::Literal(callable) => {
+          let piped = match usage {
+            Usage::Piped(ty) => Some(ty),
+            _ => None,
+          };
+          callback_param_types(ctx, local_scope, callable, args, kwargs, piped)
+        }
+        FunctionCallTarget::Name(_) => Vec::new(),
+      };
+      let keyed = args
+        .iter_mut()
+        .enumerate()
+        .map(|(ix, arg)| (ArgKey::Positional(ix), arg))
+        .chain(
+          kwargs
+            .iter_mut()
+            .map(|(name, arg)| (ArgKey::Keyword(*name), arg)),
+        );
+      for (key, arg) in keyed {
+        if !is_closure_literal(arg) {
+          continue;
+        }
+        let params = callbacks
+          .iter()
+          .find(|(callback, _)| *callback == key)
+          .map_or(&[][..], |(_, params)| params);
+        let usage = Usage::CalledWith(params);
+        optimize_expr_used(ctx, local_scope, arg, usage, allow_rng_const_eval)?;
       }
 
       // A sanctioned top-level `set_rng_seed` statement bypasses `fold_constants`; anywhere else
@@ -2152,6 +2294,17 @@ fn fold_constants<'a>(
 
       let mut closure_scope = ScopeTracker::wrap(local_scope);
       bind_closure_params_into_scope(&mut closure_scope, &params);
+      if let Usage::CalledWith(tys) = usage {
+        for (param, ty) in params.iter().zip(tys) {
+          match (&param.ident, &param.type_hint, ty) {
+            (_, _, AbstractType::Unknown) => {}
+            (DestructurePattern::Ident(name, _), None, ty) => {
+              closure_scope.set_with_type(*name, TrackedValue::Dyn, ty.clone())
+            }
+            _ => {}
+          }
+        }
+      }
 
       let mut body_inner = (**body).clone();
       for stmt in &mut body_inner.0 {
@@ -2186,7 +2339,7 @@ fn fold_constants<'a>(
         &Scope::default(),
         Rc::clone(params),
         Rc::clone(body),
-        *return_type_hint,
+        return_type_hint.clone(),
       ) else {
         fold_stat("closure-skip-resolve");
         return Ok(());
@@ -2556,26 +2709,27 @@ fn optimize_simple_assignment(
   local_scope: &mut ScopeTracker,
   name: Sym,
   expr: &mut Expr,
-  type_hint: Option<ArgType>,
+  type_hint: Option<&TypeHint>,
   allow_rng_const_eval: bool,
 ) -> Result<(), ErrorStack> {
   // insert a placeholder for the variable in the local scope to support recursive calls
   // unless we're assigning to an existing variable
   if !local_scope.has(name) {
-    match type_hint {
-      Some(ty) => local_scope.set_with_type(
-        name,
-        TrackedValue::Dyn,
-        crate::ty::AbstractType::Concrete(ty),
-      ),
-      None => local_scope.set(name, TrackedValue::Dyn),
+    match type_hint.map(TypeHint::trusted) {
+      None | Some(AbstractType::Unknown) => local_scope.set(name, TrackedValue::Dyn),
+      Some(ty) => local_scope.set_with_type(name, TrackedValue::Dyn, ty),
     }
   }
 
   optimize_expr(ctx, local_scope, expr, allow_rng_const_eval)?;
 
-  match expr.as_literal() {
-    Some(val) => local_scope.set(name, TrackedValue::Const(val.clone())),
+  // uses of a constant are replaced by its value, which must be the one the hint leaves behind
+  let fitted = expr.as_literal().and_then(|val| match type_hint {
+    Some(hint) => Some(hint.fit(ctx, val).ok()?.unwrap_or_else(|| val.clone())),
+    None => Some(val.clone()),
+  });
+  match fitted {
+    Some(val) => local_scope.set(name, TrackedValue::Const(val)),
     None => record_non_const_binding(ctx, local_scope, name, expr, type_hint),
   }
   Ok(())
@@ -2610,7 +2764,7 @@ fn optimize_statement<'a>(
       local_scope,
       *name,
       expr,
-      *type_hint,
+      type_hint.as_ref(),
       allow_rng_const_eval,
     ),
     Statement::DestructureAssignment { lhs, rhs, .. } => {
@@ -2682,7 +2836,7 @@ fn optimize_top_level_statement<'a>(
       local_scope,
       *name,
       expr,
-      *type_hint,
+      type_hint.as_ref(),
       allow_rng_const_eval,
     ),
     TopLevelStatement::Import { bindings, .. } => {
@@ -3092,6 +3246,10 @@ fn optimize_ast_inner(ctx: &EvalCtx, ast: &mut Program) -> Result<(), ErrorStack
   // on the frame-based path; re-resolve at the end because folding rewrites closure bodies
   // (capture inlining, literal-closure folding).
   crate::resolve::resolve_program(ast)?;
+  #[cfg(feature = "verify_types")]
+  if crate::verify::skip_folding() {
+    return Ok(());
+  }
   default_optimizer_pipeline().run(ctx, ast)?;
   crate::resolve::resolve_program(ast)
 }
@@ -4819,4 +4977,76 @@ concat_channels(src.g, src.r, src.b) | render_texture(name="d")
     retained < 4 * plane,
     "{retained} bytes retained for 3 shared planes ({plane} each)"
   );
+}
+
+#[test]
+fn test_preselects_inside_typed_callbacks() {
+  let preselected = |src: &str| {
+    let ctx = EvalCtx::default();
+    let mut ast = crate::parse_program_src(&ctx, src).unwrap();
+    optimize_ast(&ctx, &mut ast).unwrap();
+    fn visit_callable(callable: &Callable, found: &mut Vec<bool>) {
+      match callable {
+        Callable::Closure(closure) => closure.body.0.iter().for_each(|stmt| visit(stmt, found)),
+        Callable::PartiallyAppliedFn(paf) => {
+          for arg in paf.args.iter().chain(paf.kwargs.values()) {
+            if let Value::Callable(callable) = arg {
+              visit_callable(callable, found);
+            }
+          }
+        }
+        _ => {}
+      }
+    }
+    fn visit(stmt: &Statement, found: &mut Vec<bool>) {
+      stmt.traverse_exprs(&mut |expr| match expr {
+        Expr::BinOp {
+          op: BinOp::Add | BinOp::Mul,
+          pre_resolved_def_ix,
+          ..
+        } => found.push(pre_resolved_def_ix.is_some()),
+        Expr::Literal {
+          value: Value::Callable(callable),
+          ..
+        } => visit_callable(callable, found),
+        _ => {}
+      });
+    }
+    let mut found = Vec::new();
+    for stmt in &ast.statements {
+      if let TopLevelStatement::Statement(stmt) = stmt {
+        visit(stmt, &mut found);
+      }
+    }
+    found.sort();
+    found
+  };
+  for (src, expected) in [
+    ("f = |n: int| 0..n -> |i| i * 2 + 1", vec![true, true]),
+    ("f = |n: int| 0..n | map(|i| i * 2)", vec![true]),
+    ("f = |n: int| map(|i, ix| i * ix, 0..n)", vec![true]),
+    (
+      "f = |n: int| filter(fn=|i| i * 2 > 3, sequence=0..n)",
+      vec![true],
+    ),
+    (
+      "f = |n: int| fold(0, |acc, x| acc + x * 0.5, 0..n)",
+      vec![true, true],
+    ),
+    // `acc` is int or float, and no single overload of `+` takes that with an int
+    (
+      "f = |n: int| fold(0, |acc, x| (acc + x) * 0.5, 0..n)",
+      vec![false, true],
+    ),
+    // a callback that is one member of a union parameter, in a piped call
+    (
+      "f = |m: mesh, g: path| m | emboss(g, |p, n, d| p * d + n)",
+      vec![true, true],
+    ),
+    ("f = |xs: seq<vec3>| xs -> |x| x * 2", vec![true]),
+    ("f = |xs| xs -> |x| x * 2", vec![false]),
+    ("f = |n: int, g| g(|i| i * 2, 0..n)", vec![false]),
+  ] {
+    assert_eq!(preselected(src), expected, "{src}");
+  }
 }

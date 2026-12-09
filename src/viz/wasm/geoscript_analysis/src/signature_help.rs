@@ -83,6 +83,7 @@ pub(crate) fn signature_help(
               ty: display(&p.ty),
               default: p.has_default.then(|| "…".to_owned()),
               description: String::new(),
+              callback: Vec::new(),
             })
             .collect(),
           description: String::new(),

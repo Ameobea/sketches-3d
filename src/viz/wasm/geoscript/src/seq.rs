@@ -366,11 +366,20 @@ impl Debug for SeqBuf {
 #[derive(Clone, Debug)]
 pub(crate) struct EagerSeq {
   pub inner: SeqBuf,
+  /// The element hint these values last passed; they never change, so it still holds.
+  pub fits: RefCell<Option<crate::ty::TypeHint>>,
 }
 
 impl EagerSeq {
   pub fn new(vec: Vec<Value>) -> Self {
-    Self { inner: vec.into() }
+    Self::from_buf(vec.into())
+  }
+
+  pub fn from_buf(inner: SeqBuf) -> Self {
+    Self {
+      inner,
+      fits: RefCell::default(),
+    }
   }
 }
 
@@ -817,12 +826,16 @@ pub(crate) struct SkipWhileIter<'a> {
   inner: Box<dyn Iterator<Item = Result<Value, ErrorStack>> + 'a>,
   cb: Rc<Callable>,
   ctx: &'a EvalCtx,
+  skipping: bool,
 }
 
 impl Iterator for SkipWhileIter<'_> {
   type Item = Result<Value, ErrorStack>;
 
   fn next(&mut self) -> Option<Self::Item> {
+    if !self.skipping {
+      return self.inner.next();
+    }
     for res in self.inner.by_ref() {
       let Ok(val) = res else {
         return Some(res);
@@ -836,6 +849,7 @@ impl Iterator for SkipWhileIter<'_> {
           if flag {
             continue;
           } else {
+            self.skipping = false;
             return Some(Ok(val));
           }
         }
@@ -868,6 +882,7 @@ impl Sequence for SkipWhileSeq {
       inner: self.inner.consume(ctx),
       cb: Rc::clone(&self.cb),
       ctx,
+      skipping: true,
     })
   }
 }
@@ -936,15 +951,13 @@ impl ArrayLitBuilder {
   fn flush_run(&mut self) {
     let run = self.take_run();
     if !run.is_empty() {
-      self.segments.push(Rc::new(EagerSeq { inner: run }));
+      self.segments.push(Rc::new(EagerSeq::from_buf(run)));
     }
   }
 
   pub fn finish(mut self) -> Value {
     if self.segments.is_empty() {
-      return Value::Sequence(Rc::new(EagerSeq {
-        inner: self.take_run(),
-      }));
+      return Value::Sequence(Rc::new(EagerSeq::from_buf(self.take_run())));
     }
     self.flush_run();
     if self.segments.len() == 1 {

@@ -25,8 +25,10 @@ use crate::{
   builtins::{fn_defs::fn_sigs, ramp::RampCallable, resolve_tile_period, tex_kernels as kern},
   get_args, noise_batch,
   seq::EagerSeq,
-  seq_as_eager, ArgRef, ArgType, Callable, Closure, ErrorStack, EvalCtx, FrameEnv, GetArgsOutput,
-  Plane, SourceLoc, Sym, TexStorage, TextureHandle, Value, Vec2, Vec3, Vec4, EMPTY_KWARGS,
+  seq_as_eager,
+  ty::TypeHint,
+  ArgRef, ArgType, Callable, Closure, ErrorStack, EvalCtx, FrameEnv, GetArgsOutput, Plane,
+  SourceLoc, Sym, TexStorage, TextureHandle, Value, Vec2, Vec3, Vec4, EMPTY_KWARGS,
 };
 
 const MIN_TEXELS: usize = 64;
@@ -450,6 +452,16 @@ enum CErr {
 
 fn bail<T>(reason: impl Into<String>, loc: SourceLoc) -> Result<T, CErr> {
   Err(CErr::Bail(reason.into(), loc))
+}
+
+/// The single runtime tag a hint checks for; a union of several is left to the scalar path.
+fn flat_hint(hint: &Option<TypeHint>, loc: SourceLoc) -> Result<Option<ArgType>, CErr> {
+  match hint.as_ref().map(|hint| (hint.single, hint.is_deep())) {
+    None => Ok(None),
+    Some((Some(ty), false)) => Ok(Some(ty)),
+    Some((None, _)) => bail("union type hint", loc),
+    Some((_, true)) => bail("structured type hint", loc),
+  }
 }
 
 #[derive(Clone)]
@@ -1604,6 +1616,9 @@ impl<'a> Compiler<'a> {
     if self.inline_stack.len() >= MAX_INLINE_DEPTH {
       return bail("closure inlining too deep", loc);
     }
+    if inner.stamp.is_some() {
+      return bail("closure held to a function type", loc);
+    }
     prefilter(inner, None)?;
     for param in inner.params.iter() {
       if !matches!(param.ident, crate::ast::DestructurePattern::Ident(_, _)) {
@@ -1625,7 +1640,7 @@ impl<'a> Compiler<'a> {
     self.pop_frame();
     self.inline_stack.pop();
     let result = result?;
-    self.check_return_hint(&result, inner.return_type_hint, loc)?;
+    self.check_return_hint(&result, flat_hint(&inner.return_type_hint, loc)?, loc)?;
     Ok(result)
   }
 
@@ -1689,7 +1704,7 @@ impl<'a> Compiler<'a> {
           None => return bail("partial application of an inlined closure", loc),
         },
       };
-      self.bind_slot(slot, bound, param.type_hint, loc)?;
+      self.bind_slot(slot, bound, flat_hint(&param.type_hint, loc)?, loc)?;
     }
     self.compile_statements(&inner.body.0, loc)
   }
@@ -1800,13 +1815,13 @@ impl<'a> Compiler<'a> {
           None => return bail("partial application of an inlined closure", loc),
         }
       };
-      self.bind_slot(slot, bound, param.type_hint, loc)?;
+      self.bind_slot(slot, bound, flat_hint(&param.type_hint, loc)?, loc)?;
     }
     self.lit_depth += 1;
     let result = self.compile_statements(&stmts, loc);
     self.lit_depth -= 1;
     let result = result?;
-    self.check_return_hint(&result, *return_type_hint, loc)?;
+    self.check_return_hint(&result, flat_hint(return_type_hint, loc)?, loc)?;
     Ok(result)
   }
 
@@ -2699,7 +2714,7 @@ impl<'a> Compiler<'a> {
         };
         let mut acc = first.clone();
         for (i, e) in rest.iter().enumerate() {
-          let ix = self.int_uniform(i as i64);
+          let ix = self.int_uniform(i as i64 + 1);
           acc = self.invoke(&f, vec![acc, e.clone(), ix], loc)?;
         }
         Ok(acc)
@@ -2974,6 +2989,7 @@ impl<'a> Compiler<'a> {
           let Some(slot) = slot else {
             return bail("assignment without a resolved slot", expr.loc());
           };
+          let type_hint = flat_hint(type_hint, expr.loc())?;
           if self.expr_is_uniform(expr) {
             let val = self.eval_uniform_now(expr)?;
             if let Some(hint) = type_hint {
@@ -2982,7 +2998,7 @@ impl<'a> Compiler<'a> {
               }
             }
             self.cur().mirror.borrow_mut()[*slot as usize] = val.clone();
-            self.push_uni(UniSrc::Expr(expr.clone()), val, Some(*slot), *type_hint);
+            self.push_uni(UniSrc::Expr(expr.clone()), val, Some(*slot), type_hint);
             self.cur_mut().slot_abs[*slot as usize] = SlotState::Uniform;
           } else if let Expr::Closure { .. } = expr {
             if type_hint.is_some_and(|h| !matches!(h, ArgType::Any | ArgType::Callable)) {
@@ -3013,7 +3029,7 @@ impl<'a> Compiler<'a> {
                   }
                 }
                 self.cur().mirror.borrow_mut()[*slot as usize] = val.clone();
-                self.push_uni(UniSrc::UniRef(src_uix), val, Some(*slot), *type_hint);
+                self.push_uni(UniSrc::UniRef(src_uix), val, Some(*slot), type_hint);
                 self.cur_mut().slot_abs[*slot as usize] = SlotState::Uniform;
               }
             }
@@ -3126,7 +3142,7 @@ impl Renamer<'_> {
         name: *name,
         name_loc: *name_loc,
         expr: self.expr(expr)?,
-        type_hint: *type_hint,
+        type_hint: type_hint.clone(),
         slot: slot.map(|s| self.base + s),
       },
       Statement::DestructureAssignment { lhs, rhs, slots } => Statement::DestructureAssignment {
@@ -3191,7 +3207,7 @@ impl Renamer<'_> {
       } => Expr::Closure {
         params: Rc::clone(params),
         body: Rc::clone(body),
-        return_type_hint: *return_type_hint,
+        return_type_hint: return_type_hint.clone(),
         resolved: match resolved {
           Some(m) => Some(Rc::new(ResolvedBody {
             id: m.id,
@@ -4719,8 +4735,7 @@ fn compile(
   for (i, param) in closure.params.iter().enumerate().take(n_bound) {
     let vv = input_vv(i);
     if xy_from.is_none()
-      && param
-        .type_hint
+      && flat_hint(&param.type_hint, SourceLoc::default())?
         .is_some_and(|h| !Compiler::hint_fits(h, &vv))
     {
       return bail("param type hint mismatch", SourceLoc::default());
@@ -5789,6 +5804,18 @@ v }) | render_texture(name="o")"#,
 t = texture(16, 16, |uv| uv.x)
 (t -> |v| v + randf()) | render_texture(name="o")"#,
         "rng",
+      ),
+      (
+        r#"t = texture(16, 16, |uv| uv.x)
+(t -> |v| { g: float | vec3 = v * 2.
+g }) | render_texture(name="o")"#,
+        "union type hint",
+      ),
+      (
+        r#"t = texture(16, 16, |uv| uv.x)
+tint = |v: float, by: <vec3 | nil>| v * (by ?? v3(1))
+(t -> |v| tint(v, nil)) | render_texture(name="o")"#,
+        "union type hint",
       ),
       (
         r#"t = texture(16, 16, |uv| uv.x)

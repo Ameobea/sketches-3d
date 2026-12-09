@@ -122,7 +122,7 @@ fn add_kwarg_completions(
       items.push(CompletionItem {
         label: format!("{}=", arg.name),
         kind: "property".to_owned(),
-        detail: format_arg_type(arg),
+        detail: format_arg_type(sig, arg),
         info: arg.description.to_owned(),
         boost: guidance.as_ref().map_or(0, |g| {
           if g.help.available_kwargs[g.preferred_signature]

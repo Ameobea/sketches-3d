@@ -1,4 +1,5 @@
 import type { BuiltinDocs, ParamDocs, PipelineHelp, SignatureDocs } from './analysisClient';
+import { renderType } from './typeHighlight';
 
 export interface DocsRenderOpts {
   activeSignature: number;
@@ -131,11 +132,14 @@ export const richText = (node: HTMLElement, text: string) => {
   return { update: set };
 };
 
+const typed = (cls: string, lead: string, ty: string) => {
+  const span = el('span', cls, lead);
+  span.append(renderType(ty));
+  return span;
+};
+
 const renderParamHead = (p: ParamDocs, withDefault: boolean): Node[] => {
-  const nodes: Node[] = [
-    el('span', 'cm-docs-param-name', p.name || '…'),
-    el('span', 'cm-docs-type', `: ${p.ty}`),
-  ];
+  const nodes: Node[] = [el('span', 'cm-docs-param-name', p.name || '…'), typed('cm-docs-type', ': ', p.ty)];
   if (withDefault && p.default != null) {
     nodes.push(el('span', 'cm-docs-default', ` = ${p.default}`));
   }
@@ -165,7 +169,7 @@ const renderSignatureLine = (
   });
   line.append(')');
   if (sig.return_type) {
-    line.append(el('span', 'cm-docs-ret', ` → ${sig.return_type}`));
+    line.append(typed('cm-docs-ret', ' → ', sig.return_type));
   }
   return line;
 };
@@ -183,6 +187,19 @@ const renderNav = (ix: number, count: number, keyHint: boolean, onSelect: (ix: n
   };
   nav.append(btn('‹', -1), el('span', 'cm-docs-nav-count', `${ix + 1}/${count}`), btn('›', 1));
   return nav;
+};
+
+const renderCallback = (p: ParamDocs) => {
+  const list = el('ul', 'cm-docs-params cm-docs-callback');
+  for (const param of p.callback) {
+    const li = el('li', '');
+    li.append(el('span', 'cm-docs-param-name', param.name), typed('cm-docs-type', ': ', param.ty));
+    if (param.description) {
+      li.append(' — ', renderRichText(param.description));
+    }
+    list.append(li);
+  }
+  return list;
 };
 
 const renderDescription = (text: string, cls: string) => {
@@ -245,6 +262,9 @@ export const renderDocsInto = (root: HTMLElement, docs: BuiltinDocs, opts: DocsR
       if (p.description) {
         line.append(' — ', renderRichText(p.description));
       }
+      if (p.callback.length) {
+        line.append(renderCallback(p));
+      }
       root.append(line);
     } else if (sig.description && !pipeline) {
       root.append(renderDescription(sig.description, 'cm-docs-desc cm-docs-desc-dim'));
@@ -263,6 +283,9 @@ export const renderDocsInto = (root: HTMLElement, docs: BuiltinDocs, opts: DocsR
       li.append(...renderParamHead(p, true));
       if (p.description) {
         li.append(' — ', renderRichText(p.description));
+      }
+      if (p.callback.length) {
+        li.append(renderCallback(p));
       }
       list.append(li);
     }

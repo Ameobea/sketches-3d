@@ -25,15 +25,17 @@ fn complete_rhs_calls_are_not_reapplied_by_core_inference() {
   // Unknown coordinates may make translate complete (two vec2/path operands) or partial.
   // Neither interpretation is proven, so neither consumer may claim a result type.
   let src = r#"result = |a, b| path() | translate(a, b)"#;
-  for ty in [core_type(src), definition_type(&ctx, src, "result")] {
-    let AbstractType::Callable(callable) = ty else {
-      panic!("expected callable");
-    };
-    assert!(
-      matches!(*callable.return_type, AbstractType::Unknown),
-      "{callable:?}"
-    );
-  }
+  let AbstractType::Callable(callable) = definition_type(&ctx, src, "result") else {
+    panic!("expected callable");
+  };
+  assert!(
+    matches!(*callable.return_type, AbstractType::Unknown),
+    "{callable:?}"
+  );
+  assert!(matches!(
+    core_type(&format!("{src}\nout = result(x, y)")),
+    AbstractType::Unknown
+  ));
 }
 
 #[test]
@@ -42,12 +44,12 @@ fn named_paths_and_destructured_parameter_annotations() {
 result = p(0.5)"#;
   assert!(matches!(runtime_type(src, "result"), ArgType::Vec2));
   assert!(matches!(
-    core_type(src),
-    AbstractType::Concrete(ArgType::Vec2)
+    core_type(src).as_single_arg_type(),
+    Some(ArgType::Vec2)
   ));
   assert!(matches!(
-    definition_type(&AnalysisCtx::new(), src, "result"),
-    AbstractType::Concrete(ArgType::Vec2)
+    definition_type(&AnalysisCtx::new(), src, "result").as_single_arg_type(),
+    Some(ArgType::Vec2)
   ));
 
   let src = r#"result = |[x, y]: seq| x"#;
@@ -59,8 +61,8 @@ result = p(0.5)"#;
       panic!("expected callable");
     };
     assert!(matches!(
-      callable.params[0].ty,
-      AbstractType::Concrete(ArgType::Sequence)
+      callable.params[0].ty.as_single_arg_type(),
+      Some(ArgType::Sequence)
     ));
     assert!(matches!(*callable.return_type, AbstractType::Unknown));
   }
@@ -136,12 +138,12 @@ fn subdivision_return_types_agree_with_execution() {
   ] {
     assert!(matches!(runtime_type(src, "result"), ArgType::Mesh));
     assert!(matches!(
-      core_type(src),
-      AbstractType::Concrete(ArgType::Mesh)
+      core_type(src).as_single_arg_type(),
+      Some(ArgType::Mesh)
     ));
     assert!(matches!(
-      definition_type(&AnalysisCtx::new(), src, "result"),
-      AbstractType::Concrete(ArgType::Mesh)
+      definition_type(&AnalysisCtx::new(), src, "result").as_single_arg_type(),
+      Some(ArgType::Mesh)
     ));
   }
 }
@@ -204,7 +206,7 @@ b = 1 | f(2)
       .hover(src, line, col, false, "")
       .unwrap()
       .content
-      .contains("fn(v: int)"));
+      .contains("|v: int|"));
   }
 }
 
@@ -272,10 +274,7 @@ return 2.0 }"#;
   let AbstractType::Callable(callable) = definition_type(&AnalysisCtx::new(), src, "f") else {
     panic!("expected callable");
   };
-  assert_eq!(
-    callable.return_type.display_str().as_deref(),
-    Some("int | float")
-  );
+  assert_eq!(callable.return_type.display_str().as_deref(), Some("num"));
 }
 
 #[test]
@@ -301,4 +300,189 @@ fn no_false_errors_on_union_returns_or_variadic_calls() {
     .diagnostics
     .iter()
     .any(|d| d.message.contains("return type mismatch")));
+}
+
+#[test]
+fn definitions_take_their_types_from_core_inference() {
+  let ctx = AnalysisCtx::new();
+  let shown = |src: &str, name: &str| {
+    definition_type(&ctx, src, name)
+      .display_str()
+      .unwrap_or_else(|| "?".to_owned())
+  };
+  for (src, name, expected) in [
+    ("r = 0..3 -> |i| srandv(i, v3(0), v3(1))", "i", "int"),
+    (
+      "r = 0..3 -> |i| { p = srandv(i, v3(0), v3(1))\np }",
+      "p",
+      "vec3",
+    ),
+    ("xs = [1, 2.5]\nr = xs | map(|x| x * 2)", "x", "num"),
+    ("r = fold(0, |acc, x| acc + x * 0.5, [1, 2])", "acc", "num"),
+    // a named closure is shown as its calls used it
+    (
+      "f = |a, b| a + b\nx = f(1, 2)\ny = f(v3(1), v3(2))",
+      "f",
+      "|a: <int | vec3>, b: <int | vec3>|: <int | vec3>",
+    ),
+    ("f = |a, b| a + b", "f", "|a, b|: ?"),
+    ("xs: seq<int> = []\ny = xs[0]", "y", "int"),
+    ("m = if 1 > 0 { box(1) }\nr = m ?? box(2)", "r", "mesh"),
+    (
+      "m = if 1 > 0 { box(1) }\nr = if m != nil { m } else { box(2) }",
+      "r",
+      "mesh",
+    ),
+    (
+      "m = if 1 > 0 { 1 }\nr = if m == nil { 0 } else if m > 2 { m } else { 3 }",
+      "r",
+      "int",
+    ),
+  ] {
+    assert_eq!(shown(src, name), expected, "{src}");
+  }
+}
+
+#[test]
+fn strict_checks_warn_and_name_the_call_that_typed_a_closure_body() {
+  let ctx = AnalysisCtx::new();
+  let diagnostics = |src: &str| {
+    let found = ctx.analyze(src, false, "").diagnostics;
+    let shown = |d: &crate::AnalysisDiagnostic| {
+      format!(
+        "{:?} {}:{} {}",
+        d.severity, d.start_line, d.start_col, d.message
+      )
+    };
+    found.iter().map(shown).collect::<Vec<_>>()
+  };
+  for (src, expected) in [
+    (
+      "m = if 1 > 0 { box(1) }\nr = m + v3(1)",
+      "Warning 2:5 operator is not defined for `mesh | nil` and `vec3`: the left operand may be \
+       `nil`",
+    ),
+    (
+      "f = |x: <int | str>| sqrt(x)",
+      "Warning 1:22 argument 1 may be `str`, which no overload accepts",
+    ),
+    (
+      "f = |x: int| x\ny = if 1 > 0 { 1 }\nz = f(y)",
+      "Warning 3:5 argument 1 may be `nil`, but `int` is expected",
+    ),
+    (
+      "x: seq<int> = [1, 2.5]",
+      "Error 1:15 type mismatch: `x` was annotated as `seq<int>` but the value has type `seq<num>`",
+    ),
+    (
+      "y = if 1 > 0 { 1 }\nx: int = y",
+      "Warning 2:10 type mismatch: `x` was annotated as `int` but the value may be `nil`",
+    ),
+    (
+      "f = |x: int|: int if x > 0 { x }",
+      "Warning 1:19 return type mismatch: expected `int` but value may be `nil`",
+    ),
+    (
+      "f = |x: int, g: <|bool|: int>|: bool {}",
+      "Error 1:5 return type mismatch: expected `bool` but value has type `nil`",
+    ),
+    (
+      "f = |a, b| a + b\nx = f(1, 2)\ny = f(box(1), 'a')",
+      "Error 1:12 operator is not defined for `mesh` and `str` (in the call at 3:5, with (mesh, \
+       str))",
+    ),
+    (
+      "apply = |f, x| f(x)\ny = apply(|v| v + 'a', box(1))",
+      "Error 2:15 operator is not defined for `mesh` and `str` (in the call at 1:16, with (mesh))",
+    ),
+  ] {
+    assert_eq!(diagnostics(src), [expected], "{src}");
+  }
+  for src in [
+    "m = if 1 > 0 { box(1) }\nr = (m ?? box(2)) + v3(1)",
+    "m = if 1 > 0 { box(1) }\nr = if m != nil { m + v3(1) }",
+    // which overload runs is unknown, so the callback body's types are only candidates
+    "f = |xs| xs -> |s, j| if s == 'A' { box(1) | trans(j, 0, 0) }",
+    "t = texture(8, 8, |uv| uv.x)\nr = t -> |v| 1 - v",
+    "ps = [box(1), nil] | filter(|v| v != nil) | join | scale(2)",
+  ] {
+    assert_eq!(diagnostics(src), [""; 0], "{src}");
+  }
+}
+
+#[test]
+fn builtin_docs_show_structured_types() {
+  let ctx = AnalysisCtx::new();
+  let shown = |name: &str, sig: usize| {
+    let (name, def) = ctx.lookup_builtin(name).unwrap();
+    let docs = &crate::format::builtin_docs(name, def).signatures[sig];
+    let params: Vec<_> = docs
+      .params
+      .iter()
+      .map(|param| format!("{}: {}", param.name, param.ty))
+      .collect();
+    format!("({}) → {}", params.join(", "), docs.return_type)
+  };
+  assert_eq!(
+    shown("map", 0),
+    "(fn: |x: A, ix: int|: B, sequence: seq<A>) → seq<B>"
+  );
+  assert_eq!(
+    shown("join", 0),
+    "(meshes: seq<T>) → T where T: mesh | path"
+  );
+  assert_eq!(
+    shown("texture_mean", 0),
+    "(texture: texture) → float | vec2 | vec3 | vec4"
+  );
+  assert!(shown("color_ramp", 0).ends_with("→ |x: <num | texture>|: <vec3 | texture>"));
+}
+
+#[test]
+fn callback_parameters_carry_the_builtins_docs() {
+  let ctx = AnalysisCtx::new();
+  let src = "body = box(4)\ngear = circle(v2(0), 1)\nout = body | emboss(gear, |p, n, d| 0.1 * \
+             -d)\nxs = [1, 2] -> |v| v * 2";
+  let hover = |line, col| ctx.hover(src, line, col, false, "").unwrap();
+  let d = hover(3, 34);
+  assert_eq!(d.content, "(parameter) d: float");
+  let detail = d.detail.unwrap();
+  assert!(
+    detail.starts_with("`dist` of the `height` callback of `emboss`\n\nThe field's value"),
+    "{detail}"
+  );
+  // a use of the parameter says the same
+  assert_eq!(hover(3, 44).detail.unwrap(), detail);
+  assert!(hover(4, 17)
+    .detail
+    .unwrap()
+    .starts_with("`x` of the `fn` callback of `map`"));
+
+  // `->` on a mesh is `warp`; a trailing attribute bag doesn't cost the others their types
+  let src = "m = box(4)\n  + v3(1)\n  -> |p, n, {uv}| p * 2 + n";
+  let p = ctx.hover(src, 3, 7, false, "").unwrap();
+  assert_eq!(p.content, "(parameter) p: vec3");
+  assert!(p
+    .detail
+    .unwrap()
+    .starts_with("`pos` of the `fn` callback of `map`"));
+  assert_eq!(
+    ctx.hover(src, 3, 10, false, "").unwrap().content,
+    "(parameter) n: vec3"
+  );
+  assert!(ctx.analyze(src, false, "").diagnostics.is_empty());
+
+  let (name, def) = ctx.lookup_builtin("emboss").unwrap();
+  let docs = crate::format::builtin_docs(name, def);
+  let height = docs.signatures[0]
+    .params
+    .iter()
+    .find(|param| param.name == "height")
+    .unwrap();
+  let names: Vec<_> = height
+    .callback
+    .iter()
+    .map(|param| param.name.as_str())
+    .collect();
+  assert_eq!(names, ["pos", "normal", "dist"]);
 }

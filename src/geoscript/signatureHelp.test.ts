@@ -16,7 +16,7 @@ const help: SignatureHelp = {
     name: 'path_union',
     module: 'path',
     signatures: [0, 1].map(() => ({
-      params: [{ name: 'paths', ty: 'path[]', description: '' }],
+      params: [{ name: 'paths', ty: 'path[]', description: '', callback: [] }],
       description: '',
       return_type: 'path',
     })),

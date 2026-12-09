@@ -1,6 +1,13 @@
 import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
 import type { Extension } from '@codemirror/state';
-import { EditorView } from '@codemirror/view';
+import {
+  Decoration,
+  EditorView,
+  MatchDecorator,
+  ViewPlugin,
+  type DecorationSet,
+  type ViewUpdate,
+} from '@codemirror/view';
 import { tags as t } from '@lezer/highlight';
 
 import './editorFont.css';
@@ -23,6 +30,8 @@ const blue = '#61afef';
 const cyan = '#56b6c2';
 const purple = '#b57edc';
 const orange = '#d19a66';
+
+export const typeColors = { name: yellow, variable: blue, label: fgBright, keyword: red, punctuation: muted };
 
 const chrome = (readonly: boolean) =>
   EditorView.theme(
@@ -165,7 +174,8 @@ const highlight = HighlightStyle.define([
   { tag: t.operator, color: fg },
   { tag: [t.name, t.propertyName, t.labelName], color: fgBright },
   { tag: [t.function(t.variableName), t.function(t.propertyName), t.macroName], color: purple },
-  { tag: [t.typeName, t.className, t.tagName], color: yellow },
+  // types hold `<|` and `>|`, which the font would otherwise join into arrows
+  { tag: [t.typeName, t.className, t.tagName], color: yellow, fontVariantLigatures: 'none' },
   { tag: [t.standard(t.name), t.namespace, t.modifier], color: blue },
   { tag: [t.literal, t.atom, t.color, t.constant(t.name), t.escape, t.special(t.string)], color: cyan },
   { tag: [t.string, t.character, t.regexp], color: green },
@@ -175,7 +185,30 @@ const highlight = HighlightStyle.define([
   { tag: t.invalid, color: '#d74e42' },
 ]);
 
+// The font joins `<|` and `>|` into arrows and has no switch for single ligatures.  Types use
+// both, and while one is being typed the grammar does not yet know it is a type.
+const unjoined = new MatchDecorator({
+  regexp: /<\||>\|/g,
+  decoration: Decoration.mark({ attributes: { style: 'font-variant-ligatures: none' } }),
+});
+
+const noPipeArrows = ViewPlugin.fromClass(
+  class {
+    deco: DecorationSet;
+
+    constructor(view: EditorView) {
+      this.deco = unjoined.createDeco(view);
+    }
+
+    update(update: ViewUpdate) {
+      this.deco = unjoined.updateDeco(update, this.deco);
+    }
+  },
+  { decorations: plugin => plugin.deco }
+);
+
 export const buildEditorTheme = (readonly: boolean): Extension => [
   chrome(readonly),
   syntaxHighlighting(highlight),
+  noPipeArrows,
 ];

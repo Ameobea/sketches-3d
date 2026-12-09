@@ -3,11 +3,15 @@ import type { Composition, CompositionVersion } from 'src/geoscript/geotoyAPICli
 export interface BuiltinFnSignature {
   arg_defs: ArgDef[];
   description: string;
+  return_ty: string;
   return_type: string[];
 }
 
 export interface ArgDef {
   name: string;
+  ty: string;
+  /** For a documented callback: [name, type, meaning] of each parameter it is called with. */
+  callback: [string, string, string][];
   valid_types: string[];
   default_value: 'Required' | { Optional: [string] };
   description: string;

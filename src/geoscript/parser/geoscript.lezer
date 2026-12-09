@@ -26,8 +26,11 @@
 topLevelStatement {
   ImportStatement |
   ExportStatement |
+  TypeAlias |
   statement
 }
+
+TypeAlias { TypeKw Identifier TypeParams? "=" (Identifier | TypeBare) ";"? }
 
 ImportStatement { Import MapDestructure From StringLiteral ";"? }
 ExportStatement { Export Identifier TypeHint? "=" Expr ";"? }
@@ -47,7 +50,9 @@ statement {
   AssignmentStatement { Identifier TypeHint? "=" Expr ";"? }
 }
 
-TypeHint { ":" Identifier ~maybedefault }
+// A type that is more than one name is a single token: see `typeTokens`.
+TypeHint { ":" (Identifier ~maybedefault | TypeBare) }
+AtomTypeHint { ":" (Identifier ~maybedefault | TypeAtom) }
 
 UnaryOp { "+" | "-" | "!" }
 
@@ -62,7 +67,7 @@ From { @extend<Identifier, "from"> }
 FnArgDefaultValue { Identifier | GlobalIdentifier | literal | ArrayExpr | MapExpr | ParenthesizedExpr | CallExpr | BlockExpr | IfExpr }
 
 ClosureParamList {
-  Pipe commaSep<Parameter { (Identifier | ArrayDestructure | MapDestructure) TypeHint? ("=" FnArgDefaultValue)? }> Pipe
+  Pipe commaSep<Parameter { (Identifier | ArrayDestructure | MapDestructure) AtomTypeHint? ("=" FnArgDefaultValue)? }> Pipe
 }
 
 ArraySplat { "*" Expr }
@@ -82,7 +87,7 @@ Expr {
   GlobalIdentifier |
   ArrayExpr |
   MapExpr |
-  ClosureExpr { (LogicalOrOp TypeHint? Expr) | (ClosureParamList TypeHint? Expr) } |
+  ClosureExpr { TypeParams? ((LogicalOrOp AtomTypeHint? Expr) | (ClosureParamList AtomTypeHint? Expr)) } |
   ParenthesizedExpr |
   BlockExpr |
   IfExpr
@@ -147,6 +152,9 @@ MapEntry { MapKV | MapSplat }
 @external tokens openRangeTokens from "./tokens" { OpenRange }
 // Emitted only when `[`/`(` directly follows a non-whitespace char — see `tokens.ts`.
 @external tokens tightPostfixTokens from "./tokens" { TightLBrack, TightLParen }
+// Type syntax reuses `|` and `<`, so a whole type is scanned as one token wherever the grammar
+// can take one; `type_expr.rs` is the reference for what a type is.
+@external tokens typeTokens from "./tokens" { TypeBare, TypeAtom, TypeParams, TypeKw }
 
 @tokens {
   whitespace { $[ \t\r\n] }

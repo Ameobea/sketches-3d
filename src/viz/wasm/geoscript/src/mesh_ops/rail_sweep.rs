@@ -2181,7 +2181,7 @@ fn compute_spine_t_values(
 
 struct StaticProfileOuter {
   profile: Rc<Callable>,
-  profile_samplers: Option<Rc<Callable>>,
+  profile_samplers: Option<Value>,
 }
 
 impl DynamicCallable for StaticProfileOuter {
@@ -2244,13 +2244,10 @@ impl DynamicCallable for StaticProfileOuter {
       }),
     });
     match &self.profile_samplers {
-      Some(ps_cb) => {
+      Some(samplers) => {
         let mut map = ValueMap::default();
         map.insert("sampler".to_owned(), Value::Callable(inner));
-        map.insert(
-          "path_samplers".to_owned(),
-          Value::Callable(Rc::clone(ps_cb)),
-        );
+        map.insert("path_samplers".to_owned(), samplers.clone());
         Ok(Value::Map(Rc::new(map)))
       }
       None => Ok(Value::Callable(inner)),
@@ -2718,17 +2715,11 @@ pub(crate) fn rail_sweep_impl(
         })?)
       } else {
         let profile_cb = path_or_callable(profile_val, "profile argument for `rail_sweep`")?;
-        let profile_samplers = match profile_samplers_val {
-          Value::Callable(_) | Value::Path(_) => {
-            Some(path_or_callable(profile_samplers_val, "profile_samplers")?)
-          }
-          _ => None,
-        };
         Rc::new(Callable::Dynamic {
           name: "static_profile_adapter".to_owned(),
           inner: Box::new(StaticProfileOuter {
             profile: profile_cb,
-            profile_samplers,
+            profile_samplers: has_profile_samplers.then(|| profile_samplers_val.clone()),
           }),
         })
       };

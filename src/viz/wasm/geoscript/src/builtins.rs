@@ -76,6 +76,7 @@ pub(crate) mod alpha_wrap_2d;
 pub(crate) mod bake;
 pub(crate) mod blit;
 pub(crate) mod catmull_rom;
+pub mod defs;
 pub(crate) mod displace;
 pub(crate) mod fillet_path;
 #[cfg(target_arch = "wasm32")]
@@ -94,6 +95,7 @@ pub(crate) mod polyline_frames;
 pub(crate) mod ramp;
 pub(crate) mod sampling;
 pub(crate) mod sdf2d;
+pub mod sig_types;
 pub(crate) mod simplify_path;
 pub(crate) mod smooth_path;
 pub(crate) mod sort;
@@ -103,55 +105,8 @@ pub(crate) mod texture;
 pub(crate) mod trace_path;
 pub mod vertex_attrs;
 
-pub static FUNCTION_ALIASES: phf::Map<&'static str, &'static str> = phf::phf_map! {
-  "trans" => "translate",
-  "alpha_wrap" => "alpha_wrap_3d",
-  "trans_global" => "translate_global",
-  "rot_local" => "rot_around_center",
-  "v2" => "vec2",
-  "v3" => "vec3",
-  "v4" => "vec4",
-  "subdivide" => "tessellate",
-  "tess" => "tessellate",
-  "length" => "len",
-  "dist" => "distance",
-  "mag" => "len",
-  "magnitude" => "len",
-  "bezier" => "bezier3d",
-  "sphere" => "icosphere",
-  "cube" => "box",
-  "diamond" => "octahedron",
-  "cyl" => "cylinder",
-  "rounded_rectangle" => "superellipse_path",
-  "rounded_rect" => "superellipse_path",
-  "mix" => "lerp",
-  "teapot" => "utah_teapot",
-  "bunny" => "stanford_bunny",
-  "push" => "append",
-  "randv3" => "randv",
-  "string" => "str",
-  "sign" => "signum",
-  "worley" => "worley_noise",
-  "path_render" => "render_path",
-  "path_trim" => "trim_path",
-  "sdf2path" => "sdf_to_path",
-  "path_sub" => "path_difference",
-  "quad" => "quadratic_bezier",
-  "quad_bezier" => "quadratic_bezier",
-  "smooth_quad" => "smooth_quadratic_bezier",
-  "smooth_quad_bezier" => "smooth_quadratic_bezier",
-  "cubic" => "cubic_bezier",
-  "smooth_cubic" => "smooth_cubic_bezier",
-  "smooth_bezier" => "smooth_cubic_bezier",
-  "skewer" => "subdivide_by_line",
-  "partition_mesh" => "partition_faces",
-  "transform_gizmo" => "gizmo_transform",
-  "giz" => "gizmo",
-  "giz_tfn" => "gizmo_transform",
-  "giz2d" => "gizmo2d",
-  "giz1d" => "gizmo1d",
-};
-
+pub use fn_defs::FUNCTION_ALIASES;
+use fn_defs::{fn_sigs, BuiltinFnImpl};
 #[derive(ConstParamTy, PartialEq, Eq, Clone, Copy)]
 pub(crate) enum BoolOp {
   Gte,
@@ -1533,34 +1488,6 @@ fn apply_mat4_impl(
   Ok(Value::Mesh(Rc::new(new_mesh)))
 }
 
-fn spot_light_impl(
-  def_ix: usize,
-  _arg_refs: &[ArgRef],
-  _args: &[Value],
-  _kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      todo!()
-    }
-    _ => unimplemented!(),
-  }
-}
-
-fn point_light_impl(
-  def_ix: usize,
-  _arg_refs: &[ArgRef],
-  _args: &[Value],
-  _kwargs: &FxHashMap<Sym, Value>,
-) -> Result<Value, ErrorStack> {
-  match def_ix {
-    0 => {
-      todo!()
-    }
-    _ => unimplemented!(),
-  }
-}
-
 fn ambient_light_impl(
   def_ix: usize,
   arg_refs: &[ArgRef],
@@ -1771,11 +1698,12 @@ fn mesh_impl(
       let verts: Vec<Vec3> = verts
         .consume(ctx)
         .map(|v| -> Result<Vec3, ErrorStack> {
-          v?.as_vec3().copied().ok_or_else(|| {
-            ErrorStack::new(
+          let v = v?;
+          v.as_vec3().copied().ok_or_else(|| {
+            ErrorStack::new(format!(
               "`verts` sequence produced invalid value in call to `mesh`.  Expected Vec3, found: \
-               {v:?}",
-            )
+               {v:?}"
+            ))
           })
         })
         .collect::<Result<_, _>>()?;
@@ -1783,11 +1711,12 @@ fn mesh_impl(
         .consume(ctx)
         .enumerate()
         .map(|(ix, v)| -> Result<u32, ErrorStack> {
-          let i = v?.as_int().ok_or_else(|| {
-            ErrorStack::new(
+          let v = v?;
+          let i = v.as_int().ok_or_else(|| {
+            ErrorStack::new(format!(
               "`indices` sequence produced invalid value in call to `mesh`.  Expected usize, \
-               found: {v:?}",
-            )
+               found: {v:?}"
+            ))
           })?;
           if i < 0 {
             return Err(ErrorStack::new(format!(
@@ -2533,7 +2462,12 @@ fn sample_voxels_impl(
           seq
             .consume(ctx)
             .map(|res| match res {
-              Ok(val) => val.as_material(ctx).unwrap(),
+              Ok(val) => val.as_material(ctx).unwrap_or_else(|| {
+                Err(ErrorStack::new(format!(
+                  "Invalid entry in `materials` passed to `sample_voxels`; expected material, \
+                   found: {val:?}"
+                )))
+              }),
               Err(err) => Err(err),
             })
             .collect::<Result<Vec<_>, _>>()?,
@@ -3007,7 +2941,7 @@ fn tessellate_path_impl(
         }
       } else {
         return Err(ErrorStack::new(format!(
-          "Invalid path argument for `tessellate_path`; expected Sequence or Callable, found: \
+          "Invalid path argument for `tessellate_path`; expected Sequence or Path, found: \
            {path_val:?}"
         )));
       }
@@ -3175,7 +3109,7 @@ fn discretize_fillable_paths(
     }
   } else {
     return Err(ErrorStack::new(format!(
-      "Invalid path argument for `{fn_name}`; expected Sequence or Callable, found: {path_val:?}"
+      "Invalid path argument for `{fn_name}`; expected Sequence or Path, found: {path_val:?}"
     )));
   }
 
@@ -4573,7 +4507,7 @@ fn extrude_path_impl(
           .collect()
       } else {
         return Err(ErrorStack::new(format!(
-          "Invalid path argument for `extrude_path`; expected Sequence or Callable, found: \
+          "Invalid path argument for `extrude_path`; expected Sequence or Path, found: \
            {path_val:?}"
         )));
       };
@@ -5473,7 +5407,7 @@ fn extrude_pipe_impl(
         _ => {
           return Err(ErrorStack::new(format!(
             "Invalid twist argument for `extrude_pipe`; expected Numeric or Callable, found: {:?}",
-            arg_refs[4].resolve(args, kwargs)
+            arg_refs[5].resolve(args, kwargs)
           )))
         }
       };
@@ -6152,6 +6086,7 @@ fn tessellate_impl(
 }
 
 fn subdivide_by_plane_impl(
+  ctx: &EvalCtx,
   def_ix: usize,
   arg_refs: &[ArgRef],
   args: &[Value],
@@ -6197,7 +6132,7 @@ fn subdivide_by_plane_impl(
         .resolve(args, kwargs)
         .as_sequence()
         .unwrap()
-        .consume(&EvalCtx::default())
+        .consume(ctx)
         .map(|res| match res {
           Ok(Value::Vec3(v)) => Ok(v),
           Ok(val) => Err(ErrorStack::new(format!(
@@ -6210,7 +6145,7 @@ fn subdivide_by_plane_impl(
         .resolve(args, kwargs)
         .as_sequence()
         .unwrap()
-        .consume(&EvalCtx::default())
+        .consume(ctx)
         .map(|res| match res {
           Ok(Value::Float(f)) => Ok(f),
           Ok(Value::Int(i)) => Ok(i as f32),
@@ -10401,1118 +10336,90 @@ fn subpaths_impl(args: &[Value]) -> Result<Value, ErrorStack> {
   ))))
 }
 
+/// What a builtin is invoked with once its arguments are bound.
+pub(crate) struct BuiltinCall<'a> {
+  pub def_ix: usize,
+  pub arg_refs: &'a [ArgRef],
+  pub args: &'a [Value],
+  pub kwargs: &'a FxHashMap<Sym, Value>,
+  pub ctx: &'a EvalCtx,
+}
+
+#[inline(always)]
+pub(crate) fn run_builtin<'a>(
+  call: BuiltinCall<'a>,
+  imp: impl FnOnce(BuiltinCall<'a>) -> Result<Value, ErrorStack>,
+) -> Result<Value, ErrorStack> {
+  imp(call)
+}
+
+/// A builtin's implementation as a function named after it, so it shows up by name in
+/// profiles.  `$impl` is a closure over the [`BuiltinCall`].
 macro_rules! builtin_fn {
   ($name:ident, $impl:expr) => {
     paste! {{
-      fn [<builtin_ $name _impl>] (
+      fn [<builtin_ $name _impl>](
         def_ix: usize,
         arg_refs: &[ArgRef],
         args: &[Value],
         kwargs: &FxHashMap<Sym, Value>,
         ctx: &EvalCtx,
       ) -> Result<Value, ErrorStack> {
-        $impl(def_ix, arg_refs, args, kwargs, ctx)
+        let call = BuiltinCall { def_ix, arg_refs, args, kwargs, ctx };
+        run_builtin(call, $impl)
       }
 
       [<builtin_ $name _impl>]
     }}
   };
 }
+pub(crate) use builtin_fn;
 
-pub(crate) static BUILTIN_FN_IMPLS: phf::Map<
-  &'static str,
-  fn(
-    def_ix: usize,
-    arg_refs: &[ArgRef],
-    args: &[Value],
-    kwargs: &FxHashMap<Sym, Value>,
-    ctx: &EvalCtx,
-  ) -> Result<Value, ErrorStack>,
-> = phf::phf_map! {
-  "box" => builtin_fn!(box, |def_ix, arg_refs, args, kwargs, _ctx| {
-    box_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "icosphere" => builtin_fn!(icosphere, |def_ix, arg_refs, args, kwargs, _ctx| {
-    icosphere_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "octahedron" => builtin_fn!(octahedron, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    platonic_impl(arg_refs, args, kwargs, LinkedMesh::<()>::new_octahedron)
-  }),
-  "tetrahedron" => builtin_fn!(tetrahedron, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    platonic_impl(arg_refs, args, kwargs, LinkedMesh::<()>::new_tetrahedron)
-  }),
-  "dodecahedron" => builtin_fn!(dodecahedron, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    platonic_impl(arg_refs, args, kwargs, LinkedMesh::<()>::new_dodecahedron)
-  }),
-  "icosahedron" => builtin_fn!(icosahedron, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    platonic_impl(arg_refs, args, kwargs, LinkedMesh::<()>::new_icosahedron)
-  }),
-  "bipyramid" => builtin_fn!(bipyramid, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    bipyramid_impl(arg_refs, args, kwargs)
-  }),
-  "cylinder" => builtin_fn!(cylinder, |def_ix, arg_refs, args, kwargs, _ctx| {
-    cylinder_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "capsule" => builtin_fn!(capsule, |def_ix, arg_refs, args, kwargs, _ctx| {
-    capsule_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "cone" => builtin_fn!(cone, |def_ix, arg_refs, args, kwargs, _ctx| {
-    cone_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "grid" => builtin_fn!(grid, |def_ix, arg_refs, args, kwargs, _ctx| {
-    grid_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "utah_teapot" => builtin_fn!(utah_teapot, |def_ix, _arg_refs, _args, _kwargs, _ctx| {
-    utah_teapot_impl(def_ix)
-  }),
-  "stanford_bunny" => builtin_fn!(stanford_bunny, |def_ix, _arg_refs, _args, _kwargs, _ctx| {
-    stanford_bunny_impl(def_ix)
-  }),
-  "translate" => builtin_fn!(translate, |def_ix, arg_refs, args, kwargs, _ctx| {
-    if def_ix >= sdf2d::TRANSLATE_SDF_DEF_IX {
-      return sdf2d::translate(def_ix, arg_refs, args, kwargs);
-    }
-    translate_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "scale" => builtin_fn!(scale, |def_ix, arg_refs, args, kwargs, _ctx| match def_ix {
-    sdf2d::SCALE_SDF_DEF_IX => sdf2d::scale(arg_refs, args, kwargs),
-    _ => scale_impl(def_ix, arg_refs, args, kwargs),
-  }),
-  "rot" => builtin_fn!(rot, |def_ix, arg_refs, args, kwargs, _ctx| match def_ix {
-    sdf2d::ROT_SDF_DEF_IX => sdf2d::rot(arg_refs, args, kwargs),
-    _ => rot_impl(def_ix, arg_refs, args, kwargs),
-  }),
-  "translate_global" => builtin_fn!(translate_global, |def_ix, arg_refs, args, kwargs, _ctx| {
-    translate_global_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "rot_global" => builtin_fn!(rot_global, |def_ix, arg_refs, args, kwargs, _ctx| {
-    rot_global_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "rot_around_center" => builtin_fn!(rot_around_center, |def_ix, arg_refs, args, kwargs, _ctx| {
-    rot_around_center_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "look_at" => builtin_fn!(look_at, |def_ix, arg_refs, args, kwargs, _ctx| {
-    look_at_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "align" => builtin_fn!(align, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    align_impl(arg_refs, args, kwargs)
-  }),
-  "origin_to_geometry" => builtin_fn!(origin_to_geometry, |def_ix, arg_refs, args, kwargs, ctx| {
-    origin_to_geometry_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "apply_transforms" => builtin_fn!(apply_transforms, |def_ix, arg_refs, args, kwargs, ctx| {
-    apply_transforms_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "apply_mat4" => builtin_fn!(apply_mat4, |def_ix, arg_refs, args, kwargs, _ctx| {
-    apply_mat4_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "mat4" => builtin_fn!(mat4, |def_ix, arg_refs, args, kwargs, _ctx| {
-    mat4_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "rot_axis" => builtin_fn!(rot_axis, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    rot_axis_impl(arg_refs, args, kwargs)
-  }),
-  "transform_point" => builtin_fn!(transform_point, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    transform_point_impl(arg_refs, args, kwargs)
-  }),
-  "transform_dir" => builtin_fn!(transform_dir, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    transform_dir_impl(arg_refs, args, kwargs)
-  }),
-  "transform_normal" => builtin_fn!(transform_normal, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    transform_normal_impl(arg_refs, args, kwargs)
-  }),
-  "compose_transforms" => builtin_fn!(compose_transforms, |_def_ix, arg_refs, args, kwargs, ctx| {
-    compose_transforms_impl(arg_refs, args, kwargs, ctx)
-  }),
-  "inverse" => builtin_fn!(inverse, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    inverse_impl(arg_refs, args, kwargs)
-  }),
-  "transpose" => builtin_fn!(transpose, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    transpose_impl(arg_refs, args, kwargs)
-  }),
-  "flip_normals" => builtin_fn!(flip_normals, |def_ix, arg_refs, args, kwargs, _ctx| {
-    flip_normals_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "reflect" => builtin_fn!(reflect, |def_ix, arg_refs, args, kwargs, _ctx| {
-    reflect_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "reflect_x" => builtin_fn!(reflect_x, |def_ix, arg_refs, args, kwargs, _ctx| {
-    reflect_axis_impl(def_ix, arg_refs, args, kwargs, Vec3::new(1., 0., 0.))
-  }),
-  "reflect_y" => builtin_fn!(reflect_y, |def_ix, arg_refs, args, kwargs, _ctx| {
-    reflect_axis_impl(def_ix, arg_refs, args, kwargs, Vec3::new(0., 1., 0.))
-  }),
-  "reflect_z" => builtin_fn!(reflect_z, |def_ix, arg_refs, args, kwargs, _ctx| {
-    reflect_axis_impl(def_ix, arg_refs, args, kwargs, Vec3::new(0., 0., 1.))
-  }),
-  "partition_faces" => builtin_fn!(partition_faces, |def_ix, arg_refs, args, kwargs, ctx| {
-    partition_faces_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "is_manifold" => builtin_fn!(is_manifold, |def_ix, arg_refs, args, kwargs, _ctx| {
-    is_manifold_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "ramp" => builtin_fn!(ramp, |def_ix, arg_refs, args, kwargs, ctx| {
-    ramp::ramp_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "color_ramp" => builtin_fn!(color_ramp, |def_ix, arg_refs, args, kwargs, ctx| {
-    ramp::color_ramp_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "remap" => builtin_fn!(remap, |def_ix, arg_refs, args, kwargs, ctx| {
-    ramp::remap_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "srgb" => builtin_fn!(srgb, |def_ix, arg_refs, args, kwargs, ctx| {
-    ramp::srgb_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "catmull_rom" => builtin_fn!(catmull_rom, |def_ix, arg_refs, args, kwargs, ctx| {
-    catmull_rom::catmull_rom_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "catmull_rom_3d" => builtin_fn!(catmull_rom_3d, |def_ix, arg_refs, args, kwargs, ctx| {
-    catmull_rom::catmull_rom_3d_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "fillet_path" => builtin_fn!(fillet_path, |def_ix, arg_refs, args, kwargs, ctx| {
-    fillet_path::fillet_path_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "smooth_path_3d" => builtin_fn!(smooth_path_3d, |def_ix, arg_refs, args, kwargs, ctx| {
-    smooth_path::smooth_path_3d_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "smooth_path" => builtin_fn!(smooth_path, |def_ix, arg_refs, args, kwargs, ctx| {
-    smooth_path::smooth_path_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "resample_path" => builtin_fn!(resample_path, |def_ix, arg_refs, args, kwargs, ctx| {
-    smooth_path::resample_path_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "resample_path_3d" => builtin_fn!(resample_path_3d, |def_ix, arg_refs, args, kwargs, ctx| {
-    smooth_path::resample_path_3d_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "fillet_path_3d" => builtin_fn!(fillet_path_3d, |def_ix, arg_refs, args, kwargs, ctx| {
-    fillet_path::fillet_path_3d_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "vec2" => builtin_fn!(vec2, |def_ix, arg_refs, args, kwargs, _ctx| {
-    vec2_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "vec3" => builtin_fn!(vec3, |def_ix, arg_refs, args, kwargs, _ctx| {
-    vec3_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "vec4" => builtin_fn!(vec4, |def_ix, arg_refs, args, kwargs, _ctx| {
-    vec4_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "join" => builtin_fn!(join, |def_ix, arg_refs, args, kwargs, ctx| {
-    join_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "union" => builtin_fn!(union, |def_ix, arg_refs, args, kwargs, ctx| {
-    boolean_builtin(def_ix, arg_refs, args, kwargs, ctx, MeshBooleanOp::Union)
-  }),
-  "difference" => builtin_fn!(difference, |def_ix, arg_refs, args, kwargs, ctx| {
-    boolean_builtin(def_ix, arg_refs, args, kwargs, ctx, MeshBooleanOp::Difference)
-  }),
-  "intersect" => builtin_fn!(intersect, |def_ix, arg_refs, args, kwargs, ctx| {
-    boolean_builtin(def_ix, arg_refs, args, kwargs, ctx, MeshBooleanOp::Intersection)
-  }),
-  "keys" => builtin_fn!(keys, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    map_ops::map_iter_impl::<{ MapIterMode::Keys }>(arg_refs, args, kwargs)
-  }),
-  "values" => builtin_fn!(values, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    map_ops::map_iter_impl::<{ MapIterMode::Values }>(arg_refs, args, kwargs)
-  }),
-  "entries" => builtin_fn!(entries, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    map_ops::map_iter_impl::<{ MapIterMode::Entries }>(arg_refs, args, kwargs)
-  }),
-  "from_entries" => builtin_fn!(from_entries, |_def_ix, arg_refs, args, kwargs, ctx| {
-    map_ops::from_entries_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "has" => builtin_fn!(has, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    map_ops::has_impl(arg_refs, args, kwargs)
-  }),
-  "group_by" => builtin_fn!(group_by, |_def_ix, arg_refs, args, kwargs, ctx| {
-    map_ops::group_by_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "get_in" => builtin_fn!(get_in, |_def_ix, arg_refs, args, kwargs, ctx| {
-    map_ops::get_in_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "set_in" => builtin_fn!(set_in, |_def_ix, arg_refs, args, kwargs, ctx| {
-    map_ops::set_in_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "update_in" => builtin_fn!(update_in, |_def_ix, arg_refs, args, kwargs, ctx| {
-    map_ops::update_in_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "fold" => builtin_fn!(fold, |_def_ix, arg_refs: &[ArgRef], args, kwargs, ctx: &EvalCtx| {
-    let initial_val = arg_refs[0].resolve(args, kwargs).clone();
-    let fn_value = arg_refs[1].resolve(args, kwargs).as_callable().unwrap();
-    let sequence = arg_refs[2].resolve(args, kwargs).as_sequence().unwrap();
-    ctx.fold(initial_val, fn_value, sequence)
-  }),
-  "fold_while" => builtin_fn!(fold, |def_ix, arg_refs, args, kwargs, ctx| {
-    fold_while_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "reduce" => builtin_fn!(reduce, |_def_ix, arg_refs: &[ArgRef], args, kwargs, ctx: &EvalCtx| {
-    let fn_value = arg_refs[0].resolve(args, kwargs).as_callable().unwrap();
-    let seq = arg_refs[1].resolve(args, kwargs).as_sequence().unwrap();
-    ctx.reduce(fn_value, seq)
-  }),
-  "map" => builtin_fn!(map, |def_ix, arg_refs: &[ArgRef], args, kwargs, ctx| {
-    let fn_value = arg_refs[0].resolve(args, kwargs);
-    let seq = arg_refs[1].resolve(args, kwargs);
-    map_impl(ctx, def_ix, fn_value, seq)
-  }),
-  "filter" => builtin_fn!(filter, |def_ix, arg_refs, args, kwargs, _ctx| {
-    filter_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "scan" => builtin_fn!(scan, |def_ix, arg_refs: &[ArgRef], args, kwargs, _ctx| {
-    scan_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "take" => builtin_fn!(take, |def_ix, arg_refs, args, kwargs, _ctx| {
-    take_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "skip" => builtin_fn!(skip, |def_ix, arg_refs, args, kwargs, _ctx| {
-    skip_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "take_while" => builtin_fn!(take_while, |def_ix, arg_refs, args, kwargs, _ctx| {
-    take_while_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "skip_while" => builtin_fn!(skip_while, |def_ix, arg_refs, args, kwargs, _ctx| {
-    skip_while_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "chain" => builtin_fn!(chain, |def_ix, arg_refs, args, kwargs, ctx| {
-    chain_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "first" => builtin_fn!(first, |def_ix, arg_refs, args, kwargs, ctx| {
-    first_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "last" => builtin_fn!(first, |def_ix, arg_refs, args, kwargs, ctx| {
-    last_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "append" => builtin_fn!(first, |def_ix, arg_refs, args, kwargs, ctx| {
-    append_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "reverse" => builtin_fn!(reverse, |def_ix, arg_refs: &[ArgRef], args, kwargs, ctx| {
-    reverse_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "sort" => builtin_fn!(sort, |_def_ix, arg_refs, args, kwargs, ctx| {
-    sort::sort_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "collect" => builtin_fn!(collect, |def_ix, arg_refs: &[ArgRef], args, kwargs, ctx| {
-    collect_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "any" => builtin_fn!(any, |def_ix, arg_refs, args, kwargs, ctx| {
-    any_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "all" => builtin_fn!(all, |def_ix, arg_refs, args, kwargs, ctx| {
-    all_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "for_each" => builtin_fn!(for_each, |def_ix, arg_refs: &[ArgRef], args, kwargs, ctx| {
-    for_each_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "flatten" => builtin_fn!(flatten, |def_ix, arg_refs: &[ArgRef], args, kwargs, _ctx| {
-    flatten_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "neg" => builtin_fn!(neg, |def_ix, arg_refs: &[ArgRef], args, kwargs, _ctx| {
-    let val = arg_refs[0].resolve(args, kwargs);
-    neg_impl(def_ix, val.clone())
-  }),
-  "pos" => builtin_fn!(pos, |def_ix, arg_refs: &[ArgRef], args, kwargs, _ctx| {
-    let val = arg_refs[0].resolve(args, kwargs);
-    pos_impl(def_ix, val)
-  }),
-  "abs" => builtin_fn!(abs, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    abs_impl(arg_refs, args, kwargs)
-  }),
-  "signum" => builtin_fn!(signum, |def_ix, arg_refs: &[ArgRef], args, kwargs, _ctx| {
-    signum_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "sqrt" => builtin_fn!(sqrt, |def_ix, arg_refs, args, kwargs, _ctx| {
-    sqrt_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "sigmoid" => builtin_fn!(sigmoid, |def_ix, arg_refs, args, kwargs, _ctx| {
-    sigmoid_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "add" => builtin_fn!(add, |def_ix, arg_refs: &[ArgRef], args, kwargs, _ctx| {
-    let lhs = arg_refs[0].resolve(args, kwargs);
-    let rhs = arg_refs[1].resolve(args, kwargs);
-    add_impl(def_ix, lhs.clone(), rhs.clone())
-  }),
-  "sub" => builtin_fn!(sub, |def_ix, arg_refs: &[ArgRef], args, kwargs, ctx| {
-    let lhs = arg_refs[0].resolve(args, kwargs);
-    let rhs = arg_refs[1].resolve(args, kwargs);
-    sub_impl(ctx, def_ix, lhs.clone(), rhs.clone())
-  }),
-  "mul" => builtin_fn!(mul, |def_ix, arg_refs: &[ArgRef], args, kwargs, _ctx| {
-    let lhs = arg_refs[0].resolve(args, kwargs);
-    let rhs = arg_refs[1].resolve(args, kwargs);
-    mul_impl(def_ix, lhs.clone(), rhs.clone())
-  }),
-  "div" => builtin_fn!(div, |def_ix, arg_refs: &[ArgRef], args, kwargs, _ctx| {
-    let lhs = arg_refs[0].resolve(args, kwargs);
-    let rhs = arg_refs[1].resolve(args, kwargs);
-    div_impl(def_ix, lhs.clone(), rhs.clone())
-  }),
-  "mod" => builtin_fn!(max, |def_ix, arg_refs: &[ArgRef], args, kwargs, _ctx| {
-    let lhs = arg_refs[0].resolve(args, kwargs);
-    let rhs = arg_refs[1].resolve(args, kwargs);
-    mod_impl(def_ix, lhs.clone(), rhs.clone())
-  }),
-  "max" => builtin_fn!(max, |def_ix, arg_refs, args, kwargs, ctx| match def_ix {
-    8 => sort::min_max_seq_impl::<true>(ctx, arg_refs, args, kwargs),
-    sdf2d::MIN_MAX_SDF_DEF_IX => sdf2d::min_max::<true>(arg_refs, args, kwargs),
-    _ => max_impl(def_ix, arg_refs, args, kwargs),
-  }),
-  "min" => builtin_fn!(min, |def_ix, arg_refs, args, kwargs, ctx| match def_ix {
-    8 => sort::min_max_seq_impl::<false>(ctx, arg_refs, args, kwargs),
-    sdf2d::MIN_MAX_SDF_DEF_IX => sdf2d::min_max::<false>(arg_refs, args, kwargs),
-    _ => min_impl(def_ix, arg_refs, args, kwargs),
-  }),
-  "clamp" => builtin_fn!(clamp, |def_ix, arg_refs: &[ArgRef], args, kwargs, _ctx| {
-    clamp_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "float" => builtin_fn!(float, |def_ix, arg_refs, args, kwargs, _ctx| {
-    float_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "int" => builtin_fn!(int, |def_ix, arg_refs, args, kwargs, _ctx| {
-    int_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "str" => builtin_fn!(str, |def_ix, arg_refs, args, kwargs, _ctx| {
-    str_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "gte" => builtin_fn!(gte, |def_ix, arg_refs, args, kwargs, _ctx| {
-    eval_numeric_bool_op(def_ix, arg_refs, args, kwargs, BoolOp::Gte)
-  }),
-  "lte" => builtin_fn!(lte, |def_ix, arg_refs, args, kwargs, _ctx| {
-    eval_numeric_bool_op(def_ix, arg_refs, args, kwargs, BoolOp::Lte)
-  }),
-  "gt" => builtin_fn!(gt, |def_ix, arg_refs, args, kwargs, _ctx| {
-    eval_numeric_bool_op(def_ix, arg_refs, args, kwargs, BoolOp::Gt)
-  }),
-  "lt" => builtin_fn!(lt, |def_ix, arg_refs, args, kwargs, _ctx| {
-    eval_numeric_bool_op(def_ix, arg_refs, args, kwargs, BoolOp::Lt)
-  }),
-  "eq" => builtin_fn!(eq, |def_ix, arg_refs: &[ArgRef], args, kwargs, _ctx| {
-    let lhs = arg_refs[0].resolve(args, kwargs);
-    let rhs = arg_refs[1].resolve(args, kwargs);
-    eq_impl(def_ix, lhs, rhs)
-  }),
-  "neq" => builtin_fn!(neq, |def_ix, arg_refs: &[ArgRef], args, kwargs, _ctx| {
-    let lhs = arg_refs[0].resolve(args, kwargs);
-    let rhs = arg_refs[1].resolve(args, kwargs);
-    neq_impl(def_ix, lhs, rhs)
-  }),
-  "and" => builtin_fn!(and, |def_ix, arg_refs: &[ArgRef], args, kwargs, _ctx| {
-    let lhs = arg_refs[0].resolve(args, kwargs);
-    let rhs = arg_refs[1].resolve(args, kwargs);
-    and_impl(def_ix, lhs, rhs)
-  }),
-  "or" => builtin_fn!(or, |def_ix, arg_refs: &[ArgRef], args, kwargs, _ctx| {
-    let lhs = arg_refs[0].resolve(args, kwargs);
-    let rhs = arg_refs[1].resolve(args, kwargs);
-    or_impl(def_ix, lhs, rhs)
-  }),
-  "xor" => builtin_fn!(xor, |_def_ix, arg_refs: &[ArgRef], args, kwargs, _ctx| {
-    let a = arg_refs[0].resolve(args, kwargs).as_bool().unwrap();
-    let b = arg_refs[1].resolve(args, kwargs).as_bool().unwrap();
-    Ok(Value::Bool(a != b))
-  }),
-  "not" => builtin_fn!(not, |def_ix, arg_refs: &[ArgRef], args, kwargs, _ctx| {
-    let val = arg_refs[0].resolve(args, kwargs);
-    not_impl(def_ix, val)
-  }),
-  "bit_and" => builtin_fn!(bit_and, |def_ix, arg_refs: &[ArgRef], args, kwargs, ctx| {
-    let lhs = arg_refs[0].resolve(args, kwargs);
-    let rhs = arg_refs[1].resolve(args, kwargs);
-    bit_and_impl(ctx, def_ix, lhs, rhs)
-  }),
-  "bit_or" => builtin_fn!(bit_or, |def_ix, arg_refs: &[ArgRef], args, kwargs, ctx| {
-    let lhs = arg_refs[0].resolve(args, kwargs);
-    let rhs = arg_refs[1].resolve(args, kwargs);
-    bit_or_impl(ctx, def_ix, lhs, rhs)
-  }),
-  "sin" => builtin_fn!(sin, |def_ix, arg_refs, args, kwargs, _ctx| {
-    sin_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "cos" => builtin_fn!(cos, |def_ix, arg_refs, args, kwargs, _ctx| {
-    cos_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "tan" => builtin_fn!(tan, |def_ix, arg_refs, args, kwargs, _ctx| {
-    tan_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "sinh" => builtin_fn!(sinh, |def_ix, arg_refs, args, kwargs, _ctx| {
-    sinh_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "cosh" => builtin_fn!(cosh, |def_ix, arg_refs, args, kwargs, _ctx| {
-    cosh_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "tanh" => builtin_fn!(tanh, |def_ix, arg_refs, args, kwargs, _ctx| {
-    tanh_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "acos" => builtin_fn!(acos, |def_ix, arg_refs, args, kwargs, _ctx| {
-    acos_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "asin" => builtin_fn!(asin, |def_ix, arg_refs, args, kwargs, _ctx| {
-    asin_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "atan" => builtin_fn!(atan, |def_ix, arg_refs, args, kwargs, _ctx| {
-    atan_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "atan2" => builtin_fn!(atan2, |def_ix, arg_refs, args, kwargs, _ctx| {
-    atan2_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "pow" => builtin_fn!(pow, |def_ix, arg_refs: &[ArgRef], args, kwargs, _ctx| {
-    pow_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "exp" => builtin_fn!(exp, |def_ix, arg_refs, args, kwargs, _ctx| {
-    exp_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "log10" => builtin_fn!(log, |def_ix, arg_refs, args, kwargs, _ctx| {
-    log10_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "log2" => builtin_fn!(log2, |def_ix, arg_refs, args, kwargs, _ctx| {
-    log2_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "ln" => builtin_fn!(ln, |def_ix, arg_refs, args, kwargs, _ctx| {
-    ln_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "trunc" => builtin_fn!(trunc, |def_ix, arg_refs, args, kwargs, _ctx| {
-    trunc_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "fract" => builtin_fn!(fract, |def_ix, arg_refs, args, kwargs, _ctx| {
-    fract_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "round" => builtin_fn!(round, |def_ix, arg_refs, args, kwargs, _ctx| {
-    round_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "ceil" => builtin_fn!(ceil, |def_ix, arg_refs, args, kwargs, _ctx| {
-    ceil_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "floor" => builtin_fn!(floor, |def_ix, arg_refs, args, kwargs, _ctx| {
-    floor_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "fix_float" => builtin_fn!(fix_float, |def_ix, arg_refs, args, kwargs, _ctx| {
-    fix_float_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "rad2deg" => builtin_fn!(rad2deg, |def_ix, arg_refs, args, kwargs, _ctx| {
-    rad2deg_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "deg2rad" => builtin_fn!(deg2rad, |def_ix, arg_refs, args, kwargs, _ctx| {
-    deg2rad_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "lerp" => builtin_fn!(lerp, |def_ix, arg_refs, args, kwargs, _ctx| match def_ix {
-    sdf2d::LERP_SDF_DEF_IX => sdf2d::lerp(arg_refs, args, kwargs),
-    _ => lerp_impl(def_ix, arg_refs, args, kwargs),
-  }),
-  "smoothstep" => builtin_fn!(smoothstep, |def_ix, arg_refs, args, kwargs, _ctx| {
-    smoothstep_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "linearstep" => builtin_fn!(linearstep, |def_ix, arg_refs, args, kwargs, _ctx| {
-    linearstep_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "print" => builtin_fn!(print, |_def_ix, _arg_refs, args, kwargs, ctx| {
-    print_impl(ctx, args, kwargs)
-  }),
-  "texture" => builtin_fn!(texture, |_def_ix, arg_refs, args, kwargs, ctx| {
-    texture::texture_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "blur" => builtin_fn!(blur, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    texture::blur_impl(arg_refs, args, kwargs)
-  }),
-  "resize" => builtin_fn!(resize, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    img_ops::resize_impl(arg_refs, args, kwargs)
-  }),
-  "texture_levels" => builtin_fn!(texture_levels, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    img_ops::texture_levels_impl(arg_refs, args, kwargs)
-  }),
-  "input_image_levels" => builtin_fn!(input_image_levels, |_def_ix, arg_refs, args, kwargs, ctx| {
-    img_ops::input_image_levels_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "dilate" => builtin_fn!(dilate, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    img_ops::dilate_erode_impl(true, arg_refs, args, kwargs)
-  }),
-  "erode" => builtin_fn!(erode, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    img_ops::dilate_erode_impl(false, arg_refs, args, kwargs)
-  }),
-  "texture_zip" => builtin_fn!(texture_zip, |_def_ix, arg_refs, args, kwargs, ctx| {
-    texture::texture_zip_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "concat_channels" => builtin_fn!(concat_channels, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    img_ops::concat_channels_impl(arg_refs, args, kwargs)
-  }),
-  "crop" => builtin_fn!(crop, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    img_ops::crop_impl(arg_refs, args, kwargs)
-  }),
-  "sharpen" => builtin_fn!(sharpen, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    img_ops::sharpen_impl(arg_refs, args, kwargs)
-  }),
-  "texture_invert" => builtin_fn!(texture_invert, |_def_ix, arg_refs: &[ArgRef], args: &[Value], kwargs, _ctx| {
-    let t = arg_refs[0].resolve(args, kwargs).as_texture().unwrap();
-    texture::texture_map_unary(t, |x| 1. - x)
-  }),
-  "texture_normalize" => builtin_fn!(texture_normalize, |_def_ix, arg_refs, args, kwargs, ctx| {
-    img_ops::texture_normalize_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "texture_standardize" => builtin_fn!(texture_standardize, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    img_ops::texture_standardize_impl(arg_refs, args, kwargs)
-  }),
-  "texture_equalize" => builtin_fn!(texture_equalize, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    img_ops::texture_equalize_impl(arg_refs, args, kwargs)
-  }),
-  "morph_open" => builtin_fn!(morph_open, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    img_ops::morph_composite_impl(img_ops::MorphOp::Open, arg_refs, args, kwargs)
-  }),
-  "morph_close" => builtin_fn!(morph_close, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    img_ops::morph_composite_impl(img_ops::MorphOp::Close, arg_refs, args, kwargs)
-  }),
-  "morph_outline" => builtin_fn!(morph_outline, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    img_ops::morph_composite_impl(img_ops::MorphOp::Outline, arg_refs, args, kwargs)
-  }),
-  "morph_tophat" => builtin_fn!(morph_tophat, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    img_ops::morph_composite_impl(img_ops::MorphOp::Tophat, arg_refs, args, kwargs)
-  }),
-  "morph_blackhat" => builtin_fn!(morph_blackhat, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    img_ops::morph_composite_impl(img_ops::MorphOp::Blackhat, arg_refs, args, kwargs)
-  }),
-  "texture_min" => builtin_fn!(texture_min, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    texture::texture_reduce_impl(texture::ReduceKind::Min, arg_refs, args, kwargs)
-  }),
-  "texture_max" => builtin_fn!(texture_max, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    texture::texture_reduce_impl(texture::ReduceKind::Max, arg_refs, args, kwargs)
-  }),
-  "texture_mean" => builtin_fn!(texture_mean, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    texture::texture_reduce_impl(texture::ReduceKind::Mean, arg_refs, args, kwargs)
-  }),
-  "texture_std" => builtin_fn!(texture_std, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    texture::texture_std_impl(arg_refs, args, kwargs)
-  }),
-  "texture_quantile" => builtin_fn!(texture_quantile, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    texture::texture_quantile_impl(arg_refs, args, kwargs)
-  }),
-  "materialize" => builtin_fn!(materialize, |_def_ix, arg_refs: &[ArgRef], args: &[Value], kwargs, _ctx| {
-    let t = arg_refs[0].resolve(args, kwargs).as_texture().unwrap();
-    Ok(Value::Texture(texture::dense_rc(t)))
-  }),
-  "flip_x" => builtin_fn!(flip_x, |_def_ix, arg_refs: &[ArgRef], args: &[Value], kwargs, _ctx| {
-    let t = arg_refs[0].resolve(args, kwargs).as_texture().unwrap();
-    Ok(Value::Texture(Rc::new(t.flip_view(true, false))))
-  }),
-  "flip_y" => builtin_fn!(flip_y, |_def_ix, arg_refs: &[ArgRef], args: &[Value], kwargs, _ctx| {
-    let t = arg_refs[0].resolve(args, kwargs).as_texture().unwrap();
-    Ok(Value::Texture(Rc::new(t.flip_view(false, true))))
-  }),
-  "texture_transpose" => builtin_fn!(texture_transpose, |_def_ix, arg_refs: &[ArgRef], args: &[Value], kwargs, _ctx| {
-    let t = arg_refs[0].resolve(args, kwargs).as_texture().unwrap();
-    Ok(Value::Texture(Rc::new(t.transpose_view())))
-  }),
-  "texture_roll" => builtin_fn!(roll, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    texture::roll_impl(arg_refs, args, kwargs)
-  }),
-  "sample" => builtin_fn!(sample, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    texture::sample_impl(arg_refs, args, kwargs)
-  }),
-  "height_to_normal" => builtin_fn!(height_to_normal, |def_ix, arg_refs, args, kwargs, _ctx| {
-    texture::height_to_normal_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "spectral_noise" => builtin_fn!(spectral_noise, |_def_ix, arg_refs, args, kwargs, ctx| {
-    spectral_noise::spectral_noise_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "rasterize_path" => builtin_fn!(rasterize_path, |_def_ix, arg_refs, args, kwargs, ctx| {
-    path_raster::rasterize_path_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "path_sdf" => builtin_fn!(path_sdf, |_def_ix, arg_refs, args, kwargs, ctx| {
-    path_raster::path_sdf_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "path_uv" => builtin_fn!(path_uv, |_def_ix, arg_refs, args, kwargs, ctx| {
-    path_raster::path_uv_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "fit_path" => builtin_fn!(fit_path, |_def_ix, arg_refs, args, kwargs, ctx| {
-    path_raster::fit_path_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "load_image" => builtin_fn!(load_image, |_def_ix, arg_refs, args, kwargs, ctx| {
-    load_image::load_image_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "blit" => builtin_fn!(blit, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    blit::blit_impl(arg_refs, args, kwargs)
-  }),
-  "composite" => builtin_fn!(composite, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    blit::composite_impl(arg_refs, args, kwargs)
-  }),
-  "scatter" => builtin_fn!(scatter, |def_ix, arg_refs, args, kwargs, ctx| {
-    blit::scatter_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "poisson_points_2d" => builtin_fn!(poisson_points_2d, |def_ix, arg_refs, args, kwargs, _ctx| {
-    sampling::poisson_points_2d_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "render_texture" => builtin_fn!(render_texture, |_def_ix, arg_refs, args, kwargs, ctx| {
-    texture::render_texture_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "render_texture_stack" => builtin_fn!(render_texture_stack, |_def_ix, arg_refs, args, kwargs, ctx| {
-    texture::render_texture_stack_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "render" => builtin_fn!(render, |def_ix, arg_refs, args, kwargs, ctx| {
-    render_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "gizmo" => builtin_fn!(gizmo, |def_ix, arg_refs, args, kwargs, ctx| {
-    gizmo_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "gizmo2d" => builtin_fn!(gizmo2d, |def_ix, arg_refs, args, kwargs, ctx| {
-    gizmo2d_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "gizmo1d" => builtin_fn!(gizmo1d, |def_ix, arg_refs, args, kwargs, ctx| {
-    gizmo1d_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "gizmo_transform" => builtin_fn!(gizmo_transform, |def_ix, arg_refs, args, kwargs, ctx| {
-    gizmo_transform_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "input_float" => builtin_fn!(input_float, |_def_ix, arg_refs, args, kwargs, ctx| {
-    input_numeric_impl(ctx, arg_refs, args, kwargs, false)
-  }),
-  "input_int" => builtin_fn!(input_int, |_def_ix, arg_refs, args, kwargs, ctx| {
-    input_numeric_impl(ctx, arg_refs, args, kwargs, true)
-  }),
-  "input_bool" => builtin_fn!(input_bool, |_def_ix, arg_refs, args, kwargs, ctx| {
-    input_bool_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "input_color" => builtin_fn!(input_color, |_def_ix, arg_refs, args, kwargs, ctx| {
-    input_color_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "input_spline" => builtin_fn!(input_spline, |_def_ix, arg_refs, args, kwargs, ctx| {
-    input_spline_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "input_ramp" => builtin_fn!(input_ramp, |_def_ix, arg_refs, args, kwargs, ctx| {
-    ramp::input_ramp_impl(ctx, arg_refs, args, kwargs, false)
-  }),
-  "input_color_ramp" => builtin_fn!(input_color_ramp, |_def_ix, arg_refs, args, kwargs, ctx| {
-    ramp::input_ramp_impl(ctx, arg_refs, args, kwargs, true)
-  }),
-  "input_select" => builtin_fn!(input_select, |_def_ix, arg_refs, args, kwargs, ctx| {
-    input_select_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "point_distribute" => builtin_fn!(point_distribute, |def_ix, arg_refs, args, kwargs, _ctx| {
-    point_distribute_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "compose" => builtin_fn!(compose, |def_ix, _arg_refs, args, kwargs, ctx| {
-    compose_impl(ctx, def_ix, args, kwargs)
-  }),
-  "deriv" => builtin_fn!(deriv, |def_ix, arg_refs, args, kwargs, ctx| {
-    deriv_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "grad" => builtin_fn!(grad, |def_ix, arg_refs, args, kwargs, ctx| {
-    grad_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "warp" => builtin_fn!(warp, |_def_ix, arg_refs, args, kwargs, ctx| {
-    displace::warp_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "displace" => builtin_fn!(displace, |_def_ix, arg_refs, args, kwargs, ctx| {
-    displace::displace_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "emboss" => builtin_fn!(emboss, |_def_ix, arg_refs, args, kwargs, ctx| {
-    displace::emboss_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "surface_chart" => builtin_fn!(surface_chart, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    displace::surface_chart_impl(arg_refs, args, kwargs)
-  }),
-  "set_attr" => builtin_fn!(set_attr, |_def_ix, arg_refs, args, kwargs, ctx| {
-    vertex_attrs::set_attr_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "attr" => builtin_fn!(attr, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    vertex_attrs::attr_impl(arg_refs, args, kwargs)
-  }),
-  "attrs" => builtin_fn!(attrs, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    vertex_attrs::attrs_impl(arg_refs, args, kwargs)
-  }),
-  "drop_attr" => builtin_fn!(drop_attr, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    vertex_attrs::drop_attr_impl(arg_refs, args, kwargs)
-  }),
-  "transfer_attrs" => builtin_fn!(transfer_attrs, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    vertex_attrs::transfer_attrs_impl(arg_refs, args, kwargs)
-  }),
-  "faces" => builtin_fn!(faces, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    vertex_attrs::faces_impl(arg_refs, args, kwargs)
-  }),
-  "smooth_attr" => builtin_fn!(smooth_attr, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    vertex_attrs::smooth_attr_impl(arg_refs, args, kwargs)
-  }),
-  "bake_ao" => builtin_fn!(bake_ao, |_def_ix, arg_refs, args, kwargs, ctx| {
-    vertex_attrs::bake_ao_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "closest_point" => builtin_fn!(closest_point, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    vertex_attrs::closest_point_impl(arg_refs, args, kwargs)
-  }),
-  "sdf" => builtin_fn!(sdf, |def_ix, arg_refs, args, kwargs, ctx| match def_ix {
-    sdf2d::SDF_PATH_DEF_IX => sdf2d::sdf_impl(ctx, arg_refs, args, kwargs),
-    _ => vertex_attrs::sdf_impl(arg_refs, args, kwargs),
-  }),
-  "sdf_to_path" => builtin_fn!(sdf_to_path, |_def_ix, arg_refs, args, kwargs, ctx| {
-    sdf2d::sdf_to_path_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "split_by_field" => builtin_fn!(split_by_field, |_def_ix, arg_refs, args, kwargs, ctx| {
-    vertex_attrs::split_by_field_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "bake_texture" => builtin_fn!(bake_texture, |_def_ix, arg_refs, args, kwargs, ctx| {
-    bake::bake_texture_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "bake_attr" => builtin_fn!(bake_attr, |_def_ix, arg_refs, args, kwargs, ctx| {
-    bake::bake_attr_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "bake_sdf" => builtin_fn!(bake_sdf, |_def_ix, arg_refs, args, kwargs, ctx| {
-    bake::bake_sdf_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "bake_triplanar" => builtin_fn!(bake_triplanar, |_def_ix, arg_refs, args, kwargs, ctx| {
-    bake::bake_triplanar_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "bake_decal" => builtin_fn!(bake_decal, |_def_ix, arg_refs, args, kwargs, ctx| {
-    bake::bake_decal_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "bake_ao_texture" => builtin_fn!(bake_ao_texture, |_def_ix, arg_refs, args, kwargs, ctx| {
-    bake::bake_ao_texture_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "blur_atlas" => builtin_fn!(blur_atlas, |_def_ix, arg_refs, args, kwargs, ctx| {
-    bake::blur_atlas_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "tessellate" => builtin_fn!(tessellate, |def_ix, arg_refs, args, kwargs, _ctx| {
-    tessellate_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "subdivide_by_plane" => builtin_fn!(subdivide_by_plane, |def_ix, arg_refs, args, kwargs, _ctx| {
-    subdivide_by_plane_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "subdivide_by_line" => builtin_fn!(subdivide_by_line, |def_ix, arg_refs, args, kwargs, _ctx| {
-    subdivide_by_line_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "split_by_plane" => builtin_fn!(split_by_plane, |def_ix, arg_refs, args, kwargs, _ctx| {
-    split_by_plane_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "connected_components" => builtin_fn!(connected_components, |def_ix, arg_refs, args, kwargs, _ctx| {
-    connected_components_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "intersects" => builtin_fn!(intersects, |def_ix, arg_refs, args, kwargs, _ctx| {
-    intersects_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "aabb" => builtin_fn!(aabb, |def_ix, arg_refs, args, kwargs, _ctx| {
-    aabb_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "path_aabb" => builtin_fn!(path_aabb, |def_ix, arg_refs, args, kwargs, ctx| {
-    path_aabb_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "is_self_intersecting" => builtin_fn!(is_self_intersecting, |def_ix, arg_refs, args, kwargs, _ctx| {
-    is_self_intersecting_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "intersects_ray" => builtin_fn!(intersects_ray, |def_ix, arg_refs, args, kwargs, _ctx| {
-    intersects_ray_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "len" => builtin_fn!(len, |def_ix, arg_refs, args, kwargs, ctx| {
-    len_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "chars" => builtin_fn!(chars, |def_ix, arg_refs, args, kwargs, _ctx| {
-    chars_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "assert" => builtin_fn!(assert, |def_ix, arg_refs, args, kwargs, _ctx| {
-    assert_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "distance" => builtin_fn!(distance, |def_ix, arg_refs, args, kwargs, _ctx| {
-    distance_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "normalize" => builtin_fn!(normalize, |def_ix, arg_refs, args, kwargs, _ctx| {
-    normalize_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "dot" => builtin_fn!(dot, |def_ix, arg_refs, args, kwargs, _ctx| {
-    dot_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "cross" => builtin_fn!(cross, |def_ix, arg_refs, args, kwargs, _ctx| {
-    cross_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "bezier3d" => builtin_fn!(bezier3d, |def_ix, arg_refs, args, kwargs, _ctx| {
-    bezier3d_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "superellipse" => builtin_fn!(superellipse, |def_ix, arg_refs, args, kwargs, _ctx| {
-    superellipse_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "superellipse_path" => builtin_fn!(superellipse_path, |def_ix, arg_refs, args, kwargs, _ctx| {
-    superellipse_path_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "extrude_pipe" => builtin_fn!(extrude_pipe, |def_ix, arg_refs, args, kwargs, ctx| {
-    extrude_pipe_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "rail_sweep" => builtin_fn!(rail_sweep, |def_ix, arg_refs, args, kwargs, ctx| {
-    crate::mesh_ops::rail_sweep::rail_sweep_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "parametric_surface" => builtin_fn!(parametric_surface, |def_ix, arg_refs, args, kwargs, ctx| {
-    crate::mesh_ops::parametric_surface::parametric_surface_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "torus_knot_path" => builtin_fn!(torus_knot_path, |def_ix, arg_refs, args, kwargs, _ctx| {
-    torus_knot_path_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "lissajous_knot_path" => builtin_fn!(lissajous_knot_path, |def_ix, arg_refs, args, kwargs, _ctx| {
-    lissajous_knot_path_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "trace_svg_path" => builtin_fn!(trace_svg_path, |def_ix, arg_refs, args, kwargs, ctx| {
-    trace_path::trace_svg_path_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "subpaths" => builtin_fn!(subpaths, |_def_ix, _arg_refs, args, _kwargs, _ctx| {
-    subpaths_impl(args)
-  }),
-  "offset_path" => builtin_fn!(offset_path, |def_ix, arg_refs, args, kwargs, ctx| {
-    offset_path::offset_path_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "lerp_paths" => builtin_fn!(lerp_paths, |def_ix, arg_refs, args, kwargs, ctx| {
-    lerp_path::lerp_paths_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "align_start" => builtin_fn!(align_start, |def_ix, arg_refs, args, kwargs, ctx| {
-    lerp_path::align_start_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "critical_points" => builtin_fn!(critical_points, |def_ix, arg_refs, args, kwargs, ctx| {
-    lerp_path::critical_points_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "path_union" => builtin_fn!(path_union, |def_ix, arg_refs, args, kwargs, ctx| {
-    path_boolean::path_union_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "path_intersect" => builtin_fn!(path_intersect, |def_ix, arg_refs, args, kwargs, ctx| {
-    path_boolean::path_intersect_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "path_intersects" => builtin_fn!(path_intersects, |def_ix, arg_refs, args, kwargs, ctx| {
-    path_boolean::path_intersects_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "path_difference" => builtin_fn!(path_difference, |def_ix, arg_refs, args, kwargs, ctx| {
-    path_boolean::path_difference_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "path_xor" => builtin_fn!(path_xor, |def_ix, arg_refs, args, kwargs, ctx| {
-    path_boolean::path_xor_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "path" => builtin_fn!(path, |def_ix, arg_refs, args, kwargs, ctx| {
-    path_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "circle" => builtin_fn!(circle, |def_ix, arg_refs, args, kwargs, _ctx| {
-    circle_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "rect" => builtin_fn!(rect, |def_ix, arg_refs, args, kwargs, _ctx| {
-    rect_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "polygon" => builtin_fn!(polygon, |_def_ix, arg_refs, args, kwargs, ctx| {
-    polygon_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "polyline" => builtin_fn!(polyline, |_def_ix, arg_refs, args, kwargs, ctx| {
-    polyline_impl(ctx, arg_refs, args, kwargs)
-  }),
-  "move" => builtin_fn!(move, |def_ix, arg_refs, args, kwargs, _ctx| {
-    move_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "line" => builtin_fn!(line, |def_ix, arg_refs, args, kwargs, _ctx| {
-    line_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "quadratic_bezier" => builtin_fn!(quadratic_bezier, |def_ix, arg_refs, args, kwargs, _ctx| {
-    quadratic_bezier_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "smooth_quadratic_bezier" => builtin_fn!(smooth_quadratic_bezier, |def_ix, arg_refs, args, kwargs, _ctx| {
-    smooth_quadratic_bezier_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "cubic_bezier" => builtin_fn!(cubic_bezier, |def_ix, arg_refs, args, kwargs, _ctx| {
-    cubic_bezier_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "smooth_cubic_bezier" => builtin_fn!(smooth_cubic_bezier, |def_ix, arg_refs, args, kwargs, _ctx| {
-    smooth_cubic_bezier_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "arc" => builtin_fn!(arc, |def_ix, arg_refs, args, kwargs, _ctx| {
-    arc_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "close" => builtin_fn!(close, |_def_ix, arg_refs: &[ArgRef], args, kwargs, _ctx| {
-    pen(arg_refs, args, kwargs, 0, "close", DrawCommand::Close)
-  }),
-  "close_all" => builtin_fn!(close_all, |_def_ix, arg_refs: &[ArgRef], args, kwargs, _ctx| {
-    let path = arg_refs[0].resolve(args, kwargs).as_path().unwrap();
-    Ok(Value::Path(Rc::new(path.close_all()?)))
-  }),
-  "fill_rule" => builtin_fn!(fill_rule, |_def_ix, arg_refs, args, kwargs, _ctx| {
-    fill_rule_impl(arg_refs, args, kwargs)
-  }),
-  "discretize_path" => builtin_fn!(discretize_path, |def_ix, arg_refs, args, kwargs, ctx| {
-    trace_path::discretize_path_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "simplify_path" => builtin_fn!(simplify_path, |def_ix, arg_refs, args, kwargs, ctx| {
-    simplify_path::simplify_path_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "path_segments" => builtin_fn!(path_segments, |def_ix, arg_refs, args, kwargs, _ctx| {
-    path_segments_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "trim_path" => builtin_fn!(trim_path, |def_ix, arg_refs, args, kwargs, ctx| {
-    trim_path_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "path_frame" => builtin_fn!(path_frame, |def_ix, arg_refs, args, kwargs, ctx| {
-    path_frame_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "polyline_frames" => builtin_fn!(polyline_frames, |def_ix, arg_refs, args, kwargs, ctx| {
-    polyline_frames::polyline_frames_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "extrude_along_normals" => builtin_fn!(extrude_along_normals, |def_ix, arg_refs, args, kwargs, ctx| {
-    extrude_along_normals_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "extrude" => builtin_fn!(extrude, |def_ix, arg_refs, args, kwargs, ctx| {
-    extrude_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "stitch_contours" => builtin_fn!(stitch_contours, |def_ix, arg_refs, args, kwargs, ctx| {
-    stitch_contours_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "extrude_path" => builtin_fn!(extrude_path, |def_ix, arg_refs, args, kwargs, ctx| {
-    extrude_path_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "trace_geodesic_path" => builtin_fn!(trace_geodesic_path, |def_ix, arg_refs, args, kwargs, ctx| {
-    trace_geodesic_path_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "text_to_mesh" => builtin_fn!(text_to_mesh, |def_ix, arg_refs, args, kwargs, _ctx| {
-    text_to_mesh_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "text_to_svg" => builtin_fn!(text_to_svg, |def_ix, arg_refs, args, kwargs, _ctx| {
-    text_to_svg_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "text_to_path" => builtin_fn!(text_to_path, |def_ix, arg_refs, args, kwargs, ctx| {
-    trace_path::text_to_path_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "render_path" => builtin_fn!(render_path, |def_ix, arg_refs, args, kwargs, ctx| {
-    render_path_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "alpha_wrap_3d" => builtin_fn!(alpha_wrap_3d, |def_ix, arg_refs, args, kwargs, ctx| {
-    alpha_wrap_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "alpha_wrap_2d" => builtin_fn!(alpha_wrap_2d, |def_ix, arg_refs, args, kwargs, ctx| {
-    alpha_wrap_2d::alpha_wrap_2d_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "smooth" => builtin_fn!(smooth, |def_ix, arg_refs, args, kwargs, _ctx| {
-    smooth_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "compute_uvs" => builtin_fn!(compute_uvs, |def_ix, arg_refs, args, kwargs, ctx| {
-    compute_uvs_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "compute_normals" => builtin_fn!(compute_normals, |def_ix, arg_refs, args, kwargs, ctx| {
-    compute_normals_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "remesh_planar_patches" => builtin_fn!(remesh_planar_patches, |def_ix, arg_refs, args, kwargs, ctx| {
-    remesh_planar_patches_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "isotropic_remesh" => builtin_fn!(isotropic_remesh, |def_ix, arg_refs, args, kwargs, ctx| {
-    isotropic_remesh_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "self_union" => builtin_fn!(self_union, |def_ix, arg_refs, args, kwargs, ctx| {
-    self_union_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "delaunay_remesh" => builtin_fn!(delaunay_remesh, |def_ix, arg_refs, args, kwargs, ctx| {
-    delaunay_remesh_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "sample_voxels" => builtin_fn!(sample_voxels, |def_ix, arg_refs, args, kwargs, ctx| {
-    sample_voxels_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "fan_fill" => builtin_fn!(fan_fill, |def_ix, arg_refs, args, kwargs, ctx| {
-    fan_fill_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "tessellate_path" => builtin_fn!(tessellate_path, |def_ix, arg_refs, args, kwargs, ctx| {
-    tessellate_path_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "embed_path" => builtin_fn!(embed_path, |def_ix, arg_refs, args, kwargs, ctx| {
-    embed_path_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "simplify" => builtin_fn!(simplify, |def_ix, arg_refs, args, kwargs, ctx| {
-    simplify_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "convex_hull" => builtin_fn!(convex_hull, |def_ix, arg_refs, args, kwargs, ctx| {
-    convex_hull_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "verts" => builtin_fn!(verts, |def_ix, arg_refs, args, kwargs, _ctx| {
-    verts_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "randf" => builtin_fn!(randf, |def_ix, arg_refs, args, kwargs, ctx| {
-    randf_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "srandf" => builtin_fn!(srandf, |def_ix, arg_refs, args, kwargs, _ctx| {
-    srandf_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "randv" => builtin_fn!(randv, |def_ix, arg_refs, args, kwargs, ctx| {
-    randv_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "srandv" => builtin_fn!(srandv, |def_ix, arg_refs, args, kwargs, _ctx| {
-    srandv_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "randi" => builtin_fn!(randi, |def_ix, arg_refs, args, kwargs, ctx| {
-    randi_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "srandi" => builtin_fn!(srandi, |def_ix, arg_refs, args, kwargs, _ctx| {
-    srandi_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "fbm" => builtin_fn!(fbm, |def_ix, arg_refs, args, kwargs, _ctx| {
-    fbm_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "curl_noise" => builtin_fn!(curl_noise, |def_ix, arg_refs, args, kwargs, _ctx| {
-    curl_noise_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "ridged_multifractal" => builtin_fn!(ridged_multifractal, |def_ix, arg_refs, args, kwargs, _ctx| {
-    ridged_multifractal_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "worley_noise" => builtin_fn!(worley_noise, |def_ix, arg_refs, args, kwargs, _ctx| {
-    worley_noise_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "call" => builtin_fn!(call, |def_ix, arg_refs, args, kwargs, ctx| {
-    call_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "mesh" => builtin_fn!(mesh, |def_ix, arg_refs, args, kwargs, ctx| {
-    mesh_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "dir_light" => builtin_fn!(dir_light, |def_ix, arg_refs, args, kwargs, _ctx| {
-    dir_light_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "ambient_light" => builtin_fn!(ambient_light, |def_ix, arg_refs, args, kwargs, _ctx| {
-    ambient_light_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "point_light" => builtin_fn!(point_light, |def_ix, arg_refs, args, kwargs, _ctx| {
-    point_light_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "spot_light" => builtin_fn!(spot_light, |def_ix, arg_refs, args, kwargs, _ctx| {
-    spot_light_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "hemisphere_light" => builtin_fn!(hemisphere_light, |def_ix, arg_refs, args, kwargs, _ctx| {
-    hemisphere_light_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "rect_area_light" => builtin_fn!(rect_area_light, |def_ix, arg_refs, args, kwargs, _ctx| {
-    rect_area_light_impl(def_ix, arg_refs, args, kwargs)
-  }),
-  "set_material" => builtin_fn!(set_material, |def_ix, arg_refs, args, kwargs, ctx| {
-    set_material_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "set_default_material" => builtin_fn!(set_default_material, |def_ix, arg_refs, args, kwargs, ctx| {
-    set_default_material_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "library_texture" => builtin_fn!(library_texture, |_def_ix, arg_refs: &[ArgRef], args, kwargs, _ctx| {
-    let id = arg_refs[0].resolve(args, kwargs).as_int().unwrap();
-    let id = u32::try_from(id).map_err(|_| ErrorStack::new(format!("Invalid texture id: {id}")))?;
-    Ok(Value::Sampler(Rc::new(Sampler::Library(id))))
-  }),
-  "material" => builtin_fn!(material, |_def_ix, arg_refs: &[ArgRef], args, kwargs, ctx| {
-    let props = arg_refs[0].resolve(args, kwargs).as_map().unwrap();
-    Ok(Value::Material(Rc::new(Material::define(ctx, props)?)))
-  }),
-  "with" => builtin_fn!(with, |_def_ix, arg_refs: &[ArgRef], args, kwargs, ctx| {
-    let overrides = arg_refs[0].resolve(args, kwargs).as_map().unwrap();
-    let material = arg_refs[1].resolve(args, kwargs).as_material(ctx).unwrap()?;
-    Ok(Value::Material(Rc::new(material.with(ctx, overrides)?)))
-  }),
-  "set_rng_seed" => builtin_fn!(set_rng_seed, |def_ix, arg_refs, args, kwargs, ctx| {
-    set_rng_seed_impl(ctx, def_ix, arg_refs, args, kwargs)
-  }),
-  "set_sharp_angle_threshold" => builtin_fn!(set_sharp_angle_threshold, |_def_ix, _arg_refs, _args, _kwargs, _ctx| {
-    threshold_directive_impl("set_sharp_angle_threshold")
-  }),
-  "set_curve_angle_threshold" => builtin_fn!(set_curve_angle_threshold, |_def_ix, _arg_refs, _args, _kwargs, _ctx| {
-    threshold_directive_impl("set_curve_angle_threshold")
-  }),
-};
+/// The usual implementation: `$f` called with the named subset of what a builtin is invoked
+/// with, in the order it takes them.
+macro_rules! imp {
+  (@shim $name:ident, $f:path, $def_ix:ident, $arg_refs:ident, $args:ident, $kwargs:ident, $ctx:ident, $($arg:ident),+) => {
+    paste! {{
+      fn [<builtin_ $name>](
+        $def_ix: usize,
+        $arg_refs: &[ArgRef],
+        $args: &[Value],
+        $kwargs: &FxHashMap<Sym, Value>,
+        $ctx: &EvalCtx,
+      ) -> Result<Value, ErrorStack> {
+        $f($($arg),+)
+      }
 
-pub(crate) fn resolve_builtin_impl(
-  name: &str,
-) -> fn(
-  def_ix: usize,
-  arg_refs: &[ArgRef],
-  args: &[Value],
-  kwargs: &FxHashMap<Sym, Value>,
-  ctx: &EvalCtx,
-) -> Result<Value, ErrorStack> {
-  match BUILTIN_FN_IMPLS.get(name) {
-    Some(f) => *f,
-    None => match FUNCTION_ALIASES.get(name) {
-      Some(&real_name) => *BUILTIN_FN_IMPLS.get(real_name).unwrap_or_else(|| {
-        panic!("Alias `{name}` maps to builtin function `{real_name}`, but no such function exists")
-      }),
-      None => panic!("No builtin function named `{name}` found"),
-    },
-  }
+      [<builtin_ $name>]
+    }}
+  };
+  (@named $name:ident, $f:path, (def_ix, arg_refs, args, kwargs)) => {
+    imp!(@shim $name, $f, def_ix, arg_refs, args, kwargs, _ctx, def_ix, arg_refs, args, kwargs)
+  };
+  (@named $name:ident, $f:path, (ctx, def_ix, arg_refs, args, kwargs)) => {
+    imp!(@shim $name, $f, def_ix, arg_refs, args, kwargs, ctx, ctx, def_ix, arg_refs, args, kwargs)
+  };
+  (@named $name:ident, $f:path, (ctx, arg_refs, args, kwargs)) => {
+    imp!(@shim $name, $f, _def_ix, arg_refs, args, kwargs, ctx, ctx, arg_refs, args, kwargs)
+  };
+  (@named $name:ident, $f:path, (arg_refs, args, kwargs)) => {
+    imp!(@shim $name, $f, _def_ix, arg_refs, args, kwargs, _ctx, arg_refs, args, kwargs)
+  };
+  ($module:ident :: $f:ident $passed:tt) => {
+    imp!(@named $f, $module::$f, $passed)
+  };
+  ($f:ident $passed:tt) => {
+    imp!(@named $f, $f, $passed)
+  };
+}
+pub(crate) use imp;
+
+pub(crate) fn resolve_builtin_impl(name: &str) -> BuiltinFnImpl {
+  let name = FUNCTION_ALIASES.get(name).copied().unwrap_or(name);
+  let def = fn_sigs().get(name);
+  def
+    .unwrap_or_else(|| panic!("No builtin function named `{name}` found"))
+    .imp
 }
 
 #[cfg(test)]

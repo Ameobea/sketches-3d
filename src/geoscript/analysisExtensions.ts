@@ -15,8 +15,9 @@ import type { AnalysisClient } from './analysisClient';
 import { getClient, lcToPos, posToLc, type GetAmbientSource, type GetIncludePrelude } from './analysisShared';
 import { renderDocsInto, renderRichText } from './builtinDocs';
 import { isNonCodePosition } from './editorContext';
-import { codeFont, uiFont as mono } from './editorTheme';
+import { codeFont, uiFont as mono, typeColors } from './editorTheme';
 import { buildSignatureHelpExtension } from './signatureHelp';
+import { renderType } from './typeHighlight';
 
 // ---------------------------------------------------------------------------
 // Semantic linter — reports undefined variables, wrong arg counts, etc.
@@ -96,8 +97,16 @@ const buildHoverExtension = (
           const render = (ix: number) =>
             renderDocsInto(dom, docs, { activeSignature: ix, onSelectSignature: render });
           render(info.active_signature ?? 0);
+        } else if (info.ty && info.content.endsWith(info.ty)) {
+          dom.append(info.content.slice(0, -info.ty.length), renderType(info.ty));
         } else {
           dom.append(renderRichText(info.content));
+        }
+        if (info.detail) {
+          const detail = document.createElement('div');
+          detail.className = 'cm-docs-desc';
+          detail.append(renderRichText(info.detail));
+          dom.append(detail);
         }
         return { dom };
       },
@@ -359,6 +368,13 @@ const analysisTheme = EditorView.baseTheme({
   '.cm-docs-sig': { whiteSpace: 'pre-wrap', wordBreak: 'break-word', color: '#ddd', fontFamily: codeFont },
   '.cm-docs-fn': { color: '#f0f0f0', fontWeight: '600' },
   '.cm-docs-type, .cm-docs-default, .cm-docs-ret': { color: '#8a8a8a' },
+  // `<|` and `>|` would otherwise join into arrows
+  '.cm-ty': { fontFamily: codeFont, fontVariantLigatures: 'none' },
+  '.cm-ty-name': { color: typeColors.name },
+  '.cm-ty-var': { color: typeColors.variable },
+  '.cm-ty-label': { color: typeColors.label },
+  '.cm-ty-kw': { color: typeColors.keyword },
+  '.cm-ty-punct': { color: typeColors.punctuation },
   '.cm-docs-param-name': { color: '#e8e8e8', fontWeight: '600' },
   '.cm-docs-param-active': {
     background: 'rgba(255,255,255,0.16)',

@@ -12,6 +12,8 @@ use std::ops::Range;
 
 use nanoserde::SerJson;
 
+use crate::type_expr::{parse_prefix, parse_type_params_prefix};
+
 #[derive(Debug, Clone, PartialEq, Eq, SerJson)]
 pub struct Edit {
   pub original_start: usize,
@@ -216,6 +218,9 @@ fn scan_closure_param_list(src: &str, pos: usize) -> Option<usize> {
         i = scan_line_comment(src, i);
       }
       b'|' if paren == 0 && curly == 0 => return Some(i),
+      b':' if paren == 0 && curly == 0 => {
+        i = parse_prefix(src, i + 1, true).map_or(i + 1, |(_, end)| end);
+      }
       _ => i += 1,
     }
   }
@@ -410,8 +415,13 @@ impl<'a> Scanner<'a> {
       had_type_hint = true;
       self.advance(1);
       self.skip_inline_whitespace();
-      while self.pos < self.bytes.len() && is_ident_continue(self.bytes[self.pos]) {
-        self.advance(1);
+      match parse_prefix(self.src, self.pos, true) {
+        Some((_, end)) => self.advance_to(end),
+        None => {
+          while self.pos < self.bytes.len() && is_ident_continue(self.bytes[self.pos]) {
+            self.advance(1);
+          }
+        }
       }
       // After a type hint, newlines between the type and the body are allowed.
       self.skip_header_whitespace();
@@ -498,6 +508,56 @@ impl<'a> Scanner<'a> {
     }
   }
 
+  /// Next non-inline-whitespace byte at or after `pos`.
+  fn peek_past_inline_ws(&self, mut pos: usize) -> (usize, Option<u8>) {
+    while matches!(self.bytes.get(pos), Some(b' ' | b'\t')) {
+      pos += 1;
+    }
+    (pos, self.bytes.get(pos).copied())
+  }
+
+  fn at_assign(&self, pos: usize) -> Option<usize> {
+    let (pos, b) = self.peek_past_inline_ws(pos);
+    (b == Some(b'=') && self.bytes.get(pos + 1) != Some(&b'=')).then_some(pos)
+  }
+
+  /// Types hold `|` and `<` that must not be read as closure headers or operators, so the
+  /// regions holding them are skipped whole.  Returns the end of the region starting here: an
+  /// assignment hint (`: T =`), a `type X = T` alias, or a closure's `<T, U>` prefix (which
+  /// stops before the header's `|`).
+  fn type_region_end(&self) -> Option<usize> {
+    match self.bytes[self.pos] {
+      b':' => {
+        let (_, end) = parse_prefix(self.src, self.pos + 1, false)?;
+        self.at_assign(end).map(|_| end)
+      }
+      b'<' if self.last_sig == LastSignificant::ExprStarter => {
+        let (_, end) = parse_type_params_prefix(self.src, self.pos)?;
+        (self.peek_past_inline_ws(end).1 == Some(b'|')).then_some(end)
+      }
+      b't'
+        if self.src[self.pos..].starts_with("type")
+          && matches!(self.bytes.get(self.pos + 4), Some(b' ' | b'\t'))
+          && (self.pos == 0 || !is_ident_continue(self.bytes[self.pos - 1])) =>
+      {
+        let (mut pos, _) = self.peek_past_inline_ws(self.pos + 4);
+        let name_start = pos;
+        while self.bytes.get(pos).is_some_and(|b| is_ident_continue(*b)) {
+          pos += 1;
+        }
+        if pos == name_start {
+          return None;
+        }
+        if self.bytes.get(pos) == Some(&b'<') {
+          pos = parse_type_params_prefix(self.src, pos)?.1;
+        }
+        let eq = self.at_assign(pos)?;
+        parse_prefix(self.src, eq + 1, false).map(|(_, end)| end)
+      }
+      _ => None,
+    }
+  }
+
   fn run(mut self) -> Result<Preprocessed, PreprocessError> {
     while self.pos < self.bytes.len() {
       let b = self.bytes[self.pos];
@@ -524,6 +584,19 @@ impl<'a> Scanner<'a> {
           continue;
         }
         // Malformed; fall through and let Pest report a syntax error.
+      }
+
+      if let Some(end) = self.type_region_end() {
+        self.advance_to(end);
+        self.last_sig = if b == b'<' {
+          LastSignificant::ExprStarter
+        } else {
+          LastSignificant::ExprEnder
+        };
+        self.after_range = false;
+        self.pending_newline = false;
+        self.mark_content();
+        continue;
       }
 
       if b == b' ' || b == b'\t' || b == b'\r' {

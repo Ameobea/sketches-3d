@@ -139,6 +139,22 @@ const CASES: Case[] = [
   { src: '0..n-1 | f', expected: { ok: 1 } },
   { src: 'a.. | take(3)', expected: { ok: 1 } },
   { src: 'x = "a\\n\\t\\\\b"', expected: { ok: 1 } },
+  // Types.  An alias is a node here but leaves no statement in the runtime's program.
+  { src: 'x: int | str = 3', expected: { ok: 1 } },
+  { src: "xs: seq<int | str> = [1, 'a']", expected: { ok: 1 } },
+  { src: 'f: |x: int|: int = |x| x + 1', expected: { ok: 1 } },
+  { src: 'export e: <|int|: int> | nil = nil', expected: { ok: 1 } },
+  { src: 'g = |cb: <|x: <int | float>|: <vec2 | vec3>>, n: int = 3|: seq<vec2> { [] }', expected: { ok: 1 } },
+  { src: 'm = <T, U: num>|f: <|T|: U>, xs: seq<T>|: seq<U> xs -> f', expected: { ok: 1 } },
+  { src: 'b = {\n  y: seq<int> = [1]\n  y\n}', expected: { ok: 1 } },
+  { src: 'm = {k: |a| a, l: 1 < 2, j: a | b}', expected: { ok: 1 } },
+  { src: '{a: b = 1} = m', expected: { ok: 2 }, lezerOnlyOk: 1 },
+  { src: 'type = 3\nt = {type: type}', expected: { ok: 2 } },
+  { src: 'type Cb<T> = |T|: T\nh = |f: Cb<int>| f(1)', expected: { ok: 1 }, lezerOnlyOk: 2 },
+  { src: 'type Pt = vec2 | vec3\np: Pt = v2(0)', expected: { ok: 1 }, lezerOnlyOk: 2 },
+  // The runtime rejects the unknown name; the grammar only sees a type.
+  { src: 'x: nope = 3', expected: { err: true }, lezerOnlyOk: 1 },
+  { src: 'x: seq<int = 3', expected: { err: true } },
 ];
 
 interface LezerResult {

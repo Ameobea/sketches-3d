@@ -2,7 +2,7 @@ use geoscript::{
   builtins::fn_defs::{fn_sigs, ArgDef, DefaultValue, FnDef, FnSignature},
   call_binding::{bind_signature, ArgumentSource},
   ty::{AbstractType, PartialApplication},
-  ArgType, EvalCtx, Sym, Value,
+  EvalCtx, Sym, Value,
 };
 use nanoserde::SerJson;
 
@@ -27,22 +27,25 @@ pub struct ParamDocs {
   pub ty: String,
   pub default: Option<String>,
   pub description: String,
+  /// For a documented callback: the parameters it is called with.
+  pub callback: Vec<CallbackParamDocs>,
 }
 
-pub(crate) fn format_arg_type(arg: &ArgDef) -> String {
-  let types = ArgType::list_from_bitflags(arg.valid_types);
-  types
-    .iter()
-    .map(|t| t.as_str())
-    .collect::<Vec<_>>()
-    .join(" | ")
+#[derive(Clone, Debug, SerJson)]
+pub struct CallbackParamDocs {
+  pub name: String,
+  pub ty: String,
+  pub description: String,
 }
 
-fn format_return_type(rt: &[ArgType]) -> String {
-  rt.iter()
-    .map(|t| t.as_str())
-    .collect::<Vec<_>>()
-    .join(" | ")
+pub(crate) fn format_arg_type(sig: &FnSignature, arg: &ArgDef) -> String {
+  let ix = sig.arg_defs.iter().position(|def| std::ptr::eq(def, arg));
+  ix.map(|ix| sig.display_types().0.swap_remove(ix))
+    .unwrap_or_default()
+}
+
+fn format_return_type(sig: &FnSignature) -> String {
+  sig.display_types().1
 }
 
 fn format_float(f: f32) -> String {
@@ -86,8 +89,23 @@ fn format_default(arg: &ArgDef) -> Option<String> {
 }
 
 pub fn format_signature_oneliner(name: &str, sig: &FnSignature) -> String {
-  let args: Vec<String> = sig.arg_defs.iter().map(format_arg_oneliner).collect();
+  let args = sig.arg_defs.iter();
+  let args: Vec<String> = args.map(|arg| format_arg_oneliner(sig, arg)).collect();
   format!("{}({})", name, args.join(", "))
+}
+
+fn callback_docs(arg: &ArgDef) -> Vec<CallbackParamDocs> {
+  if arg.callback.is_empty() {
+    return Vec::new();
+  }
+  let params = arg.callback_params().into_iter();
+  params
+    .map(|(name, ty, description)| CallbackParamDocs {
+      name: name.unwrap_or_else(|| "_".to_owned()),
+      ty,
+      description: description.to_owned(),
+    })
+    .collect()
 }
 
 pub fn builtin_docs(name: &str, fn_def: &FnDef) -> BuiltinDocs {
@@ -97,19 +115,24 @@ pub fn builtin_docs(name: &str, fn_def: &FnDef) -> BuiltinDocs {
     signatures: fn_def
       .signatures
       .iter()
-      .map(|sig| SignatureDocs {
-        params: sig
-          .arg_defs
-          .iter()
-          .map(|arg| ParamDocs {
-            name: arg.name.to_owned(),
-            ty: format_arg_type(arg),
-            default: format_default(arg),
-            description: arg.description.to_owned(),
-          })
-          .collect(),
-        description: sig.description.to_owned(),
-        return_type: format_return_type(sig.return_type),
+      .map(|sig| {
+        let (tys, return_type) = sig.display_types();
+        SignatureDocs {
+          params: sig
+            .arg_defs
+            .iter()
+            .zip(tys)
+            .map(|(arg, ty)| ParamDocs {
+              name: arg.name.to_owned(),
+              ty,
+              default: format_default(arg),
+              description: arg.description.to_owned(),
+              callback: callback_docs(arg),
+            })
+            .collect(),
+          description: sig.description.to_owned(),
+          return_type,
+        }
       })
       .collect(),
   }
@@ -147,8 +170,8 @@ fn classify_sig_for_paf<'a>(
   Some((bound, remaining))
 }
 
-fn format_arg_oneliner(arg: &ArgDef) -> String {
-  let type_str = format_arg_type(arg);
+fn format_arg_oneliner(sig: &FnSignature, arg: &ArgDef) -> String {
+  let type_str = format_arg_type(sig, arg);
   match format_default(arg) {
     None => format!("{}: {type_str}", arg.name),
     Some(default) => format!("{}: {type_str} = {default}", arg.name),
@@ -248,7 +271,7 @@ pub fn format_partial_application(paf: &PartialApplication, ctx: &EvalCtx) -> St
       parts.push("- (all bound — call to invoke)".to_string());
     } else {
       for arg in remaining {
-        let mut line = format!("- `{}`", format_arg_oneliner(arg));
+        let mut line = format!("- `{}`", format_arg_oneliner(&def.signatures[*ix], arg));
         if !arg.description.is_empty() {
           line.push_str(" — ");
           line.push_str(arg.description);
@@ -256,7 +279,7 @@ pub fn format_partial_application(paf: &PartialApplication, ctx: &EvalCtx) -> St
         parts.push(line);
       }
     }
-    let return_str = format_return_type(def.signatures[*ix].return_type);
+    let return_str = format_return_type(&def.signatures[*ix]);
     if !return_str.is_empty() {
       parts.push(format!("Returns: `{return_str}`"));
     }

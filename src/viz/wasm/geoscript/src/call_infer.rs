@@ -1,22 +1,41 @@
 //! Abstract callable application. Result types describe successful evaluation; only
 //! `matched_signature` proves which builtin overload and binding the runtime will select.
 
+use std::{
+  cell::{Cell, RefCell},
+  rc::Rc,
+};
+
 use crate::{
-  ast::{ClosureArg, DestructurePattern},
+  ast::{ClosureArg, ClosureBody, DestructurePattern, SourceLoc},
   builtins::{
-    fn_defs::{fn_sigs, get_builtin_fn_sig_entry_ix},
+    fn_defs::{fn_sigs, get_builtin_fn_sig_entry_ix, ArgDef},
+    sig_types::{sig_types, SigTypes},
     FUNCTION_ALIASES,
   },
   call_binding::{bind_signature, max_positional_capacity, ArgumentBinder, ArgumentSource},
-  ty::{merge_types, AbstractType, CallableParam, CallableType, PartialApplication},
+  ty::{
+    merge_types, AbstractType, CallableParam, CallableType, ClosureScheme, PartialApplication,
+    TypeHint, LOOSE,
+  },
   ArgType, Callable, EvalCtx, Sym, Value,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArgKey {
+  Positional(usize),
+  Keyword(Sym),
+}
 
 #[derive(Debug)]
 pub struct CallResolution {
   pub return_ty: AbstractType,
   pub matched_signature: Option<usize>,
   pub error: Option<String>,
+  /// For each callable argument of a builtin call, the parameter types it will be called with.
+  pub callbacks: Vec<(ArgKey, Vec<AbstractType>)>,
+  /// The builtin and argument definition behind each entry of `callbacks`.
+  pub callback_defs: Vec<(ArgKey, &'static str, &'static ArgDef)>,
 }
 
 impl CallResolution {
@@ -25,13 +44,14 @@ impl CallResolution {
       return_ty,
       matched_signature: None,
       error: None,
+      callbacks: Vec::new(),
+      callback_defs: Vec::new(),
     }
   }
   fn invalid(message: String) -> Self {
     Self {
-      return_ty: AbstractType::Unknown,
-      matched_signature: None,
       error: Some(message),
+      ..Self::inferred(AbstractType::Unknown)
     }
   }
   pub fn into_abstract_type(self) -> AbstractType {
@@ -62,7 +82,8 @@ pub fn callable_param(ctx: &EvalCtx, param: &ClosureArg) -> CallableParam {
     has_default: param.default_val.is_some(),
     ty: param
       .type_hint
-      .map(AbstractType::Concrete)
+      .as_ref()
+      .map(TypeHint::trusted)
       .unwrap_or(AbstractType::Unknown),
   }
 }
@@ -72,7 +93,7 @@ pub fn callable_param(ctx: &EvalCtx, param: &ClosureArg) -> CallableParam {
 pub fn value_type(ctx: &EvalCtx, value: &Value) -> AbstractType {
   match value {
     Value::Callable(callable) => literal_callable_type(ctx, callable),
-    _ => AbstractType::Concrete(value.get_type()),
+    _ => AbstractType::of(value.get_type()),
   }
 }
 
@@ -81,6 +102,24 @@ pub fn literal_callable_type(ctx: &EvalCtx, callable: &Callable) -> AbstractType
     Callable::Builtin { fn_entry_ix, .. } => {
       AbstractType::Builtin(fn_sigs().entries[*fn_entry_ix].0.to_owned())
     }
+    Callable::Closure(closure) if is_deferred(&closure.params) => {
+      let captured = closure
+        .resolved
+        .captures
+        .iter()
+        .zip(closure.captures.iter())
+        .map(|((name, _), value)| (*name, value_type(ctx, value)))
+        .collect();
+      closure_scheme(
+        ctx,
+        &closure.params,
+        &closure.body,
+        closure.return_type_hint.clone(),
+        captured,
+        Vec::new(),
+        SourceLoc::default(),
+      )
+    }
     Callable::Closure(closure) => AbstractType::Callable(CallableType {
       params: closure
         .params
@@ -88,9 +127,10 @@ pub fn literal_callable_type(ctx: &EvalCtx, callable: &Callable) -> AbstractType
         .map(|param| callable_param(ctx, param))
         .collect(),
       return_type: Box::new(
-        callable
-          .get_return_type_hint()
-          .map(AbstractType::Concrete)
+        closure
+          .return_type_hint
+          .as_ref()
+          .map(TypeHint::trusted)
           .unwrap_or(AbstractType::Unknown),
       ),
     }),
@@ -110,10 +150,10 @@ pub fn literal_callable_type(ctx: &EvalCtx, callable: &Callable) -> AbstractType
     Callable::Dynamic { .. } => AbstractType::OpaqueCallable(Box::new(
       callable
         .get_return_type_hint()
-        .map(AbstractType::Concrete)
+        .map(AbstractType::of)
         .unwrap_or(AbstractType::Unknown),
     )),
-    _ => AbstractType::Concrete(ArgType::Callable),
+    _ => AbstractType::of(ArgType::Callable),
   }
 }
 
@@ -160,8 +200,10 @@ pub fn resolve_paf_call(
 /// The unbound closure parameters for editor presentation. Captured keywords remain overridable
 /// at application time; this view describes the arguments still needed for an ordinary call.
 pub fn remaining_closure(paf: &PartialApplication) -> Option<CallableType> {
-  let AbstractType::Callable(callable) = &*paf.target else {
-    return None;
+  let callable = match &*paf.target {
+    AbstractType::Callable(callable) => callable,
+    AbstractType::Closure(scheme) => &scheme.shape,
+    _ => return None,
   };
   let mut binder = ArgumentBinder::new(paf.bound_args.len(), |name| {
     paf.bound_kwargs.iter().find(|(key, _)| *key == name)
@@ -195,22 +237,314 @@ pub fn resolve_builtin_call(
   }
 }
 
+/// A closure is typed per call when a parameter's hint, if any, leaves its type open.
+pub fn is_deferred(params: &[ClosureArg]) -> bool {
+  params.iter().any(|param| match &param.type_hint {
+    Some(hint) => matches!(hint.ty, AbstractType::Unknown) || hint.ty.has_vars(),
+    None => true,
+  })
+}
+
+pub fn closure_scheme(
+  ctx: &EvalCtx,
+  params: &Rc<Vec<ClosureArg>>,
+  body: &Rc<ClosureBody>,
+  return_type_hint: Option<TypeHint>,
+  captured: Vec<(Sym, AbstractType)>,
+  type_vars: Vec<Option<AbstractType>>,
+  loc: SourceLoc,
+) -> AbstractType {
+  AbstractType::Closure(Rc::new(ClosureScheme {
+    loc,
+    params: Rc::clone(params),
+    body: Rc::clone(body),
+    captured,
+    type_vars,
+    shape: CallableType {
+      params: params
+        .iter()
+        .map(|param| callable_param(ctx, param))
+        .collect(),
+      return_type: Box::new(
+        return_type_hint
+          .as_ref()
+          .map(TypeHint::trusted)
+          .unwrap_or(AbstractType::Unknown),
+      ),
+    },
+    return_type_hint,
+    memo: RefCell::default(),
+    active: Cell::new(false),
+  }))
+}
+
+/// Binds `arg` into the variables of `param`.  Fails when a variable-free part of `param`
+/// cannot hold the matching part of `arg`.
+fn unify(
+  param: &AbstractType,
+  arg: &AbstractType,
+  vars: &mut [Option<AbstractType>],
+) -> Result<(), ()> {
+  match (param, arg) {
+    (AbstractType::Var(_), _) => {
+      widen(param, arg, vars);
+      Ok(())
+    }
+    (AbstractType::Seq(elem), AbstractType::Seq(arg_elem)) => unify(elem, arg_elem, vars),
+    (AbstractType::Seq(elem), AbstractType::Unknown) => unify(elem, arg, vars),
+    (AbstractType::Seq(_), AbstractType::Union(members)) => members
+      .iter()
+      .filter(|member| matches!(member, AbstractType::Seq(_)))
+      .try_for_each(|member| unify(param, member, vars)),
+    (AbstractType::Union(members), _) => {
+      let fixed = members
+        .iter()
+        .filter(|member| !member.has_vars())
+        .fold(0, |flags, member| flags | member.possible_type_flags());
+      let arg_members = match arg {
+        AbstractType::Union(arg_members) => arg_members.as_slice(),
+        single => std::slice::from_ref(single),
+      };
+      for arg_member in arg_members {
+        let same_kind = members.iter().find(|member| {
+          matches!(
+            (member, arg_member),
+            (AbstractType::Seq(_), AbstractType::Seq(_))
+          )
+        });
+        let var = members
+          .iter()
+          .find(|member| matches!(member, AbstractType::Var(_)));
+        match (same_kind, var, arg_member) {
+          (Some(member), ..) => unify(member, arg_member, vars)?,
+          (None, Some(var), AbstractType::Prim(flags)) if flags & !fixed & !LOOSE != 0 => {
+            unify(var, &arg_member.without_prims(fixed), vars)?
+          }
+          (None, Some(_), AbstractType::Prim(_)) => {}
+          (None, Some(var), _) => unify(var, arg_member, vars)?,
+          _ => {}
+        }
+      }
+      Ok(())
+    }
+    (AbstractType::Prim(flags), AbstractType::Prim(arg_flags))
+      if *arg_flags != 0 && flags & arg_flags & !LOOSE == 0 =>
+    {
+      Err(())
+    }
+    (AbstractType::Prim(_), AbstractType::Seq(_)) => Err(()),
+    _ => Ok(()),
+  }
+}
+
+/// Grows the variables of `param` to hold `actual`, reporting whether any changed.
+fn widen(param: &AbstractType, actual: &AbstractType, vars: &mut [Option<AbstractType>]) -> bool {
+  match (param, actual) {
+    (AbstractType::Var(var), _) => {
+      let slot = &mut vars[*var as usize];
+      let widened = match &*slot {
+        Some(prev) => merge_types(prev, actual),
+        None => actual.clone(),
+      };
+      let changed = slot.as_ref() != Some(&widened);
+      *slot = Some(widened);
+      changed
+    }
+    (AbstractType::Seq(elem), AbstractType::Seq(actual_elem)) => widen(elem, actual_elem, vars),
+    // the fixed members absorb their share of `actual` (`R | nil` binds R to the non-nil part)
+    (AbstractType::Union(members), _) => {
+      let fixed = members
+        .iter()
+        .filter(|member| !member.has_vars())
+        .fold(0, |flags, member| flags | member.possible_type_flags());
+      let rest = actual.without_prims(fixed);
+      members
+        .iter()
+        .filter(|member| matches!(member, AbstractType::Var(_)))
+        .fold(false, |changed, var| widen(var, &rest, vars) | changed)
+    }
+    _ => false,
+  }
+}
+
+/// The callback shape of a parameter typed as one, alone or next to alternatives (`fn | nil`).
+fn callback_of(param: &AbstractType) -> Option<&CallableType> {
+  match param {
+    AbstractType::Callable(callback) => Some(callback),
+    AbstractType::Union(members) => members.iter().find_map(callback_of),
+    _ => None,
+  }
+}
+
+fn mark_vars(ty: &AbstractType, marks: &mut [bool]) {
+  match ty {
+    AbstractType::Var(var) => marks[*var as usize] = true,
+    AbstractType::Seq(elem) => mark_vars(elem, marks),
+    AbstractType::Union(members) => members.iter().for_each(|member| mark_vars(member, marks)),
+    _ => {}
+  }
+}
+
+/// Passes of the widening loop before a still-growing variable is given up as unknown.
+const MAX_WIDENING_PASSES: usize = 3;
+
+/// Types a complete call against one signature: binds its type variables from the plain
+/// arguments, then calls each callable argument with the parameter types the builtin will
+/// pass it, so a closure's body is inferred with them and its return binds what is left.  A
+/// variable that both feeds a callback and comes from its return (`fold`'s accumulator) is
+/// widened until it stops growing.
+fn solve(
+  ctx: &EvalCtx,
+  sig: &SigTypes,
+  bound: &[(usize, ArgKey, &AbstractType)],
+  callbacks: &mut Vec<(ArgKey, Vec<AbstractType>)>,
+) -> Result<AbstractType, ()> {
+  let vars = solve_vars(
+    ctx,
+    &sig.params,
+    vec![None; sig.vars.len()],
+    bound,
+    callbacks,
+  )?;
+  let mut vars = vars;
+  for (slot, var) in vars.iter_mut().zip(&sig.vars) {
+    if let (Some(solved), Some(bound)) = (&slot, &var.bound) {
+      let outside = solved.possible_type_flags() & !bound.possible_type_flags();
+      if matches!(solved, AbstractType::Unknown) || outside == 0 {
+        continue;
+      }
+      if solved.possible_type_flags() & bound.possible_type_flags() == 0 {
+        return Err(());
+      }
+      // the builtin fails on anything outside the bound, so what it returns is within it
+      if let AbstractType::Prim(_) = solved {
+        *slot = Some(solved.without_prims(outside));
+      }
+    }
+  }
+  Ok(sig.ret.subst(&vars, &|var| sig.unsolved(var)))
+}
+
+/// The variables of `params` as one call binds them, starting from `vars`.  `bound` pairs
+/// parameter indices with the arguments given for them.
+pub(crate) fn solve_vars(
+  ctx: &EvalCtx,
+  params: &[AbstractType],
+  mut vars: Vec<Option<AbstractType>>,
+  bound: &[(usize, ArgKey, &AbstractType)],
+  callbacks: &mut Vec<(ArgKey, Vec<AbstractType>)>,
+) -> Result<Vec<Option<AbstractType>>, ()> {
+  for (param_ix, _, arg) in bound {
+    unify(&params[*param_ix], arg, &mut vars)?;
+  }
+  let mut from_callback = vec![false; vars.len()];
+  for callback in params.iter().filter_map(callback_of) {
+    mark_vars(&callback.return_type, &mut from_callback);
+  }
+  for (slot, from_callback) in vars.iter_mut().zip(&from_callback) {
+    if slot.is_none() && !from_callback {
+      *slot = Some(AbstractType::Unknown);
+    }
+  }
+
+  let mut passes = 0;
+  loop {
+    let mut changed = false;
+    for (param_ix, key, arg) in bound {
+      let Some(callback) = callback_of(&params[*param_ix]) else {
+        continue;
+      };
+      if !arg.is_callable() {
+        continue;
+      }
+      let mut passed: Vec<_> = callback
+        .params
+        .iter()
+        .map(
+          |param| match param.ty.subst(&vars, &|_| AbstractType::NEVER) {
+            AbstractType::Prim(0) => AbstractType::Unknown,
+            ty => ty,
+          },
+        )
+        .collect();
+      // a closure may take more than the signature lists (a trailing attribute bag)
+      let takes = match arg {
+        AbstractType::Closure(scheme) => &scheme.shape.params[..],
+        AbstractType::Callable(callable) => &callable.params[..],
+        _ => &[],
+      };
+      let required = takes.iter().filter(|param| !param.has_default).count();
+      passed.resize(passed.len().max(required), AbstractType::Unknown);
+      let call = resolve_call(ctx, arg, &passed, &[]);
+      if call.error.is_some() {
+        return Err(());
+      }
+      // a callable still waiting for arguments is not what the builtin gets back
+      let returned = match call.return_ty {
+        AbstractType::PartiallyApplied(_) => AbstractType::Unknown,
+        ty => ty,
+      };
+      changed |= widen(&callback.return_type, &returned, &mut vars);
+      match callbacks.iter_mut().find(|(prev, _)| prev == key) {
+        Some((_, prev)) => *prev = passed,
+        None => callbacks.push((*key, passed)),
+      }
+    }
+    passes += 1;
+    if !changed || passes > MAX_WIDENING_PASSES {
+      break;
+    }
+    // still growing: give up on these, then run the callbacks once more so they are typed
+    // with what the call settles on
+    if passes == MAX_WIDENING_PASSES {
+      for (slot, from_callback) in vars.iter_mut().zip(&from_callback) {
+        if *from_callback {
+          *slot = Some(AbstractType::Unknown);
+        }
+      }
+    }
+  }
+
+  for (slot, from_callback) in vars.iter_mut().zip(&from_callback) {
+    // never from a callback's return is a fact (it returned nothing the variable holds);
+    // never from plain arguments only means there was nothing to look at (`[]`)
+    if matches!(slot, Some(AbstractType::Prim(0))) && !from_callback {
+      *slot = None;
+    }
+  }
+  Ok(vars)
+}
+
+/// Reducers the runtime never calls pairwise: `reduce(union, seq)` runs as `union(seq)`, and
+/// `fold` likewise with the initial value in front.
+const SEQ_BOOLEANS: [&str; 7] = [
+  "union",
+  "difference",
+  "intersect",
+  "path_union",
+  "path_intersect",
+  "path_difference",
+  "path_xor",
+];
+
 fn resolve_builtin(
+  ctx: &EvalCtx,
   target: &AbstractType,
   name: &str,
   args: &[AbstractType],
   kwargs: &[(Sym, AbstractType)],
 ) -> CallResolution {
-  let Some(def) = fn_sigs().get(name) else {
+  let Some(entry_ix) = get_builtin_fn_sig_entry_ix(name) else {
     return CallResolution::inferred(AbstractType::Unknown);
   };
-  let sigs = def.signatures;
+  let sigs = fn_sigs().entries[entry_ix].1.signatures;
+  let types = sig_types(entry_ix);
   if sigs
     .first()
     .and_then(|sig| sig.arg_defs.first())
     .is_some_and(|arg| arg.name.is_empty())
   {
-    return CallResolution::inferred(AbstractType::from_return_type(sigs[0].return_type));
+    return CallResolution::inferred(types[0].erased_ret());
   }
   let allow_excess =
     args.len() > max_positional_capacity(sigs, kwargs.iter().map(|(name, _)| *name));
@@ -218,6 +552,31 @@ fn resolve_builtin(
   let mut possible_partial = false;
   let mut proven_complete = false;
   let mut matched_signature = None;
+  let mut callbacks = Vec::new();
+  let mut callback_sig = None;
+  let mut merged = 1;
+  let bound_args = |sig| {
+    let mut bound = Vec::new();
+    const ANY: u32 = ArgType::Any.as_bitflags();
+    bind_signature(
+      sig,
+      args.len(),
+      |_| ANY,
+      kwargs.iter().map(|(name, _)| *name),
+      |name| kwargs.iter().any(|(key, _)| *key == name).then_some(ANY),
+      allow_excess,
+      true,
+      |param_ix, source| match source {
+        ArgumentSource::Positional(ix) => bound.push((param_ix, ArgKey::Positional(ix), &args[ix])),
+        ArgumentSource::Keyword(name, _) => {
+          let (_, ty) = kwargs.iter().find(|(key, _)| *key == name).unwrap();
+          bound.push((param_ix, ArgKey::Keyword(name), ty))
+        }
+        _ => {}
+      },
+    );
+    bound
+  };
   let bind = |sig, flags: fn(u32) -> u32| {
     bind_signature(
       sig,
@@ -251,9 +610,41 @@ fn resolve_builtin(
     if binding.certain && result.is_none() {
       matched_signature = Some(ix);
     }
-    let ty = AbstractType::from_return_type(sig.return_type);
+    let boolean_reduce = match (name, args) {
+      ("reduce", [AbstractType::Builtin(reducer), seq]) if SEQ_BOOLEANS.contains(&&**reducer) => {
+        Some(resolve_operator(ctx, reducer, std::slice::from_ref(seq)).return_ty)
+      }
+      ("fold", [init, AbstractType::Builtin(reducer), AbstractType::Seq(elem)])
+        if SEQ_BOOLEANS.contains(&&**reducer) =>
+      {
+        let operands = AbstractType::seq(merge_types(init, elem));
+        Some(resolve_operator(ctx, reducer, &[operands]).return_ty)
+      }
+      _ => None,
+    };
+    let ty = if let Some(ty) = boolean_reduce {
+      ty
+    } else if types[ix].structured {
+      // an overload that was tried and dropped leaves nothing behind
+      if result.is_none() {
+        callbacks.clear();
+        callback_sig = Some(sig);
+      }
+      match solve(ctx, &types[ix], &bound_args(sig), &mut callbacks) {
+        Ok(ty) => ty,
+        // the runtime still selects this overload by tags when nothing else can be
+        Err(()) if binding.certain => break,
+        Err(()) => continue,
+      }
+    } else {
+      types[ix].ret.clone()
+    };
     result = Some(match result {
-      Some(previous) => merge_types(&previous, &ty),
+      Some(previous) if previous == ty => previous,
+      Some(previous) => {
+        merged += 1;
+        merge_types(&previous, &ty)
+      }
       None => ty,
     });
     // Later signatures cannot be selected when this one accepts every possible input.
@@ -269,12 +660,43 @@ fn resolve_builtin(
       None => paf,
     });
   }
+  // Several overloads only stay possible because an argument's type is unknown; a union of
+  // their returns would claim more than is known.
+  let unknown_arg = args
+    .iter()
+    .chain(kwargs.iter().map(|(_, ty)| ty))
+    .any(|ty| matches!(ty, AbstractType::Unknown));
+  let undetermined = unknown_arg
+    || args
+      .iter()
+      .chain(kwargs.iter().map(|(_, ty)| ty))
+      .any(AbstractType::is_loose);
+  if undetermined && matched_signature.is_none() {
+    result = match result {
+      Some(AbstractType::Union(_)) => Some(AbstractType::Unknown),
+      Some(ty) if merged > 1 => Some(ty.loose()),
+      result => result,
+    };
+  }
   match result {
-    Some(return_ty) => CallResolution {
-      return_ty,
-      matched_signature,
-      error: None,
-    },
+    Some(return_ty) => {
+      let builtin = fn_sigs().entries[entry_ix].0;
+      let bound = callback_sig.map(bound_args).unwrap_or_default();
+      let callback_defs = callbacks
+        .iter()
+        .filter_map(|(key, _)| {
+          let (param_ix, ..) = bound.iter().find(|(_, bound, _)| bound == key)?;
+          Some((*key, builtin, &callback_sig?.arg_defs[*param_ix]))
+        })
+        .collect();
+      CallResolution {
+        return_ty,
+        matched_signature,
+        error: None,
+        callbacks,
+        callback_defs,
+      }
+    }
     None => {
       let show = |ty: &AbstractType| ty.display_str().unwrap_or_else(|| "?".to_owned());
       let mut types: Vec<_> = args.iter().map(show).collect();
@@ -287,6 +709,64 @@ fn resolve_builtin(
   }
 }
 
+/// Binds a call's arguments to closure parameters.  `returns` gets the argument type given
+/// for each parameter, `None` where its default is used.
+fn resolve_closure_call(
+  target: &AbstractType,
+  params: &[CallableParam],
+  args: &[AbstractType],
+  kwargs: &[(Sym, AbstractType)],
+  returns: impl FnOnce(Vec<Option<AbstractType>>) -> Result<AbstractType, String>,
+) -> CallResolution {
+  let mut binder = ArgumentBinder::new(args.len(), |name| {
+    kwargs
+      .iter()
+      .find(|(key, _)| *key == name)
+      .map(|(_, ty)| ty)
+  });
+  let mut supplied = false;
+  let mut missing = None;
+  let mut bound = Vec::with_capacity(params.len());
+  for (ix, param) in params.iter().enumerate() {
+    let ty = match binder.next(param.symbol, param.has_default) {
+      ArgumentSource::Positional(ix) => &args[ix],
+      ArgumentSource::Keyword(_, ty) => ty,
+      ArgumentSource::Default => {
+        bound.push(None);
+        continue;
+      }
+      ArgumentSource::Missing => {
+        missing.get_or_insert(ix);
+        continue;
+      }
+    };
+    supplied = true;
+    if ty.possible_type_flags() & param.ty.possible_type_flags() == 0 {
+      return CallResolution::invalid(format!(
+        "type mismatch for closure argument `{}`: expected {}, found {}",
+        param.name.clone().unwrap_or_else(|| format!("#{}", ix + 1)),
+        param.ty.display_str().unwrap_or_else(|| "?".to_owned()),
+        ty.display_str().unwrap_or_else(|| "?".to_owned())
+      ));
+    }
+    bound.push(Some(ty.clone()));
+  }
+  match missing {
+    Some(_) if supplied => CallResolution::inferred(partial(target, args, kwargs)),
+    Some(ix) => CallResolution::invalid(format!(
+      "missing required closure argument `{}`",
+      params[ix]
+        .name
+        .clone()
+        .unwrap_or_else(|| format!("#{}", ix + 1))
+    )),
+    None => match returns(bound) {
+      Ok(return_ty) => CallResolution::inferred(return_ty),
+      Err(message) => CallResolution::invalid(message),
+    },
+  }
+}
+
 pub fn resolve_call(
   ctx: &EvalCtx,
   target: &AbstractType,
@@ -294,55 +774,32 @@ pub fn resolve_call(
   kwargs: &[(Sym, AbstractType)],
 ) -> CallResolution {
   match target {
-    AbstractType::Builtin(name) => resolve_builtin(target, name, args, kwargs),
-    AbstractType::OpaqueCallable(return_ty) => CallResolution::inferred((**return_ty).clone()),
+    AbstractType::Builtin(name) => resolve_builtin(ctx, target, name, args, kwargs),
+    AbstractType::OpaqueCallable(return_ty) => {
+      // host callables apply per pixel to a texture argument, giving a texture back
+      let texture = AbstractType::of(ArgType::Texture);
+      let may_be_texture =
+        |ty: &AbstractType| ty.possible_type_flags() & ArgType::Texture.as_bitflags() != 0;
+      CallResolution::inferred(if args.iter().any(|ty| ty.is(ArgType::Texture)) {
+        texture
+      } else if args.iter().any(may_be_texture) {
+        merge_types(return_ty, &texture)
+      } else {
+        (**return_ty).clone()
+      })
+    }
     AbstractType::PartiallyApplied(paf) => resolve_paf_call(ctx, paf, args, kwargs),
     AbstractType::Callable(callable) => {
-      let mut binder = ArgumentBinder::new(args.len(), |name| {
-        kwargs
-          .iter()
-          .find(|(key, _)| *key == name)
-          .map(|(_, ty)| ty)
-      });
-      let mut supplied = false;
-      let mut missing = None;
-      for (ix, param) in callable.params.iter().enumerate() {
-        let ty = match binder.next(param.symbol, param.has_default) {
-          ArgumentSource::Positional(ix) => &args[ix],
-          ArgumentSource::Keyword(_, ty) => ty,
-          ArgumentSource::Default => continue,
-          ArgumentSource::Missing => {
-            missing.get_or_insert(ix);
-            continue;
-          }
-        };
-        supplied = true;
-        if ty.possible_type_flags() & param.ty.possible_type_flags() == 0 {
-          return CallResolution::invalid(format!(
-            "type mismatch for closure argument `{}`: expected {}, found {}",
-            param.name.clone().unwrap_or_else(|| format!("#{}", ix + 1)),
-            param.ty.display_str().unwrap_or_else(|| "?".to_owned()),
-            ty.display_str().unwrap_or_else(|| "?".to_owned())
-          ));
-        }
-      }
-      if let Some(ix) = missing {
-        if supplied {
-          CallResolution::inferred(partial(target, args, kwargs))
-        } else {
-          CallResolution::invalid(format!(
-            "missing required closure argument `{}`",
-            callable.params[ix]
-              .name
-              .clone()
-              .unwrap_or_else(|| format!("#{}", ix + 1))
-          ))
-        }
-      } else {
-        CallResolution::inferred((*callable.return_type).clone())
-      }
+      resolve_closure_call(target, &callable.params, args, kwargs, |_| {
+        Ok((*callable.return_type).clone())
+      })
     }
-    AbstractType::Concrete(ArgType::Path) => {
+    AbstractType::Closure(scheme) => {
+      resolve_closure_call(target, &scheme.shape.params, args, kwargs, |supplied| {
+        crate::type_infer::call_scheme(ctx, scheme, supplied)
+      })
+    }
+    _ if target.is(ArgType::Path) => {
       let arg = match (args, kwargs) {
         ([arg], []) => Some(arg),
         ([], [(name, arg)])
@@ -356,12 +813,12 @@ pub fn resolve_call(
         _ => None,
       };
       if arg.is_some_and(|ty| ty.possible_type_flags() & ArgType::Numeric.as_bitflags() != 0) {
-        CallResolution::inferred(AbstractType::Concrete(ArgType::Vec2))
+        CallResolution::inferred(AbstractType::of(ArgType::Vec2))
       } else {
         CallResolution::invalid("paths take exactly one numeric argument `t`".to_owned())
       }
     }
-    AbstractType::Concrete(ArgType::Sdf2d) => {
+    _ if target.is(ArgType::Sdf2d) => {
       let arg = match (args, kwargs) {
         ([arg], []) => Some(arg),
         ([], [(name, arg)])
@@ -375,7 +832,7 @@ pub fn resolve_call(
         _ => None,
       };
       if arg.is_some_and(|ty| ty.possible_type_flags() & ArgType::Vec2.as_bitflags() != 0) {
-        CallResolution::inferred(AbstractType::Concrete(ArgType::Float))
+        CallResolution::inferred(AbstractType::of(ArgType::Float))
       } else {
         CallResolution::invalid("an sdf2d takes exactly one `vec2` argument `p`".to_owned())
       }
@@ -395,23 +852,142 @@ pub fn resolve_call(
   }
 }
 
+/// For a call that resolves: an argument one of whose possible types nothing takes.  Gives
+/// the argument, that type, and the parameter's type where there is just one candidate.
+pub fn unaccepted(
+  ctx: &EvalCtx,
+  target: &AbstractType,
+  args: &[AbstractType],
+  kwargs: &[(Sym, AbstractType)],
+) -> Option<(ArgKey, AbstractType, Option<String>)> {
+  let params = match target {
+    AbstractType::Builtin(name) => return unaccepted_by_builtin(name, args, kwargs),
+    AbstractType::PartiallyApplied(paf) => {
+      let bound = paf.bound_args.len();
+      let mut all_args = paf.bound_args.clone();
+      all_args.extend_from_slice(args);
+      let mut all_kwargs: Vec<_> = paf
+        .bound_kwargs
+        .iter()
+        .filter(|(name, _)| kwargs.iter().all(|(key, _)| key != name))
+        .cloned()
+        .collect();
+      all_kwargs.extend_from_slice(kwargs);
+      // what was bound earlier was reported where it was written
+      return match unaccepted(ctx, &paf.target, &all_args, &all_kwargs)? {
+        (ArgKey::Positional(ix), ty, expected) if ix >= bound => {
+          Some((ArgKey::Positional(ix - bound), ty, expected))
+        }
+        (ArgKey::Keyword(name), ty, expected) if kwargs.iter().any(|(key, _)| *key == name) => {
+          Some((ArgKey::Keyword(name), ty, expected))
+        }
+        _ => None,
+      };
+    }
+    AbstractType::Callable(callable) => &callable.params,
+    AbstractType::Closure(scheme) => &scheme.shape.params,
+    _ => return None,
+  };
+  let mut binder = ArgumentBinder::new(args.len(), |name| {
+    kwargs.iter().find(|(key, _)| *key == name)
+  });
+  params.iter().find_map(|param| {
+    let (key, ty) = match binder.next(param.symbol, param.has_default) {
+      ArgumentSource::Positional(ix) => (ArgKey::Positional(ix), &args[ix]),
+      ArgumentSource::Keyword(name, (_, ty)) => (ArgKey::Keyword(name), ty),
+      _ => return None,
+    };
+    let expected = param.ty.display_str().unwrap_or_else(|| "?".to_owned());
+    Some((key, param.ty.rejects(ty)?, Some(expected)))
+  })
+}
+
+fn unaccepted_by_builtin(
+  name: &str,
+  args: &[AbstractType],
+  kwargs: &[(Sym, AbstractType)],
+) -> Option<(ArgKey, AbstractType, Option<String>)> {
+  const ANY: u32 = ArgType::Any.as_bitflags();
+  let sigs = fn_sigs().entries[get_builtin_fn_sig_entry_ix(name)?]
+    .1
+    .signatures;
+  let first = sigs.first().and_then(|sig| sig.arg_defs.first());
+  if first.is_some_and(|arg| arg.name.is_empty()) {
+    return None;
+  }
+  let allow_excess =
+    args.len() > max_positional_capacity(sigs, kwargs.iter().map(|(name, _)| *name));
+  let positional = (0..args.len()).map(|ix| (ArgKey::Positional(ix), &args[ix]));
+  let keyword = kwargs.iter().map(|(name, ty)| (ArgKey::Keyword(*name), ty));
+  for (key, ty) in positional.chain(keyword) {
+    let own = ty.possible_type_flags();
+    if own == ANY || ty.is_loose() {
+      continue;
+    }
+    // every other argument as loosely as the runtime could take it
+    let flags = |other: ArgKey, ty: &AbstractType, probe: u32| {
+      if other == key {
+        probe
+      } else {
+        crate::as_fn_flags(ty.possible_type_flags())
+      }
+    };
+    let taken = |probe: u32| {
+      sigs.iter().any(|sig| {
+        bind_signature(
+          sig,
+          args.len(),
+          |ix| flags(ArgKey::Positional(ix), &args[ix], probe),
+          kwargs.iter().map(|(name, _)| *name),
+          |name| {
+            let (_, ty) = kwargs.iter().find(|(key, _)| *key == name)?;
+            Some(flags(ArgKey::Keyword(name), ty, probe))
+          },
+          allow_excess,
+          true,
+          |_, _| {},
+        )
+        .is_some()
+      })
+    };
+    let bits = (0..u32::BITS)
+      .map(|bit| 1 << bit)
+      .filter(|bit| own & bit != 0);
+    for bit in bits {
+      if !taken(bit) && !taken(crate::as_fn_flags(bit)) {
+        return Some((key, AbstractType::from_flags(bit), None));
+      }
+    }
+  }
+  None
+}
+
+/// An operator applied to its operands, as a call of the builtin that implements it.
+pub fn resolve_operator(ctx: &EvalCtx, builtin: &str, operands: &[AbstractType]) -> CallResolution {
+  resolve_builtin(
+    ctx,
+    &AbstractType::Builtin(builtin.to_owned()),
+    builtin,
+    operands,
+    &[],
+  )
+}
+
 /// Evaluate the RHS to a value first, then invoke it if callable or dispatch bit-or.
 pub fn resolve_pipeline(ctx: &EvalCtx, lhs: &AbstractType, rhs: &AbstractType) -> CallResolution {
   match rhs {
-    AbstractType::Builtin(_)
-    | AbstractType::Callable(_)
-    | AbstractType::PartiallyApplied(_)
-    | AbstractType::OpaqueCallable(_) => resolve_call(ctx, rhs, std::slice::from_ref(lhs), &[]),
+    _ if rhs.is_callable() => resolve_call(ctx, rhs, std::slice::from_ref(lhs), &[]),
     _ if rhs.possible_type_flags() & ArgType::Callable.as_bitflags() != 0 => {
       CallResolution::inferred(AbstractType::Unknown)
     }
     // piping its argument into a path or field calls it; anything else is the `|` operator
-    AbstractType::Concrete(ty @ (ArgType::Path | ArgType::Sdf2d))
-      if lhs.possible_type_flags() & ty.as_bitflags() == 0 =>
+    _ if (rhs.is(ArgType::Path) || rhs.is(ArgType::Sdf2d))
+      && lhs.possible_type_flags() & rhs.possible_type_flags() == 0 =>
     {
-      let arg = match ty {
-        ArgType::Path => ArgType::Numeric,
-        _ => ArgType::Vec2,
+      let arg = if rhs.is(ArgType::Path) {
+        ArgType::Numeric
+      } else {
+        ArgType::Vec2
       };
       if lhs.possible_type_flags() & !arg.as_bitflags() == 0 {
         resolve_call(ctx, rhs, std::slice::from_ref(lhs), &[])
@@ -419,12 +995,7 @@ pub fn resolve_pipeline(ctx: &EvalCtx, lhs: &AbstractType, rhs: &AbstractType) -
         CallResolution::inferred(AbstractType::Unknown)
       }
     }
-    _ => resolve_builtin(
-      &AbstractType::Builtin("bit_or".to_owned()),
-      "bit_or",
-      &[lhs.clone(), rhs.clone()],
-      &[],
-    ),
+    _ => resolve_operator(ctx, "bit_or", &[lhs.clone(), rhs.clone()]),
   }
 }
 
@@ -439,41 +1010,29 @@ mod tests {
     optimize_ast(&ctx, &mut program).unwrap();
     let value = crate::eval_program_into_scope(&ctx, &program, &ctx.globals).unwrap();
     let target = value_type(&ctx, &value);
-    let input = AbstractType::Concrete(ArgType::Float);
-    assert!(matches!(
-      resolve_call(&ctx, &target, std::slice::from_ref(&input), &[]).return_ty,
-      AbstractType::Concrete(ArgType::Float)
-    ));
-    assert!(matches!(
-      resolve_pipeline(&ctx, &input, &target).return_ty,
-      AbstractType::Concrete(ArgType::Float)
-    ));
+    let input = AbstractType::of(ArgType::Float);
+    assert!(
+      resolve_call(&ctx, &target, std::slice::from_ref(&input), &[])
+        .return_ty
+        .is(ArgType::Float)
+    );
+    assert!(resolve_pipeline(&ctx, &input, &target)
+      .return_ty
+      .is(ArgType::Float));
   }
 
   #[test]
   fn preselection_respects_earlier_possible_overloads() {
-    use crate::builtins::fn_defs::{ArgDef, DefaultValue, FnSignature};
+    use crate::builtins::fn_defs::{arg, FnSignature};
     static SIGS: &[FnSignature] = &[
       FnSignature {
-        arg_defs: &[ArgDef {
-          name: "x",
-          interned_name: Sym(0),
-          valid_types: ArgType::Int.as_bitflags(),
-          default_value: DefaultValue::Required,
-          description: "",
-        }],
-        return_type: &[ArgType::Int],
+        arg_defs: const { &[arg("x", "int")] },
+        ret: "int",
         description: "",
       },
       FnSignature {
-        arg_defs: &[ArgDef {
-          name: "x",
-          interned_name: Sym(0),
-          valid_types: ArgType::Numeric.as_bitflags(),
-          default_value: DefaultValue::Required,
-          description: "",
-        }],
-        return_type: &[ArgType::Float],
+        arg_defs: const { &[arg("x", "num")] },
+        ret: "float",
         description: "",
       },
     ];

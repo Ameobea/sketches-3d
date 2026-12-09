@@ -16,7 +16,8 @@ use crate::{
     pos_impl, sub_impl, BoolOp,
   },
   get_binop_def_ix, get_unop_def_ix, match_signature_by_arg_types,
-  ty::AbstractType,
+  ty::{AbstractType, TypeHint},
+  type_expr::{TypeExpr, TypeParam},
   ArgType, Callable, ErrorStack, EvalCtx, IntRange, PreResolvedSignature, Rule, Sym, Value,
   EMPTY_KWARGS, PRATT_PARSER,
 };
@@ -43,6 +44,150 @@ pub struct ProgramResolution {
   /// Program-level name → slot (a bijection), slot-ordered so boundary flushes see bindings
   /// in declaration order. Used to read own bindings back out of the frame after eval.
   pub name_slots: Vec<(Sym, u16)>,
+}
+
+/// Type names in scope while a program is parsed: aliases declared so far and the type
+/// parameters of the closures being parsed, outermost first.  A parameter's position is its
+/// variable number.
+#[derive(Default)]
+pub(crate) struct TypeScope {
+  aliases: FxHashMap<String, (Vec<String>, TypeExpr)>,
+  params: Vec<(String, Option<AbstractType>)>,
+}
+
+fn is_builtin_type_name(name: &str) -> bool {
+  matches!(name, "any" | "_") || name.parse::<ArgType>().is_ok()
+}
+
+impl TypeScope {
+  fn param(&self, name: &str) -> Option<usize> {
+    self.params.iter().rposition(|(param, _)| param == name)
+  }
+
+  fn expand(&self, expr: &TypeExpr) -> Result<TypeExpr, String> {
+    let all = |tys: &[TypeExpr]| -> Result<Vec<TypeExpr>, String> {
+      tys.iter().map(|ty| self.expand(ty)).collect()
+    };
+    Ok(match expr {
+      TypeExpr::Name { name, args } => {
+        let args = all(args)?;
+        match self.aliases.get(name) {
+          Some((params, body)) if self.param(name).is_none() => {
+            if params.len() != args.len() {
+              return Err(format!(
+                "type `{name}` takes {} type arguments, found {}",
+                params.len(),
+                args.len()
+              ));
+            }
+            body.substitute(params, &args)
+          }
+          _ => TypeExpr::Name {
+            name: name.clone(),
+            args,
+          },
+        }
+      }
+      TypeExpr::Union(members) => TypeExpr::Union(all(members)?),
+      TypeExpr::Fn { params, ret } => TypeExpr::Fn {
+        params: params
+          .iter()
+          .map(|(label, ty)| Ok((label.clone(), self.expand(ty)?)))
+          .collect::<Result<_, String>>()?,
+        ret: Box::new(self.expand(ret)?),
+      },
+      TypeExpr::Bounded { .. } => return Err(format!("invalid type `{expr}`")),
+    })
+  }
+
+  fn hint_of(&self, expr: &TypeExpr) -> Result<TypeHint, String> {
+    let expr = self.expand(expr)?;
+    let mut bounds = Vec::new();
+    let ty = expr.lower(&mut |named| match named {
+      TypeExpr::Name { name, args } if args.is_empty() => {
+        let ix = self
+          .param(name)
+          .ok_or_else(|| format!("Unknown type name: {name}"))?;
+        if let (Some(bound), false) = (
+          &self.params[ix].1,
+          bounds.iter().any(|(var, _)| *var == ix as u8),
+        ) {
+          bounds.push((ix as u8, bound.clone()));
+        }
+        Ok(AbstractType::Var(ix as u8))
+      }
+      _ => Err(format!("invalid type `{named}`")),
+    })?;
+    Ok(TypeHint::new(expr, ty, bounds))
+  }
+
+  fn hint(&self, src: &str) -> Result<TypeHint, String> {
+    self.hint_of(&crate::type_expr::parse(src)?)
+  }
+
+  fn push_params(&mut self, params: Vec<TypeParam>) -> Result<(), String> {
+    for TypeParam { name, bound } in params {
+      if is_builtin_type_name(&name) {
+        return Err(format!(
+          "`{name}` is a built-in type and cannot name a type parameter"
+        ));
+      }
+      if self.params.len() > u8::MAX as usize {
+        return Err("too many nested type parameters".to_owned());
+      }
+      let bound = match bound {
+        Some(bound) => Some(self.hint_of(&bound)?.ty.erased()),
+        None => None,
+      };
+      self.params.push((name, bound));
+    }
+    Ok(())
+  }
+
+  /// `type Name<Params> = body`, as matched by the `type_alias` rule.
+  fn declare(&mut self, src: &str) -> Result<(), String> {
+    let invalid = || format!("invalid type alias `{}`", src.trim());
+    let rest = src.trim_start().strip_prefix("type").ok_or_else(invalid)?;
+    let (head, body) = rest.split_once('=').ok_or_else(invalid)?;
+    let head = head.trim();
+    let (name, params) = match head.find('<') {
+      Some(ix) => {
+        let (params, end) =
+          crate::type_expr::parse_type_params_prefix(head, ix).ok_or_else(invalid)?;
+        if end != head.len() {
+          return Err(invalid());
+        }
+        (head[..ix].trim_end(), params)
+      }
+      None => (head, Vec::new()),
+    };
+    if is_builtin_type_name(name) {
+      return Err(format!(
+        "`{name}` is a built-in type and cannot be redefined"
+      ));
+    }
+    if params.iter().any(|param| param.bound.is_some()) {
+      return Err("type alias parameters take no bounds".to_owned());
+    }
+    let body = crate::type_expr::parse(body.trim().trim_end_matches(';').trim_end())?;
+    let outer = self.params.len();
+    self.push_params(params)?;
+    let checked = self.hint_of(&body);
+    let params = self
+      .params
+      .split_off(outer)
+      .into_iter()
+      .map(|(name, _)| name)
+      .collect();
+    self
+      .aliases
+      .insert(name.to_owned(), (params, checked?.expr.clone()));
+    Ok(())
+  }
+}
+
+fn parse_type_hint(ctx: &EvalCtx, hint: Pair<Rule>) -> Result<TypeHint, String> {
+  ctx.type_scope.borrow().hint(&hint.as_str()[1..])
 }
 
 impl FromStr for ArgType {
@@ -225,7 +370,7 @@ pub enum Statement {
     name: Sym,
     name_loc: SourceLoc,
     expr: Expr,
-    type_hint: Option<ArgType>,
+    type_hint: Option<TypeHint>,
     /// Frame slot when this assignment sits inside a resolved closure body.
     slot: Option<u16>,
   },
@@ -257,7 +402,7 @@ pub enum TopLevelStatement {
     name: Sym,
     name_loc: SourceLoc,
     expr: Expr,
-    type_hint: Option<ArgType>,
+    type_hint: Option<TypeHint>,
     /// Program-level frame slot; filled by the resolver like `Statement::Assignment::slot`.
     slot: Option<u16>,
   },
@@ -337,7 +482,7 @@ impl Statement {
 #[derive(Clone, Debug)]
 pub struct ClosureArg {
   pub ident: DestructurePattern,
-  pub type_hint: Option<ArgType>,
+  pub type_hint: Option<TypeHint>,
   pub default_val: Option<Expr>,
 }
 
@@ -413,7 +558,7 @@ pub enum Expr {
   Closure {
     params: Rc<Vec<ClosureArg>>,
     body: Rc<ClosureBody>,
-    return_type_hint: Option<ArgType>,
+    return_type_hint: Option<TypeHint>,
     resolved: Option<Rc<ResolvedBody>>,
     loc: SourceLoc,
     /// Position just past the closure's last token; with `loc` this bounds the scope it opens.
@@ -1172,7 +1317,15 @@ fn parse_node(ctx: &EvalCtx, expr: Pair<Rule>) -> Result<Expr, ErrorStack> {
     Rule::closure => {
       let end_loc = end_source_loc(ctx, &expr);
       let mut inner = expr.into_inner();
-      let args_list = inner.next().unwrap();
+      let mut args_list = inner.next().unwrap();
+      let outer_type_params = ctx.type_scope.borrow().params.len();
+      if args_list.as_rule() == Rule::type_params {
+        let declared = crate::type_expr::parse_type_params_prefix(args_list.as_str(), 0)
+          .ok_or_else(|| "invalid type parameters".to_owned())
+          .and_then(|(params, _)| ctx.type_scope.borrow_mut().push_params(params));
+        declared.map_err(|err| ErrorStack::new(err).with_loc(line as u32, col as u32))?;
+        args_list = inner.next().unwrap();
+      }
       let mut param_defaults = Vec::new();
       let params = args_list
         .into_inner()
@@ -1183,17 +1336,15 @@ fn parse_node(ctx: &EvalCtx, expr: Pair<Rule>) -> Result<Expr, ErrorStack> {
           let (type_hint, default_val) = if let Some(next) = inner.next() {
             let mut type_hint = None;
             let mut default_val = None;
-            if next.as_rule() == Rule::type_hint {
-              type_hint = Some(
-                ArgType::from_str(next.into_inner().next().unwrap().as_str()).map_err(|err| {
-                  ErrorStack::new(err)
-                    .wrap(format!(
-                      "Invalid type hint for closure arg {:?}",
-                      ident.debug(ctx)
-                    ))
-                    .with_loc(line as u32, col as u32)
-                })?,
-              );
+            if next.as_rule() == Rule::atom_type_hint {
+              type_hint = Some(parse_type_hint(ctx, next).map_err(|err| {
+                ErrorStack::new(err)
+                  .wrap(format!(
+                    "Invalid type hint for closure arg {:?}",
+                    ident.debug(ctx)
+                  ))
+                  .with_loc(line as u32, col as u32)
+              })?);
               if let Some(next) = inner.next() {
                 if next.as_rule() == Rule::fn_arg_default_val {
                   default_val = Some(parse_node(ctx, next.into_inner().next().unwrap())?);
@@ -1220,9 +1371,8 @@ fn parse_node(ctx: &EvalCtx, expr: Pair<Rule>) -> Result<Expr, ErrorStack> {
         .collect::<Result<Vec<_>, ErrorStack>>()?;
 
       let mut next = inner.next().unwrap();
-      let return_type_hint = if next.as_rule() == Rule::type_hint {
-        let type_hint_str = next.into_inner().next().unwrap().as_str();
-        let return_type_hint = ArgType::from_str(type_hint_str).map_err(|err| {
+      let return_type_hint = if next.as_rule() == Rule::atom_type_hint {
+        let return_type_hint = parse_type_hint(ctx, next).map_err(|err| {
           ErrorStack::new(err)
             .wrap("Invalid type hint for closure return type")
             .with_loc(line as u32, col as u32)
@@ -1239,6 +1389,11 @@ fn parse_node(ctx: &EvalCtx, expr: Pair<Rule>) -> Result<Expr, ErrorStack> {
         }
         _ => unreachable!("Unexpected closure body rule"),
       };
+      ctx
+        .type_scope
+        .borrow_mut()
+        .params
+        .truncate(outer_type_params);
 
       Ok(Expr::Closure {
         resolved: None,
@@ -1712,7 +1867,7 @@ fn parse_assignment(ctx: &EvalCtx, assignment: Pair<Rule>) -> Result<Statement, 
 
   let mut next = inner.next().unwrap();
   let type_hint = if next.as_rule() == Rule::type_hint {
-    let type_hint = ArgType::from_str(next.into_inner().next().unwrap().as_str())
+    let type_hint = parse_type_hint(ctx, next)
       .map_err(|err| ErrorStack::new(err).with_loc(line as u32, col as u32))?;
     next = inner.next().unwrap();
     Some(type_hint)
@@ -1931,7 +2086,7 @@ fn parse_export_statement(
 
   let mut next = inner.next().unwrap();
   let type_hint = if next.as_rule() == Rule::type_hint {
-    let type_hint = ArgType::from_str(next.into_inner().next().unwrap().as_str())
+    let type_hint = parse_type_hint(ctx, next)
       .map_err(|err| ErrorStack::new(err).with_loc(line as u32, col as u32))?;
     next = inner.next().unwrap();
     Some(type_hint)
@@ -2026,6 +2181,11 @@ pub(crate) fn parse_top_level_statement(
   match stmt.as_rule() {
     Rule::export_statement => out.push(parse_export_statement(ctx, stmt)?),
     Rule::import_statement => out.push(parse_import_statement(ctx, stmt)?),
+    Rule::type_alias => {
+      let (line, col) = stmt.line_col();
+      let declared = ctx.type_scope.borrow_mut().declare(stmt.as_str());
+      declared.map_err(|err| ErrorStack::new(err).with_loc(line as u32, col as u32))?;
+    }
     _ => {
       let mut stmts = Vec::new();
       parse_statement(ctx, stmt, &mut stmts)?;
@@ -2167,8 +2327,8 @@ pub fn infer_dynamic_field_access_ty(
       return None;
     }
     return Some(match (field_ty, f2) {
-      (ArgType::Int, ArgType::Int) => AbstractType::Union(tex_pixel_union()),
-      _ => AbstractType::Concrete(ArgType::Texture),
+      (ArgType::Int, ArgType::Int) => AbstractType::from_return_type(&tex_pixel_union()),
+      _ => AbstractType::of(ArgType::Texture),
     });
   }
   if let Expr::Literal {
@@ -2176,19 +2336,19 @@ pub fn infer_dynamic_field_access_ty(
     ..
   } = field_expr
   {
-    return infer_static_field_access_ty(lhs_ty, s).map(AbstractType::Concrete);
+    return infer_static_field_access_ty(lhs_ty, s).map(AbstractType::of);
   }
   match (lhs_ty, field_ty) {
     (ArgType::Vec2 | ArgType::Vec3 | ArgType::Vec4, ArgType::Int) => {
-      Some(AbstractType::Concrete(ArgType::Float))
+      Some(AbstractType::of(ArgType::Float))
     }
     // `t[int]` is a row view when height > 1, else the pixel value.
     (ArgType::Texture, ArgType::Int) => {
       let mut u = tex_pixel_union();
       u.push(ArgType::Texture);
-      Some(AbstractType::Union(u))
+      Some(AbstractType::from_return_type(&u))
     }
-    (ArgType::Texture, ArgType::Sequence) => Some(AbstractType::Concrete(ArgType::Texture)),
+    (ArgType::Texture, ArgType::Sequence) => Some(AbstractType::of(ArgType::Texture)),
     _ => None,
   }
 }
@@ -2238,16 +2398,12 @@ pub(crate) fn bind_closure_params_into_scope(scope: &mut ScopeTracker, params: &
   for param in params {
     for ident in param.ident.iter_idents() {
       let ty_hint = match param.ident {
-        DestructurePattern::Ident(_, _) => param.type_hint,
+        DestructurePattern::Ident(_, _) => param.type_hint.as_ref(),
         DestructurePattern::Map(_) | DestructurePattern::Array(_) => None,
       };
-      match ty_hint {
-        Some(ty) => scope.set_with_type(
-          ident,
-          TrackedValue::Dyn,
-          crate::ty::AbstractType::Concrete(ty),
-        ),
-        None => scope.set(ident, TrackedValue::Dyn),
+      match ty_hint.map(TypeHint::trusted) {
+        None | Some(AbstractType::Unknown) => scope.set(ident, TrackedValue::Dyn),
+        Some(ty) => scope.set_with_type(ident, TrackedValue::Dyn, ty),
       }
     }
   }
@@ -2265,12 +2421,10 @@ pub(crate) fn record_non_const_binding(
   scope: &mut ScopeTracker,
   name: Sym,
   expr: &Expr,
-  type_hint: Option<ArgType>,
+  type_hint: Option<&TypeHint>,
 ) {
-  use crate::ty::AbstractType;
-
   let ty = match type_hint {
-    Some(hint) => AbstractType::Concrete(hint),
+    Some(hint) => hint.trusted(),
     None => {
       let mut env = scope.build_type_env(ctx);
       crate::type_infer::infer_expr(ctx, &mut env, expr)
