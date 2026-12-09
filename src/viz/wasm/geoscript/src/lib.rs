@@ -304,10 +304,10 @@ pub trait Sequence: Any + Debug {
     ctx: &'a EvalCtx,
   ) -> Box<dyn Iterator<Item = Result<Value, ErrorStack>> + 'a>;
 
-  /// What consuming this sequence evaluates: the callables it invokes and the inner
-  /// sequences it consumes. Analyzers recurse through these; entries that are neither are
-  /// ignored, and values that are merely yielded as elements must not be listed. `None`
-  /// means consumption is opaque (wraps an arbitrary iterator, etc.) and must be assumed
+  /// The values this sequence is built from: the callables it invokes and the sequences it
+  /// draws elements from. Analyzers bound what consuming it can do — and what its elements can do
+  /// once consumed in turn — by everything reachable from these, which holds because no builtin
+  /// returns a lazy sequence that draws from the ambient rng. `None` = unknowable, assumed
   /// effectful. Deliberately has no default impl so new sequence types have to declare.
   fn consumption_deps(&self) -> Option<Vec<Value>>;
 
@@ -461,11 +461,13 @@ pub trait DynamicCallable {
   }
 }
 
+type BuiltinImpl =
+  fn(usize, &[ArgRef], &[Value], &FxHashMap<Sym, Value>, &EvalCtx) -> Result<Value, ErrorStack>;
+
 pub enum Callable {
   Builtin {
     fn_entry_ix: usize,
-    fn_impl:
-      fn(usize, &[ArgRef], &[Value], &FxHashMap<Sym, Value>, &EvalCtx) -> Result<Value, ErrorStack>,
+    fn_impl: BuiltinImpl,
     /// This will be set in the case that a single signature can be resolved in advance
     pre_resolved_signature: Option<PreResolvedSignature>,
   },
@@ -1508,6 +1510,9 @@ const CONST_EVAL_CACHE_MAX_ENTRIES: usize = 4096;
 /// hundreds of MB for a big stack).
 const CONST_EVAL_CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
 
+const RUNTIME_MEMO_MIN_MS: f64 = 1.;
+const RUNTIME_MEMO_MAX_PER_RUN: u32 = 64;
+
 pub(crate) struct ConstEvalCacheHit {
   pub value: Value,
   pub rng_end_state: Option<Pcg32>,
@@ -1657,9 +1662,16 @@ impl ConstEvalCache {
     }
 
     let stamp = self.tick();
+    let before = self.retained_bytes;
     let mut retained_ids = self.charge(&value);
     for pin in &pins {
       retained_ids.extend(self.charge(pin));
+    }
+    // Making room for a value bigger than the whole cache would evict everything else,
+    // including the entries its own key is built from, so it could never be hit anyway.
+    if self.retained_bytes - before > self.max_bytes {
+      self.release(&retained_ids);
+      return;
     }
     match self.entries.get_mut(&key) {
       Some(entry) => {
@@ -1688,10 +1700,7 @@ impl ConstEvalCache {
     self.access_queue.push_back((key, stamp));
     self.maybe_compact();
 
-    // Evicts LRU-first until both caps hold, sparing only the entry just inserted — the
-    // current fold needs it. A value that alone exceeds `max_bytes` therefore ends up as the
-    // sole survivor; keeping it beats recomputing it, and nothing smaller could have brought
-    // the total under cap anyway.
+    // Evicts LRU-first until both caps hold, sparing only the entry just inserted.
     while self.entries.len() > 1
       && (self.entries.len() > self.max_entries || self.retained_bytes > self.max_bytes)
     {
@@ -2919,6 +2928,8 @@ pub struct EvalCtx {
   /// Module holding those directives when the host names one; `None` means the entry program.
   pub threshold_directive_module: RefCell<Option<String>>,
   pub const_eval_cache: Rc<RefCell<ConstEvalCache>>,
+  /// Runtime-memo entries this run may still store; refilled by `clear_run_outputs`.
+  runtime_memo_budget: Cell<u32>,
   /// `get_default_globals` as interned symbols, for type lookups that miss every scope.
   pub(crate) default_global_types: std::cell::OnceCell<Vec<(Sym, ArgType)>>,
   pub(crate) type_scope: RefCell<ast::TypeScope>,
@@ -3027,6 +3038,7 @@ impl Default for EvalCtx {
       thresholds: Cell::new((45.8366, 1.0)),
       threshold_directive_module: RefCell::new(None),
       const_eval_cache: Default::default(),
+      runtime_memo_budget: Cell::new(RUNTIME_MEMO_MAX_PER_RUN),
       default_global_types: std::cell::OnceCell::new(),
       type_scope: RefCell::default(),
       scratch_args: Box::new(RefCell::new(ArrayVec::new())),
@@ -4119,36 +4131,34 @@ impl EvalCtx {
         fn_entry_ix,
         fn_impl,
         pre_resolved_signature,
-      } => match pre_resolved_signature {
-        Some(PreResolvedSignature { arg_refs, def_ix }) => {
-          fn_impl(*def_ix, arg_refs, args, kwargs, self)
+      } => {
+        let memo = optimizer::runtime_memo_lookup(self, callable, args, kwargs);
+        if let Some(hit) = memo
+          .as_ref()
+          .and_then(|lookup| optimizer::const_eval_cache_get(self, lookup))
+        {
+          return Ok(hit);
         }
-        None => {
-          let entry = &fn_sigs().entries[*fn_entry_ix];
-          let builtin_name = entry.0;
-          let fn_signature_defs = entry.1.signatures;
-          let arg_refs = get_args(self, builtin_name, fn_signature_defs, args, kwargs)?;
-          let (def_ix, arg_refs) = match arg_refs {
-            GetArgsOutput::Valid { def_ix, arg_refs } => (def_ix, arg_refs),
-            GetArgsOutput::PartiallyApplied => {
-              return Ok(Value::Callable(Rc::new(Callable::PartiallyAppliedFn(
-                PartiallyAppliedFn {
-                  inner: Rc::clone(callable),
-                  args: args.to_owned(),
-                  kwargs: kwargs.clone(),
-                },
-              ))))
-            }
-          };
-          fn_impl(def_ix, &arg_refs, args, kwargs, self)
+        let start = memo.as_ref().map(|_| tex_vectorize::now_ms());
+        let out = self.invoke_builtin(
+          callable,
+          *fn_entry_ix,
+          *fn_impl,
+          pre_resolved_signature,
+          args,
+          kwargs,
+        )?;
+        // Admission keeps a memoizable call in a loop from flooding the cache: only calls that
+        // were worth skipping are stored, and only so many per run.
+        if let (Some(lookup), Some(start)) = (memo, start) {
+          let budget = self.runtime_memo_budget.get();
+          if budget > 0 && tex_vectorize::now_ms() - start >= RUNTIME_MEMO_MIN_MS {
+            self.runtime_memo_budget.set(budget - 1);
+            optimizer::const_eval_cache_store(self, lookup, out.clone());
+          }
         }
+        Ok(out)
       }
-      .map_err(|err| {
-        err.wrap(format!(
-          "Error invoking builtin function `{}`",
-          fn_sigs().entries[*fn_entry_ix].0
-        ))
-      }),
       Callable::PartiallyAppliedFn(paf) => {
         let mut combined_args = paf.args.clone();
         combined_args.extend(args.iter().cloned());
@@ -4179,6 +4189,47 @@ impl EvalCtx {
         .invoke(args, kwargs, self)
         .map_err(|err| err.wrap(format!("Error invoking dynamic callable `{name}`"))),
     }
+  }
+
+  fn invoke_builtin(
+    &self,
+    callable: &Rc<Callable>,
+    fn_entry_ix: usize,
+    fn_impl: BuiltinImpl,
+    pre_resolved_signature: &Option<PreResolvedSignature>,
+    args: &[Value],
+    kwargs: &FxHashMap<Sym, Value>,
+  ) -> Result<Value, ErrorStack> {
+    match pre_resolved_signature {
+      Some(PreResolvedSignature { arg_refs, def_ix }) => {
+        fn_impl(*def_ix, arg_refs, args, kwargs, self)
+      }
+      None => {
+        let entry = &fn_sigs().entries[fn_entry_ix];
+        let builtin_name = entry.0;
+        let fn_signature_defs = entry.1.signatures;
+        let arg_refs = get_args(self, builtin_name, fn_signature_defs, args, kwargs)?;
+        let (def_ix, arg_refs) = match arg_refs {
+          GetArgsOutput::Valid { def_ix, arg_refs } => (def_ix, arg_refs),
+          GetArgsOutput::PartiallyApplied => {
+            return Ok(Value::Callable(Rc::new(Callable::PartiallyAppliedFn(
+              PartiallyAppliedFn {
+                inner: Rc::clone(callable),
+                args: args.to_owned(),
+                kwargs: kwargs.clone(),
+              },
+            ))))
+          }
+        };
+        fn_impl(def_ix, &arg_refs, args, kwargs, self)
+      }
+    }
+    .map_err(|err| {
+      err.wrap(format!(
+        "Error invoking builtin function `{}`",
+        fn_sigs().entries[fn_entry_ix].0
+      ))
+    })
   }
 
   pub(crate) fn eval_static_field_access(
@@ -4213,6 +4264,8 @@ impl EvalCtx {
     }
 
     match lhs {
+      Value::Int(i) => swizzle(field, &[*i as f32], "Int"),
+      Value::Float(f) => swizzle(field, &[*f], "Float"),
       Value::Vec2(v) => swizzle(field, &[v.x, v.y], "Vec2"),
       Value::Vec3(v) => swizzle(field, &[v.x, v.y, v.z], "Vec3"),
       Value::Vec4(v) => swizzle(field, &[v.x, v.y, v.z, v.w], "Vec4"),
@@ -4539,6 +4592,7 @@ impl EvalCtx {
 
   /// Drops every per-run output buffer (prints, rendered outputs) and the replayed-module set.
   pub fn clear_run_outputs(&self) {
+    self.runtime_memo_budget.set(RUNTIME_MEMO_MAX_PER_RUN);
     self.prints.borrow_mut().clear();
     self.rendered_meshes.inner.borrow_mut().clear();
     self.rendered_lights.inner.borrow_mut().clear();
@@ -7144,6 +7198,33 @@ result = add(1, 2)
 "#;
 
   assert!(parse_and_eval_program(src_bad).is_err());
+}
+
+#[test]
+fn test_scalar_swizzle() {
+  let src = r#"
+i = 5
+f = 2.5
+a = i.x0
+b = f.0x1
+c = (i + f).rrrr
+d = i.x
+e: vec2 = [i][0].1x
+"#;
+
+  let ctx = parse_and_eval_program(src).unwrap();
+  let get = |name: &str| ctx.get_global(name).unwrap();
+  assert!(matches!(get("a"), Value::Vec2(v) if v == Vec2::new(5., 0.)));
+  assert!(matches!(get("b"), Value::Vec3(v) if v == Vec3::new(0., 2.5, 1.)));
+  assert!(matches!(get("c"), Value::Vec4(v) if *v == Vec4::new(7.5, 7.5, 7.5, 7.5)));
+  assert!(matches!(get("d"), Value::Float(v) if v == 5.));
+  assert!(matches!(get("e"), Value::Vec2(v) if v == Vec2::new(1., 5.)));
+
+  assert!(parse_and_eval_program("i = 5\na = i.xy").is_err());
+
+  let du =
+    parse_and_eval_program("du = deriv(|t: float|: vec2 { (t * t).x1 }, 1.)\nr = du(3.)").unwrap();
+  assert!(matches!(du.get_global("r").unwrap(), Value::Vec2(v) if v == Vec2::new(6., 0.)));
 }
 
 #[test]

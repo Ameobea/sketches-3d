@@ -402,7 +402,7 @@ fn invalid_static_field_access_is_flagged_only_for_known_types() {
   assert_eq!(d[0].message, "no field `xz` on type `vec2`");
   assert_eq!((d[0].start_col, d[0].end_col), (19, 21));
 
-  assert_eq!(diags("a = 1.5\nb = a.x\n").len(), 1);
+  assert_eq!(diags("a = 1.5\nb = a.y0\n").len(), 1);
   assert_eq!(diags("a = vec3(1).xyzzy\n").len(), 1);
 
   for ok in [
@@ -411,6 +411,7 @@ fn invalid_static_field_access_is_flagged_only_for_known_types() {
     "m = { a: 1 }\nb = m.whatever\n",
     "c = vec3(1).rgb.bg.x\n",
     "f = |uv: vec2|: vec3 uv.x0y\ng = |uv: vec2|: vec4 uv.0xy1\n",
+    "a = 1.5\ni = 2\nb: vec2 = a.x0\nc: vec3 = i.0x1\n",
   ] {
     let d = diags(ok);
     assert!(d.is_empty(), "{ok}: {d:?}");

@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::{borrow::Cow, cmp::Ordering, rc::Rc};
 
 use fxhash::FxHashMap;
 use mesh::{
@@ -151,12 +151,12 @@ pub struct ManifoldOutput<'a> {
   pub handle: usize,
   pub num_prop: usize,
   /// `vtx_count * num_prop` interleaved xyz + property lanes.
-  pub vert_props: &'a [f32],
-  pub indices: &'a [u32],
+  pub vert_props: Cow<'a, [f32]>,
+  pub indices: Cow<'a, [u32]>,
   pub runs: Vec<ManifoldRun>,
   /// Position-coincident property-vertex pairs (`from` duplicates `to`): attribute seams.
-  pub merge_from: &'a [u32],
-  pub merge_to: &'a [u32],
+  pub merge_from: Cow<'a, [u32]>,
+  pub merge_to: Cow<'a, [u32]>,
 }
 
 impl ManifoldOutput<'_> {
@@ -210,14 +210,102 @@ pub fn decode_manifold_output(encoded: &[u8]) -> ManifoldOutput<'_> {
     })
     .collect();
 
-  ManifoldOutput {
+  canonicalize_run_order(ManifoldOutput {
     handle,
     num_prop,
-    vert_props,
-    indices,
+    vert_props: Cow::Borrowed(vert_props),
+    indices: Cow::Borrowed(indices),
     runs,
-    merge_from,
-    merge_to,
+    merge_from: Cow::Borrowed(merge_from),
+    merge_to: Cow::Borrowed(merge_to),
+  })
+}
+
+/// Manifold sorts runs by original ID, which a global counter hands out when an operand is first
+/// converted, and operand handles are cached across runs — so the same boolean on a cached vs a
+/// rebuilt operand comes back reordered, and order-sensitive consumers (UV packing, refinement)
+/// diverge. Orders runs by their geometry and numbers vertices by first use instead.
+fn canonicalize_run_order(out: ManifoldOutput) -> ManifoldOutput {
+  if out.runs.len() < 2 {
+    return out;
+  }
+  let stride = out.num_prop;
+  let pos = |v: u32| &out.vert_props[v as usize * stride..v as usize * stride + 3];
+  let lex = |a: &[f32], b: &[f32]| {
+    a.iter()
+      .zip(b)
+      .map(|(x, y)| x.total_cmp(y))
+      .find(|o| o.is_ne())
+      .unwrap_or(Ordering::Equal)
+  };
+  let keys: Vec<_> = out
+    .runs
+    .iter()
+    .map(|run| {
+      let tri = &out.indices[run.start..run.end];
+      let (&first, rest) = tri.split_first()?;
+      let (mut lo, mut hi) = (pos(first), pos(first));
+      for &v in rest {
+        let p = pos(v);
+        if lex(p, lo).is_lt() {
+          lo = p;
+        }
+        if lex(p, hi).is_gt() {
+          hi = p;
+        }
+      }
+      Some((lo, hi, tri.len()))
+    })
+    .collect();
+  let mut order: Vec<usize> = (0..out.runs.len()).collect();
+  // empty runs (an operand cut away entirely) hold no faces; they go last
+  order.sort_by(|&a, &b| {
+    let geometry = match (keys[a], keys[b]) {
+      (Some((alo, ahi, an)), Some((blo, bhi, bn))) => {
+        lex(alo, blo).then_with(|| lex(ahi, bhi)).then(an.cmp(&bn))
+      }
+      (x, y) => x.is_none().cmp(&y.is_none()),
+    };
+    geometry.then_with(|| lex(&out.runs[a].transform, &out.runs[b].transform))
+  });
+
+  let n_verts = out.vert_props.len() / stride;
+  let mut new_ix = vec![u32::MAX; n_verts];
+  let mut vert_props = Vec::with_capacity(out.vert_props.len());
+  let mut renumber = |v: u32, vert_props: &mut Vec<f32>| {
+    let slot = &mut new_ix[v as usize];
+    if *slot == u32::MAX {
+      *slot = (vert_props.len() / stride) as u32;
+      vert_props.extend_from_slice(&out.vert_props[v as usize * stride..(v as usize + 1) * stride]);
+    }
+    *slot
+  };
+  let mut indices = Vec::with_capacity(out.indices.len());
+  let mut runs = Vec::with_capacity(out.runs.len());
+  for &r in &order {
+    let run = &out.runs[r];
+    let start = indices.len();
+    for &v in &out.indices[run.start..run.end] {
+      indices.push(renumber(v, &mut vert_props));
+    }
+    runs.push(ManifoldRun {
+      start,
+      end: indices.len(),
+      ..*run
+    });
+  }
+  for v in 0..n_verts as u32 {
+    renumber(v, &mut vert_props);
+  }
+  let remap = |vs: &[u32]| vs.iter().map(|&v| new_ix[v as usize]).collect::<Vec<_>>();
+  ManifoldOutput {
+    handle: out.handle,
+    num_prop: stride,
+    merge_from: Cow::Owned(remap(&out.merge_from)),
+    merge_to: Cow::Owned(remap(&out.merge_to)),
+    vert_props: Cow::Owned(vert_props),
+    indices: Cow::Owned(indices),
+    runs,
   }
 }
 
@@ -423,7 +511,7 @@ pub fn manifold_output_to_mesh(
 
   let mut alias: Vec<u32> = (0..n as u32).collect();
   let mut kept_seam = false;
-  for (&from, &to) in out.merge_from.iter().zip(out.merge_to) {
+  for (&from, &to) in out.merge_from.iter().zip(out.merge_to.iter()) {
     if split_seams || orig_of[from as usize] == orig_of[to as usize] {
       kept_seam = true;
     } else {
@@ -741,6 +829,52 @@ mod tests {
     words.iter().flat_map(|w| w.to_ne_bytes()).collect()
   }
 
+  /// The same two-run result, as Manifold returns it for either ID order of its operands,
+  /// decodes identically.
+  #[test]
+  fn decode_is_independent_of_operand_id_order() {
+    let id = [1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0.];
+    let tri = |x: f32| [x, 0., 0., x + 1., 0., 0., x, 1., 0.];
+    // the merge pair joins the x=5 triangle's last vertex to the x=0 triangle's first
+    let decoded = |xs: [f32; 2], ids: [u32; 2], merge: (u32, u32)| {
+      let props = [tri(xs[0]), tri(xs[1])].concat();
+      let runs = [(id, false, ids[0], 1), (id, false, ids[1], 1)];
+      let encoded = encode(&props, 3, &[0, 1, 2, 3, 4, 5], &runs, &[merge]);
+      let out = decode_manifold_output(&encoded);
+      let runs: Vec<_> = out
+        .runs
+        .iter()
+        .map(|r| (r.start, r.end, r.original_id))
+        .collect();
+      (
+        out.vert_props.to_vec(),
+        out.indices.to_vec(),
+        out.merge_from.to_vec(),
+        out.merge_to.to_vec(),
+        runs,
+      )
+    };
+    let a = decoded([0., 5.], [1, 2], (5, 0));
+    let b = decoded([5., 0.], [2, 1], (2, 3));
+    assert_eq!(a, b);
+
+    // an empty run sorts after the non-empty ones
+    let encoded = encode(
+      &tri(0.),
+      3,
+      &[0, 1, 2],
+      &[(id, false, 1, 0), (id, false, 2, 1)],
+      &[],
+    );
+    let out = decode_manifold_output(&encoded);
+    let runs: Vec<_> = out
+      .runs
+      .iter()
+      .map(|r| (r.start, r.end, r.original_id))
+      .collect();
+    assert_eq!(runs, [(0, 3, 2), (3, 3, 1)]);
+  }
+
   #[test]
   fn decode_rotates_directions_and_flips_backside_runs() {
     // color(3) + tangent(4) lanes; one run rotated 90° about +Y (column-major 3x4), backside
@@ -757,7 +891,7 @@ mod tests {
     let encoded = encode(&props, 10, &[0, 1, 2], &[(rot_y, true, 1, 1)], &[(2, 1)]);
     let out = decode_manifold_output(&encoded);
     assert_eq!((out.handle, out.vtx_count(), out.runs.len()), (7, 3, 1));
-    assert_eq!(out.merge_from, &[2]);
+    assert_eq!(*out.merge_from, [2]);
 
     let spec =
       |name: &str, lanes| LaneSpec::for_channel(name, lanes, &Channel::for_attr(name, Arity::Vec4));

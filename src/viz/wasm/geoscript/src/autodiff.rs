@@ -376,11 +376,14 @@ impl<'a> DerivCtx<'a> {
         let tangent = match lt {
           Tangent::Zero => Tangent::Zero,
           Tangent::Expr(e) => {
-            // `D(v.field) = (Dv).field` — only valid as a vector swizzle.
-            let is_vec = matches!(self.primal_type(&lp), Some(ArgType::Vec2 | ArgType::Vec3));
-            if !is_vec {
+            // `D(v.field) = (Dv).field` — only valid as a swizzle.
+            let is_swizzle = matches!(
+              self.primal_type(&lp),
+              Some(ArgType::Int | ArgType::Float | ArgType::Vec2 | ArgType::Vec3)
+            );
+            if !is_swizzle {
               return Err(self.err(
-                "autodiff: field access on a non-vector value is not differentiable",
+                "autodiff: field access on a non-numeric value is not differentiable",
                 *loc,
               ));
             }

@@ -239,9 +239,7 @@ impl<'a> Iterator for FlattenIter<'a> {
 
 impl Sequence for FlattenSeq {
   fn consumption_deps(&self) -> Option<Vec<Value>> {
-    // flatten also consumes seqs produced as *elements* of `inner`, enumerable only when
-    // `inner` is eager
-    crate::seq_as_eager(&*self.inner).map(|eager| eager.inner.to_vec())
+    Some(vec![Value::Sequence(Rc::clone(&self.inner))])
   }
 
   fn consume<'a>(
@@ -361,11 +359,23 @@ impl Debug for SeqBuf {
   }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct EagerSeq {
   pub inner: SeqBuf,
   /// The element hint these values last passed; they never change, so it still holds.
   pub fits: RefCell<Option<crate::ty::TypeHint>>,
+  /// Whether any element is or holds a callable — fixed for this immutable view, and what lets
+  /// the fold's effect search pass over plain data without walking it every run.
+  pub holds_callable: std::cell::OnceCell<bool>,
+}
+
+impl Debug for EagerSeq {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("EagerSeq")
+      .field("inner", &self.inner)
+      .field("fits", &self.fits)
+      .finish()
+  }
 }
 
 impl EagerSeq {
@@ -377,6 +387,7 @@ impl EagerSeq {
     Self {
       inner,
       fits: RefCell::default(),
+      holds_callable: Default::default(),
     }
   }
 }
@@ -537,8 +548,9 @@ impl<T: Iterator<Item = Result<Value, ErrorStack>> + Clone> Debug for IteratorSe
 }
 
 impl<T: Iterator<Item = Result<Value, ErrorStack>> + Clone + 'static> Sequence for IteratorSeq<T> {
+  // only builtins construct these, over plain data
   fn consumption_deps(&self) -> Option<Vec<Value>> {
-    None
+    Some(Vec::new())
   }
 
   fn consume<'a>(

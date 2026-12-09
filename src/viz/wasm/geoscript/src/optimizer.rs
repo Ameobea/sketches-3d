@@ -46,7 +46,7 @@ struct Uses {
   pins: Vec<Value>,
 }
 
-struct ConstEvalCacheLookup {
+pub(crate) struct ConstEvalCacheLookup {
   key: u128,
   uses: Uses,
   prints_start: usize,
@@ -89,7 +89,7 @@ fn ambient_fold_blocked(ctx: &EvalCtx, lookup: &Option<ConstEvalCacheLookup>) ->
   }
 }
 
-fn const_eval_cache_get(ctx: &EvalCtx, lookup: &ConstEvalCacheLookup) -> Option<Value> {
+pub(crate) fn const_eval_cache_get(ctx: &EvalCtx, lookup: &ConstEvalCacheLookup) -> Option<Value> {
   let hit = ctx.const_eval_cache.borrow_mut().get(lookup.key)?;
   if let Some(rng_end_state) = hit.rng_end_state {
     ctx.set_rng_state(rng_end_state);
@@ -100,7 +100,7 @@ fn const_eval_cache_get(ctx: &EvalCtx, lookup: &ConstEvalCacheLookup) -> Option<
   Some(hit.value)
 }
 
-fn const_eval_cache_store(ctx: &EvalCtx, lookup: ConstEvalCacheLookup, value: Value) {
+pub(crate) fn const_eval_cache_store(ctx: &EvalCtx, lookup: ConstEvalCacheLookup, value: Value) {
   let prints = ctx
     .prints
     .borrow()
@@ -119,6 +119,57 @@ fn const_eval_cache_store(ctx: &EvalCtx, lookup: ConstEvalCacheLookup, value: Va
     lookup.uses.pins,
     prints,
   );
+}
+
+/// Key for memoizing a pure builtin call made at runtime, where the fold couldn't reach it
+/// (inside an effectful closure, behind a dynamic branch).  Only calls taking a mesh or texture
+/// the cache already holds qualify: those are the expensive ones, their inputs keep the same
+/// address next run, and scalar-only calls pay nothing beyond the scan.
+pub(crate) fn runtime_memo_lookup(
+  ctx: &EvalCtx,
+  callable: &Rc<Callable>,
+  args: &[Value],
+  kwargs: &FxHashMap<Sym, Value>,
+) -> Option<ConstEvalCacheLookup> {
+  let held = |v: &Value| {
+    let addr = match v {
+      Value::Mesh(mesh) => Rc::as_ptr(mesh) as usize,
+      Value::Texture(tex) => Rc::as_ptr(tex) as usize,
+      Value::Sequence(seq) => Rc::as_ptr(seq) as *const () as usize,
+      Value::Map(map) => Rc::as_ptr(map) as usize,
+      Value::Callable(callable) => Rc::as_ptr(callable) as usize,
+      Value::Path(path) => Rc::as_ptr(path) as usize,
+      _ => return true,
+    };
+    ctx.const_eval_cache.borrow().holds(addr)
+  };
+  let vals = || args.iter().chain(kwargs.values());
+  // A call made from inside a fold pass is already cached under that fold's own key.
+  if !vals().any(|v| matches!(v, Value::Mesh(_) | Value::Texture(_)) && held(v))
+    || CLOSURE_EFFECT_MEMO_DEPTH.get() > 0
+    || !is_known_rng_free_callable(callable)
+    || vals().any(|v| arg_blocks_const_eval(v, false))
+  {
+    return None;
+  }
+  let lookup = const_eval_cache_lookup_with(ctx, false, |hasher, uses| {
+    "runtime".hash(hasher);
+    hash_callable(callable, hasher, uses, ExprHashConfig::const_eval_value())?;
+    args.len().hash(hasher);
+    for arg in args {
+      hash_value(arg, hasher, uses)?;
+    }
+    let mut keys = kwargs.keys().copied().collect::<Vec<_>>();
+    keys.sort_by_key(|k| k.0);
+    for key in keys {
+      key.hash(hasher);
+      hash_value(&kwargs[&key], hasher, uses)?;
+    }
+    Some(())
+  })?;
+  // Every input keyed by address has to be one the cache keeps alive: anything else is
+  // rebuilt at a new address next run, so its entry could never hit.
+  lookup.uses.pins.iter().all(held).then_some(lookup)
 }
 
 pub(crate) fn can_const_eval_callable(callable: &Callable, allow_rng_const_eval: bool) -> bool {
@@ -154,8 +205,12 @@ fn is_known_rng_free_callable(callable: &Callable) -> bool {
   }
 }
 
-/// Whatever receives a callable argument invokes it, and argument callables aren't folded into
-/// the const-eval cache key the way the callee is — so an effectful one has to block the fold.
+/// Whether `value` is, or holds anywhere inside it, a callable whose fold-time invocation could
+/// run an effect.  Whatever receives a callable may invoke it, and a closure may invoke anything
+/// it is handed — an argument, a sequence element, a destructured map field — so every value a
+/// fold passes in is searched in full.  Together with the body scan and the capture check in
+/// `callable_is_dyn_for_const_eval` this covers every way an effectful callable can reach an
+/// invocation, which is what lets the scan treat a call through a param or local as harmless.
 fn arg_blocks_const_eval(value: &Value, allow_rng_const_eval: bool) -> bool {
   match value {
     Value::Callable(c) => callable_is_dyn_for_const_eval(c, allow_rng_const_eval),
@@ -163,7 +218,84 @@ fn arg_blocks_const_eval(value: &Value, allow_rng_const_eval: bool) -> bool {
       .closures()
       .iter()
       .any(|c| callable_is_dyn_for_const_eval(c, allow_rng_const_eval)),
+    Value::Sequence(seq) => memo_value_effect(
+      value,
+      Rc::as_ptr(seq) as *const () as usize,
+      allow_rng_const_eval,
+      || seq_blocks_const_eval(seq, allow_rng_const_eval),
+    ),
+    Value::Map(map) => {
+      map_holds_callable(map)
+        && memo_value_effect(
+          value,
+          Rc::as_ptr(map) as usize,
+          allow_rng_const_eval,
+          || {
+            map
+              .values()
+              .any(|v| arg_blocks_const_eval(v, allow_rng_const_eval))
+          },
+        )
+    }
     _ => false,
+  }
+}
+
+/// Memoizes a heap value's effect search for the rest of the fold pass; outside one (runtime
+/// callers) nothing would clear it, so it isn't used.
+fn memo_value_effect(
+  value: &Value,
+  addr: usize,
+  allow_rng: bool,
+  compute: impl FnOnce() -> bool,
+) -> bool {
+  if CLOSURE_EFFECT_MEMO_DEPTH.get() == 0 {
+    return compute();
+  }
+  let key = (addr, allow_rng);
+  if let Some(hit) = VALUE_EFFECT_MEMO.with(|m| m.borrow().get(&key).map(|e| e.1)) {
+    return hit;
+  }
+  let blocks = compute();
+  VALUE_EFFECT_MEMO.with(|m| m.borrow_mut().insert(key, (value.clone(), blocks)));
+  blocks
+}
+
+fn value_holds_callable(value: &Value) -> bool {
+  match value {
+    Value::Callable(_) => true,
+    Value::Path(path) => !path.closures().is_empty(),
+    Value::Sequence(seq) => match crate::seq_as_eager(&**seq) {
+      Some(eager) => *eager
+        .holds_callable
+        .get_or_init(|| eager.inner.iter().any(value_holds_callable)),
+      None => true,
+    },
+    Value::Map(map) => map_holds_callable(map),
+    _ => false,
+  }
+}
+
+fn map_holds_callable(map: &crate::ValueMap) -> bool {
+  *map
+    .holds_callable
+    .get_or_init(|| map.values().any(value_holds_callable))
+}
+
+fn seq_blocks_const_eval(seq: &Rc<dyn crate::Sequence>, allow_rng: bool) -> bool {
+  match crate::seq_as_eager(&**seq) {
+    Some(eager) => {
+      *eager
+        .holds_callable
+        .get_or_init(|| eager.inner.iter().any(value_holds_callable))
+        && eager
+          .inner
+          .iter()
+          .any(|v| arg_blocks_const_eval(v, allow_rng))
+    }
+    None => seq
+      .consumption_deps()
+      .is_none_or(|vals| vals.iter().any(|v| arg_blocks_const_eval(v, allow_rng))),
   }
 }
 
@@ -171,6 +303,8 @@ thread_local! {
   static CLOSURE_EFFECT_MEMO: RefCell<FxHashMap<(usize, bool), (Rc<ClosureBody>, bool)>> =
     RefCell::new(FxHashMap::default());
   static CLOSURE_EFFECT_MEMO_DEPTH: Cell<usize> = const { Cell::new(0) };
+  static VALUE_EFFECT_MEMO: RefCell<FxHashMap<(usize, bool), (Value, bool)>> =
+    RefCell::new(FxHashMap::default());
 }
 
 /// Bounds the lifetime of `CLOSURE_EFFECT_MEMO` to the outermost active optimization.  Entries pin
@@ -196,6 +330,7 @@ impl Drop for ClosureEffectMemoScope {
     });
     if remaining == 0 {
       CLOSURE_EFFECT_MEMO.with(|m| m.borrow_mut().clear());
+      VALUE_EFFECT_MEMO.with(|m| m.borrow_mut().clear());
       SEQ_USES_MEMO.with(|m| m.borrow_mut().clear());
     }
   }
@@ -217,13 +352,18 @@ fn closure_body_memo(closure: &Closure, allow_rng: bool, compute: impl FnOnce() 
 /// purity gate, so the blanket `is_side_effectful(Closure) = false` can't be trusted here.
 fn callable_is_dyn_for_const_eval(callable: &Callable, allow_rng_const_eval: bool) -> bool {
   match callable {
-    Callable::Closure(closure) => closure_body_memo(closure, allow_rng_const_eval, || {
-      closure.params.iter().any(|p| {
-        p.default_val
-          .as_ref()
-          .is_some_and(|dv| expr_contains_fold_unsafe_effects(dv, allow_rng_const_eval))
-      }) || stmts_contain_fold_unsafe_effects(&closure.body.0, allow_rng_const_eval)
-    }),
+    Callable::Closure(closure) => {
+      closure_body_memo(closure, allow_rng_const_eval, || {
+        closure.params.iter().any(|p| {
+          p.default_val
+            .as_ref()
+            .is_some_and(|dv| expr_contains_fold_unsafe_effects(dv, allow_rng_const_eval))
+        }) || stmts_contain_fold_unsafe_effects(&closure.body.0, allow_rng_const_eval)
+      }) || closure
+        .captures
+        .iter()
+        .any(|v| arg_blocks_const_eval(v, allow_rng_const_eval))
+    }
     Callable::PartiallyAppliedFn(paf) => {
       callable_is_dyn_for_const_eval(&paf.inner, allow_rng_const_eval)
         || paf
@@ -246,11 +386,12 @@ fn callable_is_dyn_for_const_eval(callable: &Callable, allow_rng_const_eval: boo
   }
 }
 
-/// True when fold-time evaluation of these statements could run an effect the runtime owns:
-/// an invocation (call or pipeline application) of an effectful literal callable, or of a
-/// callee the fold walk could not resolve to a literal (unknowable, so assumed effectful).
-/// Purely structural — the fold walk has already rewritten every resolvable callee to a
-/// literal, and reads have no side effects.
+/// True when these statements name an effectful callable: as a callee, or as a literal value
+/// (which anything it is handed to may invoke).  Purely structural — the fold walk has already
+/// rewritten every const name to a literal.  A callee that is still a name is a param or local
+/// of the code being scanned, whose value can only have come from a literal here or from
+/// outside: a capture (checked on the closure value) or an argument (checked by whoever folds
+/// the call).  See `arg_blocks_const_eval`.
 fn stmts_contain_fold_unsafe_effects(stmts: &[Statement], allow_rng_const_eval: bool) -> bool {
   stmts.iter().any(|stmt| {
     stmt
@@ -275,7 +416,7 @@ fn expr_contains_fold_unsafe_effects(expr: &Expr, allow_rng: bool) -> bool {
         FunctionCallTarget::Literal(callable) => {
           callable_is_dyn_for_const_eval(callable, allow_rng)
         }
-        FunctionCallTarget::Name(_) => true,
+        FunctionCallTarget::Name(_) => false,
       };
       target_unsafe
         || args
@@ -285,23 +426,8 @@ fn expr_contains_fold_unsafe_effects(expr: &Expr, allow_rng: bool) -> bool {
           .values()
           .any(|a| expr_contains_fold_unsafe_effects(a, allow_rng))
     }
-    Expr::BinOp { op, lhs, rhs, .. } => {
-      // pipeline/map may apply their rhs as a callee (a non-callable rhs is a plain value
-      // operand, e.g. mesh | mesh). Two rhs shapes can smuggle an effectful callee past the
-      // recursion: an effectful literal callable, and a bare ident aliasing an arg/capture
-      // (unknowable at fold time). Anything else either isn't a callee or is assembled from
-      // operands this scan already covers.
-      let rhs_callee_unsafe = matches!(op, BinOp::Pipeline | BinOp::Map)
-        && match rhs.as_ref() {
-          Expr::Literal {
-            value: Value::Callable(callable),
-            ..
-          } => callable_is_dyn_for_const_eval(callable, allow_rng),
-          Expr::Ident { .. } => true,
-          _ => false,
-        };
-      rhs_callee_unsafe
-        || expr_contains_fold_unsafe_effects(lhs, allow_rng)
+    Expr::BinOp { lhs, rhs, .. } => {
+      expr_contains_fold_unsafe_effects(lhs, allow_rng)
         || expr_contains_fold_unsafe_effects(rhs, allow_rng)
     }
     Expr::PrefixOp { expr, .. } => expr_contains_fold_unsafe_effects(expr, allow_rng),
@@ -498,7 +624,7 @@ fn value_requires_rng_state(value: &Value) -> bool {
     Value::Callable(c) => callable_requires_rng_state(c),
     Value::Path(p) => p.closures().iter().any(|c| callable_requires_rng_state(c)),
     Value::Sequence(seq) => seq_consumption_draws_rng(seq),
-    Value::Map(m) => m.values().any(value_requires_rng_state),
+    Value::Map(m) => map_holds_callable(m) && m.values().any(value_requires_rng_state),
     _ => false,
   }
 }
@@ -612,7 +738,11 @@ fn hash_expr(
       match target {
         FunctionCallTarget::Literal(callable) => {
           hash_callable(callable, hasher, uses, config)?;
-          if config.track_rng && callable_requires_rng_state(callable) {
+          // a closure's rng usage was just tracked precisely by the body walk
+          if config.track_rng
+            && !matches!(&**callable, Callable::Closure(_))
+            && callable_requires_rng_state(callable)
+          {
             uses.rng = true;
           }
         }
@@ -935,11 +1065,10 @@ thread_local! {
     RefCell::new(FxHashMap::default());
 }
 
-/// Consumption-precise ambient-state usage of a sequence value, via the
-/// `Sequence::consumption_deps` walk: what consuming it would actually evaluate. Opaque
-/// deps (`None`) and unhashable closure callbacks poison the flag. Memoized per seq
-/// allocation for the life of the outermost optimization (`ClosureEffectMemoScope`) since
-/// this sits on the fold key-hashing hot path.
+/// Ambient-state usage of a sequence value: everything reachable from its elements or its
+/// `consumption_deps` (see `value_consumption_uses`). Memoized per seq allocation for the life
+/// of the outermost optimization (`ClosureEffectMemoScope`) since this sits on the fold
+/// key-hashing hot path.
 fn seq_consumption_uses(seq: &Rc<dyn crate::Sequence>, uses: &mut Uses) {
   let key = Rc::as_ptr(seq) as *const () as usize;
   if let Some(rng) = SEQ_USES_MEMO.with(|m| m.borrow().get(&key).map(|e| e.1)) {
@@ -947,18 +1076,33 @@ fn seq_consumption_uses(seq: &Rc<dyn crate::Sequence>, uses: &mut Uses) {
     return;
   }
   let mut own = Uses::default();
-  match seq.consumption_deps() {
-    None => own.rng = true,
-    Some(deps) => {
-      for dep in &deps {
-        value_consumption_uses(dep, &mut own);
+  match crate::seq_as_eager(&**seq) {
+    Some(eager) => {
+      if *eager
+        .holds_callable
+        .get_or_init(|| eager.inner.iter().any(value_holds_callable))
+      {
+        eager
+          .inner
+          .iter()
+          .for_each(|v| value_consumption_uses(v, &mut own));
       }
     }
+    None => match seq.consumption_deps() {
+      Some(deps) => deps
+        .iter()
+        .for_each(|v| value_consumption_uses(v, &mut own)),
+      None => own.rng = true,
+    },
   }
   SEQ_USES_MEMO.with(|m| m.borrow_mut().insert(key, (Rc::clone(seq), own.rng)));
   uses.rng |= own.rng;
 }
 
+/// Ambient-state use of running anything reachable from `value`: everything it holds, not just
+/// what consuming it runs, so a lazy sequence's not-yet-produced elements — built only from its
+/// callbacks' code and literals, their captures and partial args, and upstream elements — are
+/// covered too.
 fn value_consumption_uses(value: &Value, uses: &mut Uses) {
   match value {
     Value::Callable(c) => callable_consumption_uses(c, uses),
@@ -967,7 +1111,9 @@ fn value_consumption_uses(value: &Value, uses: &mut Uses) {
       .iter()
       .for_each(|c| callable_consumption_uses(c, uses)),
     Value::Sequence(s) => seq_consumption_uses(s, uses),
-    Value::Map(m) => m.values().for_each(|v| value_consumption_uses(v, uses)),
+    Value::Map(m) if map_holds_callable(m) => {
+      m.values().for_each(|v| value_consumption_uses(v, uses))
+    }
     _ => {}
   }
 }
@@ -976,6 +1122,7 @@ fn value_consumption_uses(value: &Value, uses: &mut Uses) {
 /// fn over a pure closure stays precise instead of hitting the blanket `Closure => true`.
 fn callable_consumption_uses(callable: &Rc<Callable>, uses: &mut Uses) {
   match &**callable {
+    // the hash walk reaches its body (literals included) and captures
     Callable::Closure(_) => {
       let mut hasher = SipHasher::new_with_keys(0, 0);
       if hash_callable(
@@ -1015,14 +1162,18 @@ fn seq_consumption_draws_rng(seq: &Rc<dyn crate::Sequence>) -> bool {
 /// Const-eval `collect(<seq_expr>)` through the normal call-fold path (so the materialized
 /// elements land in the const-eval cache) for a literal, non-eager, rng-free-to-consume
 /// sequence expr. `None` = not applicable.
-fn const_eval_collect_seq(ctx: &EvalCtx, seq_expr: &Expr) -> Result<Option<Value>, ErrorStack> {
+fn const_eval_collect_seq(
+  ctx: &EvalCtx,
+  seq_expr: &Expr,
+  allow_rng_seq: bool,
+) -> Result<Option<Value>, ErrorStack> {
   let Some(seq_val) = seq_expr.as_literal() else {
     return Ok(None);
   };
   let Value::Sequence(seq) = seq_val else {
     return Ok(None);
   };
-  if crate::seq_as_eager(&**seq).is_some() || seq_consumption_draws_rng(seq) {
+  if crate::seq_as_eager(&**seq).is_some() || (!allow_rng_seq && seq_consumption_draws_rng(seq)) {
     return Ok(None);
   }
   let Some(Value::Callable(collect)) = resolve_global("collect") else {
@@ -1043,34 +1194,75 @@ fn const_eval_collect_seq(ctx: &EvalCtx, seq_expr: &Expr) -> Result<Option<Value
 /// `seq | render_texture_stack(...)` etc.: the callee is side-effectful so the call never
 /// folds, and a lazy seq argument re-runs its per-element work inside the callee every run —
 /// the const cache ends up holding only the unevaluated thunk. Pre-collecting seq args
-/// through the fold path caches the computed elements instead. Only for provably rng-free
-/// consumption (materializing moves rng draws to the binding site), and callers gate to the
-/// top-level fold world (closure bodies optimize with rng const-eval disabled, where the
-/// collect fold couldn't cache). `print` is exempted: it accepts anything and gains nothing.
-fn inject_collects_for_effectful_callee<'a>(
+/// through the fold path caches the computed elements instead. Callers gate to the top-level
+/// fold world (closure bodies optimize with rng const-eval disabled, where the collect fold
+/// couldn't cache). `print` is exempted: it accepts anything and gains nothing.
+///
+/// `inputs` is everything the call receives, the seq args included.  A seq whose consumption
+/// draws rng is only collected when collecting leaves the draws where the callee would have
+/// made them: the callee consumes it whole and in order (`render*`, `for_each`) and nothing
+/// else it is handed draws, so no other draw could have interleaved.
+fn inject_collects_for_effectful_callee(
   ctx: &EvalCtx,
-  callee: &Callable,
-  args: impl Iterator<Item = &'a mut Expr>,
+  callee: &Rc<Callable>,
+  inputs: &mut [&mut Expr],
+  n_seq_args: usize,
   loc: SourceLoc,
 ) -> Result<(), ErrorStack> {
-  if !callee.is_side_effectful() || callable_is_print(callee) {
+  // `for_each` exists to run an effectful callback, which keeps the call from folding too.
+  let is_for_each = callable_is_builtin(callee, &FOR_EACH_IX, "for_each");
+  if !(callee.is_side_effectful() || is_for_each) || callable_is_builtin(callee, &PRINT_IX, "print")
+  {
     return Ok(());
   }
-  for arg in args {
-    if let Some(collected) = const_eval_collect_seq(ctx, arg).map_err(|err| {
+  let draws_rng = |expr: &Expr| {
+    let mut uses = Uses::default();
+    match expr.as_literal() {
+      Some(val) => value_consumption_uses(val, &mut uses),
+      None => {
+        let mut hasher = SipHasher::new_with_keys(0, 0);
+        let config = ExprHashConfig::const_eval_value();
+        uses.rng |= hash_expr(expr, &mut hasher, &mut uses, config).is_none();
+      }
+    }
+    uses.rng
+  };
+  let mut callee_uses = Uses::default();
+  callable_consumption_uses(callee, &mut callee_uses);
+  let consumes_whole = is_for_each || builtin_name(callee).is_some_and(|n| n.starts_with("render"));
+  let allow_rng_seq = consumes_whole
+    && !callee_uses.rng
+    && inputs.iter().filter(|input| draws_rng(input)).count() == 1;
+  for arg in &mut inputs[..n_seq_args] {
+    if let Some(collected) = const_eval_collect_seq(ctx, arg, allow_rng_seq).map_err(|err| {
       let (line, col) = ctx.resolve_loc(loc);
       err.with_loc(line, col)
     })? {
-      *arg = collected.into_literal_expr(loc);
+      **arg = collected.into_literal_expr(loc);
     }
   }
   Ok(())
 }
 
-fn callable_is_print(callable: &Callable) -> bool {
-  static PRINT_IX: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+/// The builtin a callable bottoms out in, through partial application.
+fn builtin_name(callable: &Callable) -> Option<&'static str> {
+  match callable {
+    Callable::Builtin { fn_entry_ix, .. } => Some(fn_sigs().entries[*fn_entry_ix].0),
+    Callable::PartiallyAppliedFn(paf) => builtin_name(&paf.inner),
+    _ => None,
+  }
+}
+
+static PRINT_IX: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+static FOR_EACH_IX: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+
+fn callable_is_builtin(
+  callable: &Callable,
+  ix: &std::sync::OnceLock<Option<usize>>,
+  name: &str,
+) -> bool {
   matches!(callable, Callable::Builtin { fn_entry_ix, .. }
-    if Some(*fn_entry_ix) == *PRINT_IX.get_or_init(|| get_builtin_fn_sig_entry_ix("print")))
+    if Some(*fn_entry_ix) == *ix.get_or_init(|| get_builtin_fn_sig_entry_ix(name)))
 }
 
 fn const_eval_call_value(
@@ -1157,23 +1349,22 @@ fn hash_value(value: &Value, hasher: &mut SipHasher, uses: &mut Uses) -> Option<
       uses.pins.push(value.clone());
     }
     Value::Callable(callable) => {
-      // Closure bodies are walked with tracking on, so their rng/settings usage propagates
-      // precisely; opaque callables (partials, composed, dynamic) get conservative flags.
+      // Closure bodies are walked with tracking on, so their rng usage propagates precisely;
+      // partials and composed fns recurse into what they wrap, dynamics self-report.
       hash_callable(callable, hasher, uses, ExprHashConfig::const_eval_value())?;
       if !matches!(&**callable, Callable::Closure(_)) {
-        uses.rng |= callable_requires_rng_state(callable);
+        callable_consumption_uses(callable, uses);
       }
     }
     Value::Sequence(seq) => {
       (Rc::as_ptr(seq) as *const () as usize).hash(hasher);
       uses.pins.push(value.clone());
-      // consumption-precise: only ambient state the seq would actually read when consumed
-      // poisons the key (opaque seqs poison both flags)
       seq_consumption_uses(seq, uses);
     }
     Value::Map(map) => {
       (Rc::as_ptr(map) as *const () as usize).hash(hasher);
       uses.pins.push(value.clone());
+      value_consumption_uses(value, uses);
     }
     Value::Mat4(mat) => {
       // Hashed by contents rather than `Rc` address: mat4s are cheap to hash and are produced by
@@ -1185,9 +1376,8 @@ fn hash_value(value: &Value, hasher: &mut SipHasher, uses: &mut Uses) -> Option<
     Value::Material(material) => material.hash(hasher),
     Value::Sampler(sampler) => sampler.hash(hasher),
     Value::Sdf2d(sdf) => sdf.content_hash(hasher),
-    Value::Light(light) => {
-      (light.as_ref() as *const _ as usize).hash(hasher);
-    }
+    // Boxed, so every clone has a fresh address; key by content.
+    Value::Light(light) => format!("{light:?}").hash(hasher),
     Value::Texture(tex) => {
       (Rc::as_ptr(tex) as usize).hash(hasher);
       uses.pins.push(value.clone());
@@ -1756,23 +1946,29 @@ fn fold_constants<'a>(
       }
 
       if matches!(op, BinOp::Pipeline) && allow_rng_const_eval {
-        let callee = match rhs.as_ref() {
+        let (callee, mut inputs) = match rhs.as_mut() {
           Expr::Literal {
             value: Value::Callable(c),
             ..
-          } => Some(c),
+          } => (Some(Rc::clone(c)), vec![&mut **lhs]),
           Expr::Call {
             call:
               FunctionCall {
                 target: FunctionCallTarget::Literal(c),
+                args,
+                kwargs,
                 ..
               },
             ..
-          } => Some(c),
-          _ => None,
+          } => {
+            let mut inputs = vec![&mut **lhs];
+            inputs.extend(args.iter_mut().chain(kwargs.values_mut()));
+            (Some(Rc::clone(c)), inputs)
+          }
+          _ => (None, Vec::new()),
         };
         if let Some(callee) = callee {
-          inject_collects_for_effectful_callee(ctx, callee, std::iter::once(&mut **lhs), *loc)?;
+          inject_collects_for_effectful_callee(ctx, &callee, &mut inputs, 1, *loc)?;
         }
       }
 
@@ -1785,6 +1981,10 @@ fn fold_constants<'a>(
           if !can_const_eval_callable(callable, allow_rng_const_eval) {
             return Ok(());
           }
+        }
+        // the rhs is applied to the lhs, which it may in turn invoke
+        if rhs_val.as_callable().is_some() && arg_blocks_const_eval(lhs_val, allow_rng_const_eval) {
+          return Ok(());
         }
       }
 
@@ -2056,7 +2256,18 @@ fn fold_constants<'a>(
               Value::Callable(callable) => {
                 *target = FunctionCallTarget::Literal(callable.clone());
               }
-              Value::Path(_) | Value::Sdf2d(_) => (),
+              // A literal target lets a closure that samples a const path fold.  The wrapper
+              // ignores extra positional args (higher-order builtins pass an index), so only
+              // the one-arg shape is equivalent; and its self-reported purity doesn't look
+              // inside user closures, so a path built on any stays a name.
+              Value::Path(_) | Value::Sdf2d(_) => {
+                if args.len() + kwargs.len() == 1
+                  && !arg_blocks_const_eval(val, allow_rng_const_eval)
+                  && !value_requires_rng_state(val)
+                {
+                  *target = FunctionCallTarget::Literal(Rc::clone(val.as_callable().unwrap()));
+                }
+              }
               other => {
                 let (line, col) = ctx.resolve_loc(*loc);
                 return ctx.with_resolved_sym(*name, |name| {
@@ -2178,12 +2389,9 @@ fn fold_constants<'a>(
 
       if allow_rng_const_eval {
         if let FunctionCallTarget::Literal(callable) = &*target {
-          inject_collects_for_effectful_callee(
-            ctx,
-            callable,
-            args.iter_mut().chain(kwargs.iter_mut().map(|(_, v)| v)),
-            *loc,
-          )?;
+          let mut inputs: Vec<_> = args.iter_mut().chain(kwargs.values_mut()).collect();
+          let n = inputs.len();
+          inject_collects_for_effectful_callee(ctx, callable, &mut inputs, n, *loc)?;
         }
       }
 
@@ -3097,7 +3305,79 @@ const FOLDABLE_INPUT_NAMES: &[&str] = &[
   "input_select",
   "input_ramp",
   "input_color_ramp",
+  "gizmo",
+  "gizmo2d",
+  "gizmo1d",
+  "gizmo_transform",
 ];
+
+/// An unnamed gizmo takes its `@N` id from a counter in eval order, which baking only some of
+/// them at fold time would renumber — so only a literal name bakes.
+fn is_unnamed_gizmo_call(ctx: &EvalCtx, cb: &Callable, call: &FunctionCall) -> bool {
+  let Callable::Builtin { fn_entry_ix, .. } = cb else {
+    return false;
+  };
+  if !fn_sigs().entries[*fn_entry_ix].0.starts_with("gizmo") {
+    return false;
+  }
+  let name = call
+    .args
+    .first()
+    .or_else(|| call.kwargs.get(&ctx.interned_symbols.intern("name")));
+  !matches!(name.and_then(Expr::as_literal), Some(Value::String(_)))
+}
+
+/// Bakes every input call a top-level statement is certain to evaluate, innermost first so
+/// controls register in eval order.  Closures, blocks, conditional branches and the rhs of a
+/// short-circuiting operator are left to runtime.
+fn fold_exec_inputs_in_expr(
+  ctx: &EvalCtx,
+  local_scope: &mut ScopeTracker,
+  expr: &mut Expr,
+) -> Result<(), ErrorStack> {
+  let mut go = |e: &mut Expr| fold_exec_inputs_in_expr(ctx, local_scope, e);
+  match expr {
+    Expr::Call { call, .. } => {
+      call.args.iter_mut().try_for_each(&mut go)?;
+      call.kwargs.values_mut().try_for_each(&mut go)?;
+    }
+    Expr::BinOp { op, lhs, rhs, .. } => {
+      go(lhs)?;
+      if !matches!(op, BinOp::And | BinOp::Or | BinOp::Nullish) {
+        go(rhs)?;
+      }
+    }
+    Expr::PrefixOp { expr, .. } => go(expr)?,
+    Expr::Range { start, end, .. } => {
+      go(start)?;
+      end.iter_mut().try_for_each(|e| go(e))?;
+    }
+    Expr::StaticFieldAccess { lhs, .. } => go(lhs)?,
+    Expr::FieldAccess {
+      lhs, field, field2, ..
+    } => {
+      go(lhs)?;
+      go(field)?;
+      field2.iter_mut().try_for_each(|e| go(e))?;
+    }
+    Expr::ArrayLiteral { elements, .. } => elements.iter_mut().try_for_each(|e| go(&mut e.expr))?,
+    Expr::MapLiteral { entries, .. } => {
+      for entry in entries {
+        match entry {
+          MapLiteralEntry::KeyValue { value, .. } => go(value)?,
+          MapLiteralEntry::Computed { key, value } => {
+            go(key)?;
+            go(value)?;
+          }
+          MapLiteralEntry::Splat { expr } => go(expr)?,
+        }
+      }
+    }
+    Expr::Conditional { cond, .. } => go(cond)?,
+    Expr::Closure { .. } | Expr::Block { .. } | Expr::Literal { .. } | Expr::Ident { .. } => {}
+  }
+  fold_exec_input_stmt(ctx, local_scope, expr).map(|_| ())
+}
 
 fn foldable_input_callable(
   ctx: &EvalCtx,
@@ -3163,6 +3443,9 @@ fn fold_exec_input_stmt(
   let (Some(arg_vals), Some(kwarg_vals)) = (arg_vals, kwarg_vals) else {
     return Ok(false);
   };
+  if is_unnamed_gizmo_call(ctx, &cb, call) {
+    return Ok(false);
+  }
   let value = ctx
     .invoke_callable(&cb, &arg_vals, &kwarg_vals)
     .map_err(|err| {
@@ -3193,11 +3476,13 @@ fn run_const_folding_pass(ctx: &EvalCtx, ast: &mut Program) -> Result<(), ErrorS
         if fold_exec_rng_seed_stmt(ctx, &mut local_scope, expr)? {
           continue;
         }
-        fold_exec_input_stmt(ctx, &mut local_scope, expr)?;
+        fold_exec_inputs_in_expr(ctx, &mut local_scope, expr)?;
       }
-      TopLevelStatement::Statement(Statement::Assignment { expr, .. })
+      TopLevelStatement::Statement(
+        Statement::Assignment { expr, .. } | Statement::DestructureAssignment { rhs: expr, .. },
+      )
       | TopLevelStatement::Export { expr, .. } => {
-        fold_exec_input_stmt(ctx, &mut local_scope, expr)?;
+        fold_exec_inputs_in_expr(ctx, &mut local_scope, expr)?;
       }
       TopLevelStatement::Import { .. } => {
         // The module body evaluates at import time and may consume or reseed the rng.
@@ -3342,6 +3627,334 @@ fn | call | print
   let ctx = EvalCtx::default();
   let mut ast = crate::parse_program_src(&ctx, code).unwrap();
   optimize_ast(&ctx, &mut ast).unwrap();
+}
+
+/// An import leaves the fold-time rng state unknown, which blocks every fold flagged as
+/// rng-consuming: a partially applied pure closure passed as an argument must not be.
+#[test]
+fn test_partial_closure_arg_folds_after_import() {
+  let ctx = EvalCtx::default();
+  let dep = ("dep".to_owned(), "x = 1".to_owned());
+  ctx.module_sources.borrow_mut().insert(dep.0, dep.1);
+  let code = r#"
+import { } from "dep"
+spine = |t: num, r: num = 5|: vec3 { v3(cos(t * tau) * r, 0, sin(t * tau) * r) }
+m = rail_sweep(spine_resolution=8, ring_resolution=4, spine=spine(r=2), profile=rect(v2(0), v2(1, 1)), closed=true)
+"#;
+  let mut ast = crate::parse_program_src(&ctx, code).unwrap();
+  optimize_ast(&ctx, &mut ast).unwrap();
+  let Some(TopLevelStatement::Statement(Statement::Assignment { expr, .. })) =
+    ast.statements.last()
+  else {
+    unreachable!()
+  };
+  assert!(matches!(expr.as_literal(), Some(Value::Mesh(_))));
+}
+
+/// A runtime-memo entry keyed on an address the cache doesn't keep alive could never hit — that
+/// input is rebuilt elsewhere next run — so no key is produced for such a call.
+#[test]
+fn test_runtime_memo_requires_cache_held_inputs() {
+  let ctx = crate::parse_and_eval_program("m = icosphere(1, 2)\nheld = [m, m]").unwrap();
+  let [m, held] = ["m", "held"].map(|name| ctx.get_global(name).unwrap());
+  let Some(Value::Callable(join)) = resolve_global("join") else {
+    unreachable!()
+  };
+  let key = |seq: Value| runtime_memo_lookup(&ctx, &join, &[seq, m.clone()], &Default::default());
+  assert!(key(held).is_some());
+  let mut fresh = ArrayLitBuilder::with_capacity(1);
+  fresh.push(m.clone());
+  assert!(key(fresh.finish()).is_none());
+}
+
+/// The runtime memo only admits calls that were expensive, so a memoizable call inside a loop
+/// can't flood the cache with one entry per iteration.
+#[test]
+fn test_runtime_memo_does_not_cache_cheap_calls_in_loops() {
+  let ctx = EvalCtx::default();
+  let code = "m = icosphere(1, 2)\n0..500 | for_each(|i| { m | trans(i, 0, 0) | render })";
+  let mut ast = crate::parse_program_src(&ctx, code).unwrap();
+  optimize_ast(&ctx, &mut ast).unwrap();
+  let before = ctx.const_eval_cache.borrow().len();
+  crate::eval_program_with_ctx(&ctx, &ast).unwrap();
+  assert_eq!(ctx.rendered_meshes.len(), 500);
+  assert!(ctx.const_eval_cache.borrow().len() < before + 8);
+}
+
+/// A closure that calls one of its params or locals folds like any other, so an effectful
+/// callable must be caught wherever it could reach such a call: as a direct argument, inside a
+/// sequence or map, behind a lazy wrapper, through a capture, or as a pipeline operand.
+#[test]
+fn test_effectful_callable_reaching_param_callee_not_const_folded() {
+  for (code, expected) in [
+    ("apply = |f, m| f(m)\napply(render, box(1))", 1),
+    ("apply = |f, m| { m | f }\napply(render, box(1))", 1),
+    ("render | (|f| f(box(1)))", 1),
+    ("[render, render] -> |f| { f(box(1)) } | collect", 2),
+    ("[render] | skip(0) -> |f| { f(box(1)) } | collect", 1),
+    ("[[render]] | flatten -> |f| { f(box(1)) } | collect", 1),
+    (
+      "[[render]] -> |fs| { fs -> |f| { f(box(1)) } | collect } | collect",
+      1,
+    ),
+    ("call_f = |{ f }| f(box(1))\ncall_f({ f: render })", 1),
+    ("mk = |r| { |m| r(m) }\ng = mk(render)\ng(box(1))", 1),
+    (
+      "mk = |r| { |m| r(m) }\ng = mk(|m| { m | render })\n[box(1)] -> g | collect",
+      1,
+    ),
+    (
+      "twice = |f| { |m| f(f(m)) }\nh = twice(|m| { render(m); m })\nh(box(1))",
+      2,
+    ),
+    (
+      "fs = { go: render }\nrun = |fns, m| {\n  go = fns.go\n  go(m)\n}\nrun(fs, box(1))",
+      1,
+    ),
+  ] {
+    let ctx = EvalCtx::default();
+    for run in 0..2 {
+      ctx.rendered_meshes.inner.borrow_mut().clear();
+      let mut ast = crate::parse_program_src(&ctx, code).unwrap();
+      optimize_ast(&ctx, &mut ast).unwrap();
+      assert_eq!(
+        ctx.rendered_meshes.len(),
+        0,
+        "`{code}` rendered at fold time on run {run}"
+      );
+      crate::eval_program_with_ctx(&ctx, &ast).unwrap();
+      assert_eq!(
+        ctx.rendered_meshes.len(),
+        expected,
+        "`{code}` rendered the wrong number of meshes on run {run}"
+      );
+    }
+  }
+}
+
+/// Ambient closures are minted at runtime, so what one invokes can sit in its captures rather
+/// than in its body.
+#[test]
+fn test_ambient_closure_capturing_effectful_callable_not_const_folded() {
+  let ctx = EvalCtx::default();
+  let ambient = ctx
+    .evaluate_module_to_scope("mk = |r| { |m| r(m) }\nshow = mk(render)\nkeep = mk(|m| m)")
+    .unwrap();
+  ctx.set_ambient_scope(ambient);
+  for run in 0..2 {
+    ctx.rendered_meshes.inner.borrow_mut().clear();
+    let mut ast =
+      crate::parse_program_src(&ctx, "a = [box(1)] -> show | collect\nb = keep(box(1))").unwrap();
+    optimize_ast(&ctx, &mut ast).unwrap();
+    assert_eq!(
+      ctx.rendered_meshes.len(),
+      0,
+      "rendered at fold time on run {run}"
+    );
+    let Some(TopLevelStatement::Statement(Statement::Assignment { expr, .. })) =
+      ast.statements.last()
+    else {
+      unreachable!()
+    };
+    assert!(expr.as_literal().is_some());
+    crate::eval_program_with_ctx(&ctx, &ast).unwrap();
+    assert_eq!(ctx.rendered_meshes.len(), 1);
+  }
+}
+
+/// Inputs and named gizmos bake at fold time wherever a top-level statement is certain to
+/// evaluate them, so what they feed folds; each control still registers exactly once per run.
+#[test]
+fn test_nested_inputs_and_named_gizmos_bake_at_fold_time() {
+  let code = r#"
+opts = { a: 1, b: 2 }
+{ r } = { r: opts[input_select(name="mode", ["a", "b"])] }
+off = gizmo("offset", v3(1, 0, 0))
+m = icosphere(r, 2) | trans(off) | trans(0, input_float("h", 1.0) * 2, 0)
+unnamed = gizmo(origin=v3(0))
+m | apply_mat4(gizmo_transform("xf")) | render
+"#;
+  let ctx = EvalCtx::default();
+  for _ in 0..2 {
+    ctx.clear_run_outputs();
+    ctx.current_module_unnamed_gizmo_count.set(0);
+    let mut ast = crate::parse_program_src(&ctx, code).unwrap();
+    optimize_ast(&ctx, &mut ast).unwrap();
+    let is_const = |name: &str| {
+      ast.statements.iter().any(|stmt| match stmt {
+        TopLevelStatement::Statement(Statement::Assignment { name: n, expr, .. }) => {
+          *n == ctx.interned_symbols.intern(name) && expr.as_literal().is_some()
+        }
+        _ => false,
+      })
+    };
+    assert!(is_const("m") && is_const("off") && !is_const("unnamed"));
+    crate::eval_program_with_ctx(&ctx, &ast).unwrap();
+    assert_eq!(ctx.rendered_controls.len(), 2);
+    let ids: Vec<_> = (ctx.rendered_gizmos.inner.borrow().iter())
+      .map(|g| g.handle_id.clone())
+      .collect();
+    assert_eq!(ids, ["offset", "xf", "@0"]);
+    assert_eq!(ctx.rendered_meshes.len(), 1);
+  }
+}
+
+/// An rng-drawing lazy seq is collected at fold time only where the draws land exactly where
+/// its consumer would have made them; a rerun then replays the cached elements and leaves the
+/// rng stream where a cold run does.
+#[test]
+fn test_rng_seq_collected_for_whole_consumers_only() {
+  let lhs_is_eager = |ctx: &EvalCtx, code: &str| {
+    let mut ast = crate::parse_program_src(ctx, code).unwrap();
+    optimize_ast(ctx, &mut ast).unwrap();
+    crate::eval_program_with_ctx(ctx, &ast).unwrap();
+    let Some(TopLevelStatement::Statement(Statement::Expr(Expr::BinOp { lhs, .. }))) =
+      ast.statements.first()
+    else {
+      unreachable!()
+    };
+    matches!(lhs.as_literal(), Some(Value::Sequence(seq)) if crate::seq_as_eager(&**seq).is_some())
+  };
+
+  for code in [
+    "0..4 -> || { box(randf() + 1) } | for_each(render)\nb = randf()",
+    "0..4 -> || { box(randf() + 1) } | render\nb = randf()",
+    "0..4 -> || { box(randf() + 1) } | for_each(|m| { m | trans(1, 0, 0) | render })\nb = randf()",
+  ] {
+    let ctx = EvalCtx::default();
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+      ctx.clear_run_outputs();
+      ctx.reset_rng_to_default();
+      assert!(lhs_is_eager(&ctx, code), "`{code}` was not collected");
+      runs.push((ctx.rng_state(), ctx.get_global("b").unwrap().as_float()));
+    }
+    assert_eq!(ctx.rendered_meshes.len(), 4);
+    assert_eq!(
+      format!("{:?}", runs[0]),
+      format!("{:?}", runs[1]),
+      "`{code}`"
+    );
+  }
+
+  let ctx = EvalCtx::default();
+  for code in [
+    "0..4 -> || { box(randf() + 1) } | for_each(|m| { m | trans(randf(), 0, 0) | render })",
+    "0..4 -> || { box(randf() + 1) } | for_each(|m, i| { m | scale(1 + randi(0, 2)) | render })",
+  ] {
+    assert!(!lhs_is_eager(&ctx, code), "`{code}` was collected");
+  }
+}
+
+/// After an import the fold-time rng stream is unknown, so a flatten that could draw must stay
+/// lazy wherever its drawing elements come from — the callback body, a capture, or an upstream
+/// element (ambient values arrive as constants) — while a pure nested grid still folds.
+#[test]
+fn test_flatten_rng_analysis_under_import() {
+  for (code, folds) in [
+    (
+      "c = 0..3 -> |x| { 0..3 -> |y| { x + y } } | flatten | collect",
+      true,
+    ),
+    (
+      "c = 0..3 -> |x| { 0..3 -> |y| { randf() } } | flatten | collect",
+      false,
+    ),
+    ("c = 0..1 -> |i| { rs[i] } | flatten | collect", false),
+    ("c = rs -> |s| { s } | flatten | collect", false),
+    ("c = 0..1 -> rc | flatten | collect", false),
+    ("c = 0..1 -> rcm | flatten | collect", false),
+    ("c = 0..1 -> |i| { ps[i] } | flatten | collect", true),
+  ] {
+    let ctx = EvalCtx::default();
+    let ambient = ctx
+      .evaluate_module_to_scope(
+        "rs = [0..2 -> || { randf() }]\nps = [0..2 -> |i| { i * 2 }]\nmk = |s| { |i| s[i] }\nrc = \
+         mk(rs)\nmkm = |m| { |i| m.s }\nrcm = mkm({ s: rs[0] })",
+      )
+      .unwrap();
+    ctx.set_ambient_scope(ambient);
+    ctx
+      .module_sources
+      .borrow_mut()
+      .insert("dep".to_owned(), "x = 1".to_owned());
+    let code = format!("import {{ }} from \"dep\"\n{code}");
+    let mut ast = crate::parse_program_src(&ctx, &code).unwrap();
+    optimize_ast(&ctx, &mut ast).unwrap();
+    let Some(TopLevelStatement::Statement(Statement::Assignment { expr, .. })) =
+      ast.statements.last()
+    else {
+      unreachable!()
+    };
+    assert_eq!(expr.as_literal().is_some(), folds, "`{code}`");
+  }
+}
+
+/// A map copied with its cached "holds a callable" answer and then extended must not keep it.
+#[test]
+fn test_map_callable_flag_reset_on_insert() {
+  let ctx = EvalCtx::default();
+  let ambient = ctx
+    .evaluate_module_to_scope("m0 = { a: 1 }\nk = len(m0)\nm1 = set_in(['f'], render, m0)")
+    .unwrap();
+  ctx.set_ambient_scope(ambient);
+  let mut ast = crate::parse_program_src(&ctx, "call_f = |{ f }| f(box(1))\ncall_f(m1)").unwrap();
+  optimize_ast(&ctx, &mut ast).unwrap();
+  assert_eq!(ctx.rendered_meshes.len(), 0);
+  crate::eval_program_with_ctx(&ctx, &ast).unwrap();
+  assert_eq!(ctx.rendered_meshes.len(), 1);
+}
+
+/// The other half: pure higher-order closures do fold.
+#[test]
+fn test_closures_calling_params_and_const_paths_fold() {
+  for code in [
+    "apply = |cb: fn, x| { cb(x) }\nout = 0..5 -> |i| { apply(|v| v * 2, i) } | collect",
+    "grid = |n: int, cb: fn| { 0..n -> |x| { 0..n -> |y| cb(x, y) } | flatten }\nout = grid(3, \
+     |x, y| box(1) | trans(x, y, 0)) | join",
+    "p = path() | move(0, 0) | line(4, 2)\nf = |v| { p(1 - v) }\nout = 0..5 -> |i| { f(i / 5) } | \
+     collect",
+    "f = |u: num| {\n  q = u * 2\n  h = |v: num| q + v\n  h(3)\n}\nout = 0..5 -> f | collect",
+  ] {
+    let ctx = EvalCtx::default();
+    let mut ast = crate::parse_program_src(&ctx, code).unwrap();
+    optimize_ast(&ctx, &mut ast).unwrap();
+    let Some(TopLevelStatement::Statement(Statement::Assignment { expr, .. })) =
+      ast.statements.last()
+    else {
+      unreachable!()
+    };
+    assert!(expr.as_literal().is_some(), "`{code}` did not fold");
+  }
+}
+
+/// Pure work feeding an effectful consumer still lands in the cache: a rerun renders the same
+/// allocations instead of rebuilding them.
+#[test]
+fn test_rendered_seq_elements_cached_across_runs() {
+  for code in [
+    "f = |i| { box(1) | trans(i, 0, 0) }\n0..3 -> |i| { f(i) } | render",
+    "0..3 -> |i| { box(1) | trans(i, 0, 0) } | for_each(render)",
+    "xs = 0..3 -> |i| { box(1) | trans(i, 0, 0) }\nxs | for_each(|m| { m | render })",
+  ] {
+    let ctx = EvalCtx::default();
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+      ctx.rendered_meshes.inner.borrow_mut().clear();
+      let mut ast = crate::parse_program_src(&ctx, code).unwrap();
+      optimize_ast(&ctx, &mut ast).unwrap();
+      crate::eval_program_with_ctx(&ctx, &ast).unwrap();
+      let rendered = ctx.rendered_meshes.inner.borrow();
+      runs.push(
+        rendered
+          .iter()
+          .map(|r| Rc::as_ptr(&r.mesh))
+          .collect::<Vec<_>>(),
+      );
+    }
+    assert_eq!(runs[0].len(), 3);
+    assert_eq!(runs[0], runs[1], "`{code}` rebuilt its meshes on rerun");
+  }
 }
 
 /// Higher-order builtins are pure themselves but become side-effectful when handed a
@@ -4883,6 +5496,7 @@ fn test_const_eval_cache_size_stable_across_runs() {
     // enclosing expression's key and insert a new entry every run.
     "f = || { compose_transforms([mat4() | trans(v3(1,0,0)), mat4() | rot(v3(0,0.5,0))]) }\nout = \
      f()",
+    "dir_light(target=vec3(0)) | trans(-20, 50, 0) | render",
   ] {
     let ctx = EvalCtx::default();
     let mut sizes = Vec::new();
@@ -4934,6 +5548,22 @@ concat_channels(a, b, a) | render_texture(name="out")
     capped.iter().all(|&b| b <= cap),
     "byte cap exceeded: {capped:?}"
   );
+}
+
+/// A value bigger than the whole cache is not stored: making room for it would evict the
+/// entries its own key is built from.
+#[test]
+fn test_const_eval_cache_skips_values_larger_than_cap() {
+  let ctx = EvalCtx::default();
+  ctx.const_eval_cache.borrow_mut().max_bytes = 4096;
+  crate::parse_and_eval_program_with_ctx(
+    "a = [1, 2, 3]\nm = icosphere(1, 4)".to_owned(),
+    &ctx,
+    false,
+  )
+  .unwrap();
+  let cache = ctx.const_eval_cache.borrow();
+  assert!(cache.len() > 0 && cache.retained_bytes() <= 4096);
 }
 
 /// Re-running unchanged code — what a gizmo drag or slider does every frame — is all hits and

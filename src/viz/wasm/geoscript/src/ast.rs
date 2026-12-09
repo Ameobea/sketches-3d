@@ -2298,6 +2298,7 @@ fn swizzle_result_ty(field: &str, arity: u8) -> Option<ArgType> {
 /// `EvalCtx::eval_static_field_access` but operates purely on types.
 pub fn infer_static_field_access_ty(lhs_ty: ArgType, field: &str) -> Option<ArgType> {
   match lhs_ty {
+    ArgType::Int | ArgType::Float => swizzle_result_ty(field, 1),
     ArgType::Vec2 => swizzle_result_ty(field, 2),
     ArgType::Vec3 => swizzle_result_ty(field, 3),
     ArgType::Vec4 => swizzle_result_ty(field, 4),

@@ -87,7 +87,7 @@ extern "C" {
   fn now(this: &Performance) -> f64;
 }
 
-fn now_ms() -> f64 {
+pub(crate) fn now_ms() -> f64 {
   #[cfg(target_arch = "wasm32")]
   {
     PERFORMANCE.with(|p| p.now())
@@ -7313,8 +7313,7 @@ mod property_tests {
           }
         }
         8 => {
-          // swizzle out of a wider vec
-          let src_ar = self.rng.random_range(arity.max(2)..=4u8);
+          let src_ar = self.rng.random_range(1..=4u8);
           let chars = ["x", "y", "z", "w"];
           let sw: String = (0..arity)
             .map(|_| chars[self.rng.random_range(0..src_ar as usize)])

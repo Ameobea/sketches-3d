@@ -27,8 +27,12 @@ x: num = 1 + 3.0
 // there are built-in `vec2` and `vec3` types which hold floats:
 v0 = vec2(0, 1)
 v1 = vec3(3) // same as `vec3(3, 3, 3)`
-// they support GLSL-style swizzles
+// they support GLSL-style swizzles, with `0` and `1` as constant components
 v2 = v1.zyx
+v3 = v0.x0y // vec3(0, 0, 1)
+// numbers swizzle too, as a single `x` component
+n = 5
+v4 = n.x0 // vec2(5, 0)
 
 // Functions are defined by creating closures using a similar syntax to Rust.
 // They return the value of their last expression.

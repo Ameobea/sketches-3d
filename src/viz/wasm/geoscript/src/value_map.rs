@@ -1,7 +1,7 @@
 //! Storage behind `Value::Map`. Tiny maps — the common record case — are a flat vec scanned
 //! linearly; past `SMALL_MAX` entries they promote to a persistent HAMT whose O(1) clone makes
 //! copy-then-update builtins (`set_in`, `update_in`, splats) O(log n) instead of O(n).
-use std::{ops::Index, vec};
+use std::{cell::OnceCell, ops::Index, vec};
 
 use fxhash::FxBuildHasher;
 
@@ -16,23 +16,36 @@ thread_local! {
     im_rc::hashmap::HashMapPool::new(4096);
 }
 
+#[derive(Clone, Default)]
+pub struct ValueMap {
+  repr: Repr,
+  /// Whether any value is or holds a callable; reset by every mutation.
+  pub holds_callable: OnceCell<bool>,
+}
+
 #[derive(Clone, Debug)]
-pub enum ValueMap {
+enum Repr {
   Small(Vec<(String, Value)>),
   Big(Big),
 }
 
-impl Default for ValueMap {
+impl Default for Repr {
   fn default() -> Self {
-    ValueMap::Small(Vec::new())
+    Repr::Small(Vec::new())
+  }
+}
+
+impl std::fmt::Debug for ValueMap {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    self.repr.fmt(f)
   }
 }
 
 impl ValueMap {
   pub fn get(&self, key: &str) -> Option<&Value> {
-    match self {
-      ValueMap::Small(v) => v.iter().find(|(k, _)| k == key).map(|(_, val)| val),
-      ValueMap::Big(m) => m.get(key),
+    match &self.repr {
+      Repr::Small(v) => v.iter().find(|(k, _)| k == key).map(|(_, val)| val),
+      Repr::Big(m) => m.get(key),
     }
   }
 
@@ -41,9 +54,9 @@ impl ValueMap {
   }
 
   pub fn len(&self) -> usize {
-    match self {
-      ValueMap::Small(v) => v.len(),
-      ValueMap::Big(m) => m.len(),
+    match &self.repr {
+      Repr::Small(v) => v.len(),
+      Repr::Big(m) => m.len(),
     }
   }
 
@@ -52,8 +65,9 @@ impl ValueMap {
   }
 
   pub fn insert(&mut self, key: String, val: Value) -> Option<Value> {
-    match self {
-      ValueMap::Small(v) => {
+    self.holds_callable.take();
+    match &mut self.repr {
+      Repr::Small(v) => {
         if let Some(slot) = v.iter_mut().find(|(k, _)| *k == key) {
           return Some(std::mem::replace(&mut slot.1, val));
         }
@@ -64,37 +78,43 @@ impl ValueMap {
         let mut big = POOL.with(|pool| Big::with_pool_hasher(pool, FxBuildHasher::default()));
         big.extend(v.drain(..));
         big.insert(key, val);
-        *self = ValueMap::Big(big);
+        self.repr = Repr::Big(big);
         None
       }
-      ValueMap::Big(m) => m.insert(key, val),
+      Repr::Big(m) => m.insert(key, val),
     }
   }
 
   /// Keys must be distinct.
   pub fn from_unique_entries(entries: Vec<(String, Value)>) -> Self {
-    if entries.len() <= SMALL_MAX {
-      return ValueMap::Small(entries);
+    let repr = if entries.len() <= SMALL_MAX {
+      Repr::Small(entries)
+    } else {
+      let mut big = POOL.with(|pool| Big::with_pool_hasher(pool, FxBuildHasher::default()));
+      big.extend(entries);
+      Repr::Big(big)
+    };
+    ValueMap {
+      repr,
+      holds_callable: OnceCell::new(),
     }
-    let mut big = POOL.with(|pool| Big::with_pool_hasher(pool, FxBuildHasher::default()));
-    big.extend(entries);
-    ValueMap::Big(big)
   }
 
   pub fn remove(&mut self, key: &str) -> Option<Value> {
-    match self {
-      ValueMap::Small(v) => v
+    self.holds_callable.take();
+    match &mut self.repr {
+      Repr::Small(v) => v
         .iter()
         .position(|(k, _)| k == key)
         .map(|i| v.swap_remove(i).1),
-      ValueMap::Big(m) => m.remove(key),
+      Repr::Big(m) => m.remove(key),
     }
   }
 
   pub fn iter(&self) -> Iter<'_> {
-    match self {
-      ValueMap::Small(v) => Iter::Small(v.iter()),
-      ValueMap::Big(m) => Iter::Big(m.iter()),
+    match &self.repr {
+      Repr::Small(v) => Iter::Small(v.iter()),
+      Repr::Big(m) => Iter::Big(m.iter()),
     }
   }
 
@@ -159,9 +179,9 @@ impl IntoIterator for ValueMap {
   type IntoIter = IntoIter;
 
   fn into_iter(self) -> IntoIter {
-    match self {
-      ValueMap::Small(v) => IntoIter::Small(v.into_iter()),
-      ValueMap::Big(m) => IntoIter::Big(m.into_iter()),
+    match self.repr {
+      Repr::Small(v) => IntoIter::Small(v.into_iter()),
+      Repr::Big(m) => IntoIter::Big(m.into_iter()),
     }
   }
 }

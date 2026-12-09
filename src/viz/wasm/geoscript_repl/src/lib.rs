@@ -82,7 +82,13 @@ pub struct GeoscriptReplCtx {
   pub last_value: Option<Value>,
   /// Fallback for meshes with no material and no script `set_default_material` in effect.
   pub host_default_material: Option<Rc<Material>>,
+  /// Last run's finalized meshes by source-mesh address, so re-rendering an unchanged (cached)
+  /// mesh skips the weld + normal recompute. Holding the source keeps its address from being
+  /// reused; the `u32` is the sharp-angle bits the finalize ran with.
+  finalized_meshes: FxHashMap<*const mesh::LinkedMesh<()>, FinalizedMesh>,
 }
+
+type FinalizedMesh = (Rc<mesh::LinkedMesh<()>>, u32, Rc<OwnedIndexedMesh>);
 
 impl Default for GeoscriptReplCtx {
   fn default() -> Self {
@@ -95,6 +101,7 @@ impl Default for GeoscriptReplCtx {
       last_root_bindings: None,
       last_value: None,
       host_default_material: None,
+      finalized_meshes: FxHashMap::default(),
     }
   }
 }
@@ -162,12 +169,26 @@ impl GeoscriptReplCtx {
     // Keyed by source-mesh address; `rendered_meshes` keeps every source alive for the loop.
     let mut finalized: FxHashMap<*const mesh::LinkedMesh<()>, (Rc<OwnedIndexedMesh>, u32)> =
       FxHashMap::default();
+    let prev_finalized = std::mem::take(&mut self.finalized_meshes);
     for rendered in &rendered_meshes {
       let mesh_handle = &rendered.mesh;
       let next_id = finalized.len() as u32;
+      let key = Rc::as_ptr(&mesh_handle.mesh);
       let (owned_mesh, geom_id) = finalized
-        .entry(Rc::as_ptr(&mesh_handle.mesh))
-        .or_insert_with(|| (Rc::new(finalize(&mesh_handle.mesh)), next_id))
+        .entry(key)
+        .or_insert_with(|| {
+          let owned = match prev_finalized.get(&key) {
+            Some((_, bits, owned)) if *bits == sharp_angle.to_bits() => Rc::clone(owned),
+            _ => Rc::new(finalize(&mesh_handle.mesh)),
+          };
+          let entry = (
+            Rc::clone(&mesh_handle.mesh),
+            sharp_angle.to_bits(),
+            Rc::clone(&owned),
+          );
+          self.finalized_meshes.insert(key, entry);
+          (owned, next_id)
+        })
         .clone();
       // Every attr stays on the output; the host fetches the listed ones plus whatever the
       // mesh's material declares.
@@ -1888,10 +1909,10 @@ mod tests {
     assert_eq!(first, second);
   }
 
-  /// An rng-drawing callback must NOT be pre-collected: draws stay at consumption time and
-  /// each run recomputes (and redraws), exactly as before.
+  /// `render_texture_stack` consumes its seq whole and draws nothing itself, so an rng-drawing
+  /// seq is collected where it would have drawn and a rerun replays it.
   #[test]
-  fn rng_lazy_seq_into_render_stack_stays_lazy() {
+  fn rng_lazy_seq_into_render_stack_replays_from_cache() {
     let src = "n = 8\nf0 = texture(n, n, |uv| fbm(pos=uv))\nlayers = 0..3 -> |i| f0 * \
                randf()\nlayers | render_texture_stack(name=\"s\")";
     let mut ctx = GeoscriptReplCtx::default();
@@ -1899,10 +1920,7 @@ mod tests {
     let first = eval_rendered_pixel_ptrs(p, src);
     let second = eval_rendered_pixel_ptrs(p, src);
     assert_eq!(first.len(), 3);
-    assert_ne!(
-      first, second,
-      "rng seq must stay lazy and recompute per run"
-    );
+    assert_eq!(first, second);
   }
 
   #[test]
