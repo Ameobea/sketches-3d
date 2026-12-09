@@ -324,7 +324,7 @@ pub(crate) fn transfer_corner_attrs(
 
   let mut mesh = LinkedMesh::from_indexed_vertices(&positions, &indices, None, None);
   for (c, (name, ch)) in channels.into_iter().enumerate() {
-    let mut dst = ch.empty_like();
+    let mut dst = ch.empty_like().with_capacity(values.len());
     for (i, value) in values.iter().enumerate() {
       if let Some(v) = value[c] {
         dst.set(vkey(i as u32 + 1, 1), v);

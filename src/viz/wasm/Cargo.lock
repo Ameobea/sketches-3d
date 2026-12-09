@@ -668,6 +668,7 @@ dependencies = [
  "console_error_panic_hook",
  "fxhash",
  "geoscript",
+ "js-sys",
  "log",
  "mesh",
  "nanoserde",

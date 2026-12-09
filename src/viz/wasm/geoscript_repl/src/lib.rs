@@ -12,6 +12,7 @@ use geoscript::{
   ErrorStack, EvalCtx, GizmoKind, InjectedTextureParams, Mat4, Program, Scope, Sym, TextureFilter,
   TextureFormat, TextureHandle, TextureWrap, Value,
 };
+use js_sys::{Float32Array, Uint32Array, Uint8Array};
 use mesh::attrs;
 use mesh::{
   linked_mesh::{mesh_flags, Vec3},
@@ -142,8 +143,7 @@ impl GeoscriptReplCtx {
       .geo_ctx
       .read_sharp_angle_threshold_degrees()
       .to_radians();
-    let finalize = |src: &mesh::LinkedMesh<()>| {
-      let mut mesh = src.clone();
+    let finalize = |mut mesh: mesh::LinkedMesh<()>| {
       let complete_normals = (!mesh.shading_normals.is_empty()
         && mesh.shading_normals.len() == mesh.vertices.len())
         || complete_partial_normals(&mut mesh, sharp_angle);
@@ -157,7 +157,7 @@ impl GeoscriptReplCtx {
       }
       if !complete_normals {
         mesh.mark_edge_sharpness(sharp_angle);
-        // `mesh` is a throwaway clone, so the consuming finalize's inconsistent topology never
+        // `mesh` is finalize's own, so the consuming finalize's inconsistent topology never
         // escapes.
         mesh.separate_normals_and_finalize(true, false, false)
       } else {
@@ -166,30 +166,50 @@ impl GeoscriptReplCtx {
     };
 
     let rendered_meshes = std::mem::take(&mut *self.geo_ctx.rendered_meshes.inner.borrow_mut());
-    // Keyed by source-mesh address; `rendered_meshes` keeps every source alive for the loop.
+    // Keyed by source-mesh address. A source consumed in place had no other holder, so its freed
+    // address can't come back as a later entry's still-live source.
     let mut finalized: FxHashMap<*const mesh::LinkedMesh<()>, (Rc<OwnedIndexedMesh>, u32)> =
       FxHashMap::default();
     let prev_finalized = std::mem::take(&mut self.finalized_meshes);
-    for rendered in &rendered_meshes {
-      let mesh_handle = &rendered.mesh;
+    let bits = sharp_angle.to_bits();
+    for rendered in rendered_meshes {
+      let handle = rendered.mesh;
+      let transform = handle.transform;
+      let mesh_material = handle.material.clone();
+      let key = Rc::as_ptr(&handle.mesh);
       let next_id = finalized.len() as u32;
-      let key = Rc::as_ptr(&mesh_handle.mesh);
-      let (owned_mesh, geom_id) = finalized
-        .entry(key)
-        .or_insert_with(|| {
-          let owned = match prev_finalized.get(&key) {
-            Some((_, bits, owned)) if *bits == sharp_angle.to_bits() => Rc::clone(owned),
-            _ => Rc::new(finalize(&mesh_handle.mesh)),
+      let (owned_mesh, geom_id) = match finalized.get(&key) {
+        Some(hit) => hit.clone(),
+        None => {
+          let reused = match prev_finalized.get(&key) {
+            Some((_, b, owned)) if *b == bits => Some(Rc::clone(owned)),
+            _ => None,
           };
-          let entry = (
-            Rc::clone(&mesh_handle.mesh),
-            sharp_angle.to_bits(),
-            Rc::clone(&owned),
-          );
-          self.finalized_meshes.insert(key, entry);
+          let owned = match reused {
+            Some(owned) => {
+              let entry = (Rc::clone(&handle.mesh), bits, Rc::clone(&owned));
+              self.finalized_meshes.insert(key, entry);
+              owned
+            }
+            None => match Rc::try_unwrap(handle)
+              .map_or_else(|h| Err(Rc::clone(&h.mesh)), |h| Rc::try_unwrap(h.mesh))
+            {
+              // Sole holder: nothing can re-render this source next run, so it's finalized in
+              // place rather than cloned and kept.
+              Ok(mesh) => Rc::new(finalize(mesh)),
+              Err(src) => {
+                let owned = Rc::new(finalize((*src).clone()));
+                self
+                  .finalized_meshes
+                  .insert(key, (src, bits, Rc::clone(&owned)));
+                owned
+              }
+            },
+          };
+          finalized.insert(key, (Rc::clone(&owned), next_id));
           (owned, next_id)
-        })
-        .clone();
+        }
+      };
       // Every attr stays on the output; the host fetches the listed ones plus whatever the
       // mesh's material declares.
       let listed_attrs = owned_mesh
@@ -203,10 +223,9 @@ impl GeoscriptReplCtx {
       self.output_meshes.push(OutputMesh {
         mesh: owned_mesh,
         geom_id,
-        transform: mesh_handle.transform,
+        transform,
         listed_attrs,
-        material: mesh_handle
-          .material
+        material: mesh_material
           .as_ref()
           .or(rendered.default_material.as_ref())
           .or(self.host_default_material.as_ref())
@@ -219,7 +238,7 @@ impl GeoscriptReplCtx {
             }
             mat.id().into_owned()
           }),
-        source_module: rendered.source_module.clone(),
+        source_module: rendered.source_module,
         mesh_id: rendered.mesh_id,
       });
     }
@@ -532,6 +551,11 @@ pub fn geoscript_repl_reset(ctx: *mut GeoscriptReplCtx) {
   ctx.geo_ctx.globals = Scope::default_globals(&ctx.geo_ctx.interned_symbols);
   *ctx.geo_ctx.ambient_scope.borrow_mut() = None;
   ctx.geo_ctx.clear_tab_ambient_scopes();
+  // With last run's bindings gone, a source nothing else holds (no cache entry) would only be
+  // pinned here through the coming run, and could never be re-rendered at the same address.
+  ctx
+    .finalized_meshes
+    .retain(|_, (src, ..)| Rc::strong_count(src) > 1);
 
   ctx.geo_ctx.tex_vectorize.reset_per_run();
   ctx.geo_ctx.clear_atlas_cache();
@@ -799,46 +823,42 @@ pub fn geoscript_repl_get_rendered_mesh_geom_id(
 pub fn geoscript_repl_get_rendered_mesh_vertices(
   ctx: *const GeoscriptReplCtx,
   mesh_ix: usize,
-) -> Vec<f32> {
+) -> Float32Array {
   let ctx = unsafe { &*ctx };
-  let mesh = &ctx.output_meshes[mesh_ix];
-  mesh.mesh.vertices.clone()
+  Float32Array::from(&ctx.output_meshes[mesh_ix].mesh.vertices[..])
 }
 
 #[wasm_bindgen]
 pub fn geoscript_repl_get_rendered_mesh_indices(
   ctx: *const GeoscriptReplCtx,
   mesh_ix: usize,
-) -> Vec<usize> {
+) -> Uint32Array {
   let ctx = unsafe { &*ctx };
-  let mesh = &ctx.output_meshes[mesh_ix];
-  mesh.mesh.indices.clone()
+  let indices = &ctx.output_meshes[mesh_ix].mesh.indices;
+  // usize is u32 on wasm32
+  Uint32Array::from(unsafe {
+    std::slice::from_raw_parts(indices.as_ptr() as *const u32, indices.len())
+  })
 }
 
 #[wasm_bindgen]
 pub fn geoscript_repl_get_rendered_mesh_normals(
   ctx: *const GeoscriptReplCtx,
   mesh_ix: usize,
-) -> Option<Vec<f32>> {
+) -> Option<Float32Array> {
   let ctx = unsafe { &*ctx };
-  let mesh = &ctx.output_meshes[mesh_ix];
-  mesh
-    .mesh
-    .shading_normals
-    .as_ref()
-    .map(|normals| normals.clone())
+  let normals = ctx.output_meshes[mesh_ix].mesh.shading_normals.as_ref();
+  normals.map(|n| Float32Array::from(&n[..]))
 }
 
 #[wasm_bindgen]
 pub fn geoscript_repl_get_rendered_mesh_uvs(
   ctx: *const GeoscriptReplCtx,
   mesh_ix: usize,
-) -> Option<Vec<f32>> {
+) -> Option<Float32Array> {
   let ctx = unsafe { &*ctx };
-  ctx.output_meshes[mesh_ix]
-    .mesh
-    .attr(attrs::UV)
-    .map(|a| a.data.clone())
+  let uvs = ctx.output_meshes[mesh_ix].mesh.attr(attrs::UV);
+  uvs.map(|a| Float32Array::from(&a.data[..]))
 }
 
 #[wasm_bindgen]
@@ -885,9 +905,9 @@ pub fn geoscript_repl_get_rendered_mesh_attr_data(
   ctx: *const GeoscriptReplCtx,
   mesh_ix: usize,
   attr_ix: usize,
-) -> Vec<f32> {
+) -> Float32Array {
   let ctx = unsafe { &*ctx };
-  ctx.output_meshes[mesh_ix].mesh.attrs[attr_ix].data.clone()
+  Float32Array::from(&ctx.output_meshes[mesh_ix].mesh.attrs[attr_ix].data[..])
 }
 
 #[wasm_bindgen]
@@ -943,17 +963,13 @@ pub fn geoscript_get_rendered_path_count(ctx: *const GeoscriptReplCtx) -> usize 
 }
 
 #[wasm_bindgen]
-pub fn geoscript_get_rendered_path(ctx: *const GeoscriptReplCtx, path_ix: usize) -> Vec<f32> {
+pub fn geoscript_get_rendered_path(ctx: *const GeoscriptReplCtx, path_ix: usize) -> Float32Array {
   let ctx = unsafe { &*ctx };
-  let path = {
-    ctx.geo_ctx.rendered_paths.inner.borrow()[path_ix]
-      .points
-      .clone()
-  };
-  let raw_path: Vec<f32> =
-    unsafe { std::slice::from_raw_parts(path.as_ptr() as *const f32, path.len() * 3).to_vec() };
-  std::mem::forget(path);
-  raw_path
+  let paths = ctx.geo_ctx.rendered_paths.inner.borrow();
+  let points = &paths[path_ix].points;
+  Float32Array::from(unsafe {
+    std::slice::from_raw_parts(points.as_ptr() as *const f32, points.len() * 3)
+  })
 }
 
 #[wasm_bindgen]
@@ -1036,6 +1052,34 @@ pub fn geoscript_get_rendered_texture_layers(ctx: *const GeoscriptReplCtx, tex_i
 /// All slices concatenated in layer order; len = width*height*channels*layers.
 /// Borrows a texture's channel planes as slices (materializing a view if needed) for the
 /// encoders, which all read SoA directly rather than through an interleaved staging copy.
+fn texels(slices: &[Rc<TextureHandle>]) -> u32 {
+  (slices[0].width * slices[0].height * slices.len()) as u32
+}
+
+/// Encodes every slice through a bounded scratch buffer handed to `emit` with its output offset,
+/// so the wasm heap never holds a whole encoded texture alongside its planes.
+fn encode_chunked<T: Copy + Default>(
+  slices: &[Rc<TextureHandle>],
+  per_texel: usize,
+  encode: impl Fn(&[&[f32]], &mut [T]),
+  emit: impl Fn(u32, &[T]),
+) {
+  const CHUNK_TEXELS: usize = 1 << 16;
+  let layer = slices[0].width * slices[0].height;
+  let mut buf = vec![T::default(); CHUNK_TEXELS.min(layer) * per_texel];
+  for (i, slice) in slices.iter().enumerate() {
+    with_planes(slice, |planes| {
+      for t0 in (0..layer).step_by(CHUNK_TEXELS) {
+        let t1 = (t0 + CHUNK_TEXELS).min(layer);
+        let part: Vec<&[f32]> = planes.iter().map(|p| &p[t0..t1]).collect();
+        let dst = &mut buf[..(t1 - t0) * per_texel];
+        encode(&part, dst);
+        emit(((i * layer + t0) * per_texel) as u32, dst);
+      }
+    });
+  }
+}
+
 fn with_planes<R>(tex: &TextureHandle, f: impl FnOnce(&[&[f32]]) -> R) -> R {
   let planes = tex.as_planes();
   let refs: Vec<&[f32]> = planes.iter().map(|p| p.as_slice()).collect();
@@ -1059,17 +1103,17 @@ fn texture_slices(ctx: &GeoscriptReplCtx, tex_ix: usize) -> Vec<Rc<TextureHandle
 pub fn geoscript_get_rendered_texture_pixels(
   ctx: *const GeoscriptReplCtx,
   tex_ix: usize,
-) -> Vec<f32> {
+) -> Float32Array {
   let ctx = unsafe { &*ctx };
   let slices = texture_slices(ctx, tex_ix);
-  let tex = &slices[0];
-  let layer_len = tex.width * tex.height * tex.channels;
-  let mut out = vec![0f32; layer_len * slices.len()];
-  for (i, slice) in slices.iter().enumerate() {
-    with_planes(slice, |planes| {
-      geoscript::texture_encode::interleave(planes, &mut out[i * layer_len..(i + 1) * layer_len])
-    });
-  }
+  let channels = slices[0].channels;
+  let out = Float32Array::new_with_length(texels(&slices) * channels as u32);
+  encode_chunked(
+    &slices,
+    channels,
+    |planes, dst| geoscript::texture_encode::interleave(planes, dst),
+    |at, chunk: &[f32]| out.subarray(at, at + chunk.len() as u32).copy_from(chunk),
+  );
   out
 }
 
@@ -1091,20 +1135,16 @@ pub fn geoscript_get_rendered_texture_stats(
 pub fn geoscript_get_rendered_texture_pixels_rgba(
   ctx: *const GeoscriptReplCtx,
   tex_ix: usize,
-) -> Vec<f32> {
+) -> Float32Array {
   let ctx = unsafe { &*ctx };
   let slices = texture_slices(ctx, tex_ix);
-  let tex = &slices[0];
-  let layer_len = tex.width * tex.height * 4;
-  let mut out = vec![0f32; layer_len * slices.len()];
-  for (i, slice) in slices.iter().enumerate() {
-    with_planes(slice, |planes| {
-      geoscript::texture_encode::expand_rgba_f32(
-        planes,
-        &mut out[i * layer_len..(i + 1) * layer_len],
-      )
-    });
-  }
+  let out = Float32Array::new_with_length(texels(&slices) * 4);
+  encode_chunked(
+    &slices,
+    4,
+    geoscript::texture_encode::expand_rgba_f32,
+    |at, chunk: &[f32]| out.subarray(at, at + chunk.len() as u32).copy_from(chunk),
+  );
   out
 }
 
@@ -1115,28 +1155,23 @@ pub fn geoscript_get_rendered_texture_pixels_rgba(
 pub fn geoscript_encode_rendered_texture_pixels(
   ctx: *const GeoscriptReplCtx,
   tex_ix: usize,
-) -> Vec<u8> {
+) -> Uint8Array {
   let ctx = unsafe { &*ctx };
   let slices = texture_slices(ctx, tex_ix);
-  let tex = &slices[0];
-  let format = tex.format.unwrap_or(TextureFormat::Rgba8);
+  let format = slices[0].format.unwrap_or(TextureFormat::Rgba8);
   let bpp = match format {
     TextureFormat::Rgba8 => 4,
     TextureFormat::R8 => 1,
     TextureFormat::Rg8 => 2,
-    _ => return Vec::new(),
+    _ => return Uint8Array::new_with_length(0),
   };
-  let layer_len = tex.width * tex.height * bpp;
-  let mut out = vec![0u8; layer_len * slices.len()];
-  for (i, slice) in slices.iter().enumerate() {
-    with_planes(slice, |planes| {
-      geoscript::texture_encode::encode_unorm8(
-        planes,
-        format,
-        &mut out[i * layer_len..(i + 1) * layer_len],
-      )
-    });
-  }
+  let out = Uint8Array::new_with_length(texels(&slices) * bpp as u32);
+  encode_chunked(
+    &slices,
+    bpp,
+    |planes, dst| geoscript::texture_encode::encode_unorm8(planes, format, dst),
+    |at, chunk: &[u8]| out.subarray(at, at + chunk.len() as u32).copy_from(chunk),
+  );
   out
 }
 
@@ -1585,6 +1620,32 @@ mod tests {
     });
     ctx.convert_rendered_meshes();
     ctx.output_meshes[0].mesh.vertices.len() / 3
+  }
+
+  #[test]
+  fn finalize_consumes_sole_sources_and_keeps_shared_ones_for_reuse() {
+    let p: *mut GeoscriptReplCtx = Box::into_raw(Box::default());
+    let ctx = unsafe { &mut *p };
+    let run = |src: &str| {
+      geoscript_repl_reset(p);
+      geoscript_repl_parse_program(p, src.to_owned(), None);
+      geoscript_repl_eval(p, None);
+      unsafe { &*p }.last_result.as_ref().unwrap();
+    };
+    let src = "box(1) | render\n0..3 | for_each(|i| icosphere(1 + i, 2) | render)";
+    run(src);
+    assert_eq!(ctx.output_meshes.len(), 4);
+    // the folded box lives in the const-eval cache; the loop's meshes are unique temporaries
+    assert_eq!(ctx.finalized_meshes.len(), 1);
+    let cached = Rc::clone(&ctx.output_meshes[0].mesh);
+
+    run(src);
+    assert!(Rc::ptr_eq(&ctx.output_meshes[0].mesh, &cached));
+
+    geoscript_repl_clear_const_eval_cache(p);
+    geoscript_repl_reset(p);
+    assert!(ctx.finalized_meshes.is_empty());
+    drop(unsafe { Box::from_raw(p) });
   }
 
   #[test]

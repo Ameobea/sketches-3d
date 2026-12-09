@@ -12,6 +12,7 @@ verify_types = ["geoscript/verify_types"]
 
 [dependencies]
 wasm-bindgen = "=0.2.128"
+js-sys = "0.3"
 console_error_panic_hook = "0.1"
 wasm-logger = "0.2"
 log = { version = "0.4", features = [] }

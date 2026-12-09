@@ -127,8 +127,29 @@ export const unwrap_uvs = (
   }
 };
 
-export const uv_unwrap_get_verts = (): Float32Array => lastVerts;
-export const uv_unwrap_get_indices = (): Uint32Array => lastIndices;
-export const uv_unwrap_get_uvs = (): Float32Array => lastUvs;
-export const uv_unwrap_get_tangents = (): Float32Array => lastTangents;
-export const uv_unwrap_get_src = (): Uint32Array => lastSrc;
+// Each output is read once, so it's released as it's handed over.
+export const uv_unwrap_get_verts = (): Float32Array => {
+  const out = lastVerts;
+  lastVerts = new Float32Array(0);
+  return out;
+};
+export const uv_unwrap_get_indices = (): Uint32Array => {
+  const out = lastIndices;
+  lastIndices = new Uint32Array(0);
+  return out;
+};
+export const uv_unwrap_get_uvs = (): Float32Array => {
+  const out = lastUvs;
+  lastUvs = new Float32Array(0);
+  return out;
+};
+export const uv_unwrap_get_tangents = (): Float32Array => {
+  const out = lastTangents;
+  lastTangents = new Float32Array(0);
+  return out;
+};
+export const uv_unwrap_get_src = (): Uint32Array => {
+  const out = lastSrc;
+  lastSrc = new Uint32Array(0);
+  return out;
+};

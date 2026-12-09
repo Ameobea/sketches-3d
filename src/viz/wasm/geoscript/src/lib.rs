@@ -58,7 +58,7 @@ use crate::{
 
 /// Only meaningful on wasm; see the module docs. Consumers that produce a wasm cdylib declare
 /// `#[global_allocator]` with it.
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 pub mod aligned_alloc;
 pub mod ast;
 pub mod tex_mem;
@@ -755,10 +755,14 @@ impl MeshHandle {
   }
 
   fn new_with(
-    mesh: Rc<LinkedMesh<()>>,
+    mut mesh: Rc<LinkedMesh<()>>,
     transform: Matrix4<f32>,
     material: Option<Rc<Material>>,
   ) -> Self {
+    // A freshly built mesh may carry arena growth slack that would otherwise be retained with it.
+    if let Some(m) = Rc::get_mut(&mut mesh) {
+      m.shrink_to_fit();
+    }
     Self {
       mesh,
       transform,
@@ -1522,7 +1526,10 @@ pub(crate) struct ConstEvalCacheHit {
 pub struct ConstEvalCacheEntry {
   pub value: Value,
   rng_end_state: Option<Pcg32>,
-  last_access: u64,
+  /// What a miss would cost to recompute, given that the entries it reads from still hit.
+  cost_ms: f32,
+  /// `inflation` as of the last access; see [`ConstEvalCache::victim`].
+  credit: f64,
   /// Root refs this entry holds in `retained`, released when it is evicted.
   retained_ids: Vec<usize>,
   /// Inputs whose addresses this entry's key names (see [`EvalCtx::memoize_control_builtin`]),
@@ -1534,10 +1541,11 @@ pub struct ConstEvalCacheEntry {
 
 pub struct ConstEvalCache {
   entries: FxHashMap<u128, ConstEvalCacheEntry>,
-  access_tick: u64,
-  /// Lazily-invalidated LRU order: a key's live position is its last occurrence, matched by
-  /// stamp. Compacted once stale duplicates outnumber the entries.
-  access_queue: VecDeque<(u128, u64)>,
+  /// Priority of the last victim; it ages every entry not accessed since.
+  inflation: f64,
+  /// Entries naming each address in their keys. A value pinned here is an input to some other
+  /// entry, which would miss once it's rebuilt at a new address.
+  pinned: FxHashMap<usize, u32>,
   retained: retained_size::Retained,
   retained_bytes: usize,
   max_entries: usize,
@@ -1546,7 +1554,15 @@ pub struct ConstEvalCache {
 
 impl tex_mem::Evict for RefCell<ConstEvalCache> {
   fn evict_one(&self) -> bool {
-    self.try_borrow_mut().is_ok_and(|mut c| c.evict_lru())
+    self
+      .try_borrow_mut()
+      .is_ok_and(|mut c| match c.victim(None) {
+        Some(key) => {
+          c.evict(key);
+          true
+        }
+        None => false,
+      })
   }
 }
 
@@ -1554,8 +1570,8 @@ impl Default for ConstEvalCache {
   fn default() -> Self {
     Self {
       entries: FxHashMap::default(),
-      access_tick: 0,
-      access_queue: VecDeque::new(),
+      inflation: 0.,
+      pinned: FxHashMap::default(),
       retained: FxHashMap::default(),
       retained_bytes: 0,
       max_entries: CONST_EVAL_CACHE_MAX_ENTRIES,
@@ -1585,14 +1601,9 @@ impl ConstEvalCache {
 
   pub fn clear(&mut self) {
     self.entries.clear();
-    self.access_queue.clear();
+    self.pinned.clear();
     self.retained.clear();
     self.retained_bytes = 0;
-  }
-
-  fn tick(&mut self) -> u64 {
-    self.access_tick = self.access_tick.wrapping_add(1);
-    self.access_tick
   }
 
   fn charge(&mut self, value: &Value) -> Vec<usize> {
@@ -1607,46 +1618,66 @@ impl ConstEvalCache {
 
   fn evict(&mut self, key: u128) {
     if let Some(entry) = self.entries.remove(&key) {
-      let ids = entry.retained_ids;
-      self.release(&ids);
+      self.unpin(&entry);
+      self.release(&entry.retained_ids);
     }
   }
 
-  fn evict_lru(&mut self) -> bool {
-    while let Some((key, stamp)) = self.access_queue.pop_front() {
-      if self.entries.get(&key).map(|e| e.last_access) == Some(stamp) {
-        self.evict(key);
-        return true;
+  fn pin_addrs(entry: &ConstEvalCacheEntry) -> impl Iterator<Item = usize> + '_ {
+    let own = cache_addr(&entry.value);
+    entry
+      ._pins
+      .iter()
+      .filter_map(cache_addr)
+      .filter(move |&a| Some(a) != own)
+  }
+
+  fn unpin(&mut self, entry: &ConstEvalCacheEntry) {
+    for addr in Self::pin_addrs(entry) {
+      if let Some(n) = self.pinned.get_mut(&addr) {
+        *n -= 1;
+        if *n == 0 {
+          self.pinned.remove(&addr);
+        }
       }
     }
-    false
   }
 
-  /// Both paths push a stamp, and a run that only hits never inserts — so pruning has to
-  /// happen on lookup too, or the queue outgrows the cache it orders. Amortized: the
-  /// threshold scales with the live entry count.
-  fn maybe_compact(&mut self) {
-    if self.access_queue.len() <= 2 * self.entries.len() + 64 {
-      return;
+  /// GreedyDual-Size (Cao & Irani, 1997): the entry with the least recompute time per byte its
+  /// eviction would free goes first, offset by `inflation` as of its last access so entries
+  /// left untouched while others were evicted lose their standing. Only entries no other
+  /// entry's key depends on are candidates: evicting an input frees nothing while its
+  /// dependents pin it, and makes them all miss.
+  fn victim(&mut self, spare: Option<u128>) -> Option<u128> {
+    let mut best: Option<((bool, bool, f64), u128)> = None;
+    for (&key, e) in &self.entries {
+      if Some(key) == spare {
+        continue;
+      }
+      let leaf = cache_addr(&e.value).is_none_or(|a| !self.pinned.contains_key(&a));
+      let freed = retained_size::releasable(&self.retained, &e.retained_ids);
+      let score = e.credit + e.cost_ms as f64 * (1 << 20) as f64 / freed.max(1) as f64;
+      // Leaves that free something first; any leaf, then anything, only as fallbacks.
+      let rank = (!leaf, freed == 0, score);
+      if best.as_ref().is_none_or(|(b, _)| rank < *b) {
+        best = Some((rank, key));
+      }
     }
-    let entries = &self.entries;
-    self
-      .access_queue
-      .retain(|(key, stamp)| entries.get(key).map(|e| e.last_access) == Some(*stamp));
+    let ((not_leaf, frees_nothing, score), key) = best?;
+    if !not_leaf && !frees_nothing {
+      self.inflation = self.inflation.max(score);
+    }
+    Some(key)
   }
 
   pub(crate) fn get(&mut self, key: u128) -> Option<ConstEvalCacheHit> {
-    let stamp = self.tick();
     let entry = self.entries.get_mut(&key)?;
-    entry.last_access = stamp;
-    let hit = ConstEvalCacheHit {
+    entry.credit = self.inflation;
+    Some(ConstEvalCacheHit {
       value: entry.value.clone(),
       rng_end_state: entry.rng_end_state.clone(),
       prints: entry.prints.clone(),
-    };
-    self.access_queue.push_back((key, stamp));
-    self.maybe_compact();
-    Some(hit)
+    })
   }
 
   pub(crate) fn insert(
@@ -1656,12 +1687,12 @@ impl ConstEvalCache {
     rng_end_state: Option<Pcg32>,
     pins: Vec<Value>,
     prints: Vec<String>,
+    cost_ms: f32,
   ) {
     if self.max_entries == 0 {
       return;
     }
 
-    let stamp = self.tick();
     let before = self.retained_bytes;
     let mut retained_ids = self.charge(&value);
     for pin in &pins {
@@ -1673,49 +1704,43 @@ impl ConstEvalCache {
       self.release(&retained_ids);
       return;
     }
-    match self.entries.get_mut(&key) {
-      Some(entry) => {
-        let stale = std::mem::replace(&mut entry.retained_ids, retained_ids);
-        entry.value = value;
-        entry.rng_end_state = rng_end_state;
-        entry.last_access = stamp;
-        entry._pins = pins;
-        entry.prints = prints;
-        self.release(&stale);
-      }
-      None => {
-        self.entries.insert(
-          key,
-          ConstEvalCacheEntry {
-            value,
-            rng_end_state,
-            last_access: stamp,
-            retained_ids,
-            _pins: pins,
-            prints,
-          },
-        );
-      }
+    let entry = ConstEvalCacheEntry {
+      value,
+      rng_end_state,
+      cost_ms,
+      credit: self.inflation,
+      retained_ids,
+      _pins: pins,
+      prints,
+    };
+    for addr in Self::pin_addrs(&entry) {
+      *self.pinned.entry(addr).or_default() += 1;
     }
-    self.access_queue.push_back((key, stamp));
-    self.maybe_compact();
+    if let Some(stale) = self.entries.insert(key, entry) {
+      self.unpin(&stale);
+      self.release(&stale.retained_ids);
+    }
 
-    // Evicts LRU-first until both caps hold, sparing only the entry just inserted.
     while self.entries.len() > 1
       && (self.entries.len() > self.max_entries || self.retained_bytes > self.max_bytes)
     {
-      let Some((old_key, stamp)) = self.access_queue.pop_front() else {
+      let Some(victim) = self.victim(Some(key)) else {
         break;
       };
-      if self.entries.get(&old_key).map(|e| e.last_access) != Some(stamp) {
-        continue;
-      }
-      if old_key == key {
-        self.access_queue.push_back((old_key, stamp));
-        continue;
-      }
-      self.evict(old_key);
+      self.evict(victim);
     }
+  }
+}
+
+/// Address an entry's key would name this value by, for values hashed by identity.
+fn cache_addr(value: &Value) -> Option<usize> {
+  match value {
+    Value::Mesh(m) => Some(Rc::as_ptr(m) as usize),
+    Value::Texture(t) => Some(Rc::as_ptr(t) as usize),
+    Value::Sequence(s) => Some(Rc::as_ptr(s) as *const () as usize),
+    Value::Map(m) => Some(Rc::as_ptr(m) as usize),
+    Value::Path(p) => Some(Rc::as_ptr(p) as usize),
+    _ => None,
   }
 }
 
@@ -2930,6 +2955,9 @@ pub struct EvalCtx {
   pub const_eval_cache: Rc<RefCell<ConstEvalCache>>,
   /// Runtime-memo entries this run may still store; refilled by `clear_run_outputs`.
   runtime_memo_budget: Cell<u32>,
+  /// Running total of compute time charged to cache entries, so an entry's cost can exclude
+  /// that of entries stored while it was being computed.
+  cache_charged_ms: Cell<f64>,
   /// `get_default_globals` as interned symbols, for type lookups that miss every scope.
   pub(crate) default_global_types: std::cell::OnceCell<Vec<(Sym, ArgType)>>,
   pub(crate) type_scope: RefCell<ast::TypeScope>,
@@ -3039,6 +3067,7 @@ impl Default for EvalCtx {
       threshold_directive_module: RefCell::new(None),
       const_eval_cache: Default::default(),
       runtime_memo_budget: Cell::new(RUNTIME_MEMO_MAX_PER_RUN),
+      cache_charged_ms: Cell::new(0.),
       default_global_types: std::cell::OnceCell::new(),
       type_scope: RefCell::default(),
       scratch_args: Box::new(RefCell::new(ArrayVec::new())),
@@ -4139,7 +4168,7 @@ impl EvalCtx {
         {
           return Ok(hit);
         }
-        let start = memo.as_ref().map(|_| tex_vectorize::now_ms());
+        let start = memo.as_ref().and_then(|lookup| lookup.started_ms());
         let out = self.invoke_builtin(
           callable,
           *fn_entry_ix,
@@ -4484,12 +4513,25 @@ impl EvalCtx {
       .retain(|n| exports.contains_key(n));
   }
 
+  /// Read on cache misses only, so a warm run never touches the clock.
+  pub(crate) fn cache_cost_clock(&self) -> (f64, f64) {
+    (tex_vectorize::now_ms(), self.cache_charged_ms.get())
+  }
+
+  /// Time since `start` not already charged to an entry stored in the meantime.
+  pub(crate) fn cache_cost_since(&self, (t0, charged0): (f64, f64)) -> f32 {
+    let charged = self.cache_charged_ms.get();
+    let own = (tex_vectorize::now_ms() - t0 - (charged - charged0)).max(0.);
+    self.cache_charged_ms.set(charged + own);
+    own as f32
+  }
+
   /// Memoizes deterministic, expensive work inside a builtin that can't const-fold because it
   /// also registers an editor control.  `input` hashes by address, like the const-eval cache's
   /// own mesh/texture keys, and the entry pins it so a freed allocation can't be recycled under
   /// a still-live key.  The caller must hash every other input the work depends on via `params`,
   /// and must keep the control registration itself outside — only the compute is skipped on a
-  /// hit.  Entries live in the const-eval cache, so they share its LRU, byte cap and clearing.
+  /// hit.  Entries live in the const-eval cache, so they share its eviction, byte cap and clearing.
   pub(crate) fn memoize_control_builtin(
     &self,
     domain: &'static str,
@@ -4515,6 +4557,7 @@ impl EvalCtx {
     if let Some(hit) = self.const_eval_cache.borrow_mut().get(key) {
       return Ok(hit.value);
     }
+    let start = self.cache_cost_clock();
     let value = compute()?;
     // An input the cache doesn't already hold is rebuilt from scratch next run, at a new
     // address — the entry could never hit, and would only push out ones that can.
@@ -4525,6 +4568,7 @@ impl EvalCtx {
         None,
         vec![input.clone()],
         Vec::new(),
+        self.cache_cost_since(start),
       );
     }
     Ok(value)

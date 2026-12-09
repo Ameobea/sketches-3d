@@ -52,17 +52,25 @@ export const drop_mesh_handle = (handle: number) => {
 
 const HEADER_WORDS = 6;
 
-// Layout is documented on the Rust side: `mesh_boolean.rs::decode_manifold_output`.
+/** Registers `manifold` under a new handle unless `existingHandle` is given; on a throw it's left
+ *  unregistered and still the caller's to free. */
 const encodeManifoldMesh = (manifold: Manifold, handleOnly: boolean, existingHandle?: number) => {
   const handle = existingHandle ?? getNewHandle();
-  if (existingHandle === undefined) MeshHandles.set(handle, manifold);
-
-  if (handleOnly) {
-    const u32View = new Uint32Array(HEADER_WORDS);
-    u32View[2] = handle;
-    return new Uint8Array(u32View.buffer);
+  const encoded = handleOnly ? encodeHandle(handle) : encodeMesh(manifold, handle);
+  if (existingHandle === undefined) {
+    MeshHandles.set(handle, manifold);
   }
+  return encoded;
+};
 
+const encodeHandle = (handle: number) => {
+  const u32View = new Uint32Array(HEADER_WORDS);
+  u32View[2] = handle;
+  return new Uint8Array(u32View.buffer);
+};
+
+// Layout is documented on the Rust side: `mesh_boolean.rs::decode_manifold_output`.
+const encodeMesh = (manifold: Manifold, handle: number) => {
   const outMesh = manifold.getMesh();
   const { numProp, vertProperties, triVerts, runIndex, runTransform, runOriginalID } = outMesh;
   const { mergeFromVert, mergeToVert } = outMesh;
@@ -157,13 +165,11 @@ const widenProps = (m: Manifold, laneMap: Int32Array, fill: Float32Array, numPro
   const lanes = numProp - 3;
   const identity = m.numProp() === lanes && laneMap.every((src, k) => src === k);
   if (identity) return m;
-  const widened = m.setProperties(lanes, (newProp, _pos, oldProp) => {
+  return m.setProperties(lanes, (newProp, _pos, oldProp) => {
     for (let k = 0; k < lanes; k += 1) {
       newProp[k] = laneMap[k] < 0 ? fill[k] : oldProp[laneMap[k]];
     }
   });
-  m.delete();
-  return widened;
 };
 
 export const apply_boolean = (
@@ -185,38 +191,51 @@ export const apply_boolean = (
 
   const { Manifold } = ManifoldWasm;
 
-  const a0 = MeshHandles.get(aHandle)?.transform([...aTransform] as Mat4);
-  if (!a0) {
-    throw new Error(`No mesh found for handle ${aHandle}`);
-  }
-  const b0 = MeshHandles.get(bHandle)?.transform([...bTransform] as Mat4);
-  if (!b0) {
-    throw new Error(`No mesh found for handle ${bHandle}`);
-  }
-  const a = widenProps(a0, aLaneMap, aFill, numProp);
-  const b = widenProps(b0, bLaneMap, bFill, numProp);
-
-  const outManifold = (() => {
-    switch (op) {
-      case BooleanOperation.Union:
-        return Manifold.union(a, b);
-      case BooleanOperation.Intersection:
-        return Manifold.intersection(a, b);
-      case BooleanOperation.Difference:
-        return Manifold.difference(a, b);
-      default:
-        op satisfies never;
-        throw new Error(`Unknown boolean operation: ${op}`);
+  const temps = new Set<Manifold>();
+  const operand = (handle: number, transform: Float32Array, laneMap: Int32Array, fill: Float32Array) => {
+    const mesh = MeshHandles.get(handle);
+    if (!mesh) {
+      throw new Error(`No mesh found for handle ${handle}`);
     }
-  })();
+    const moved = mesh.transform([...transform] as Mat4);
+    temps.add(moved);
+    const widened = widenProps(moved, laneMap, fill, numProp);
+    temps.add(widened);
+    return widened;
+  };
+  try {
+    const a = operand(aHandle, aTransform, aLaneMap, aFill);
+    const b = operand(bHandle, bTransform, bLaneMap, bFill);
+    const out = (() => {
+      switch (op) {
+        case BooleanOperation.Union:
+          return Manifold.union(a, b);
+        case BooleanOperation.Intersection:
+          return Manifold.intersection(a, b);
+        case BooleanOperation.Difference:
+          return Manifold.difference(a, b);
+        default:
+          op satisfies never;
+          throw new Error(`Unknown boolean operation: ${op}`);
+      }
+    })();
+    temps.add(out);
+    const encoded = encodeManifoldMesh(out, handleOnly);
+    temps.delete(out);
+    return encoded;
+  } finally {
+    temps.forEach(m => m.delete());
+  }
+};
 
-  const encoded = encodeManifoldMesh(outManifold, handleOnly);
-
-  // calling `transform` creates a new manifold, so we can delete these
-  a.delete();
-  b.delete();
-
-  return encoded;
+/** Encodes a fresh manifold for Rust, freeing it if encoding fails. */
+const encodeOwned = (manifold: Manifold) => {
+  try {
+    return encodeManifoldMesh(manifold, false);
+  } catch (err) {
+    manifold.delete();
+    throw err;
+  }
 };
 
 export const simplify = (handle: number, tolerance: number) => {
@@ -229,9 +248,7 @@ export const simplify = (handle: number, tolerance: number) => {
     throw new Error(`No mesh found for handle ${handle}`);
   }
 
-  const simplified = mesh.simplify(tolerance);
-
-  return encodeManifoldMesh(simplified, false);
+  return encodeOwned(mesh.simplify(tolerance));
 };
 
 /** Read the importer's normalized mesh without duplicating ownership of its Manifold handle. */
@@ -252,9 +269,7 @@ export const convex_hull = (verts: Float32Array) => {
   for (let i = 0; i < verts.length; i += 3) {
     vec3s.push([verts[i], verts[i + 1], verts[i + 2]]);
   }
-  const manifold = Manifold.hull(vec3s);
-
-  return encodeManifoldMesh(manifold, false);
+  return encodeOwned(Manifold.hull(vec3s));
 };
 
 /**
@@ -304,28 +319,31 @@ export const split_by_plane = (
     throw new Error('Manifold Wasm not initialized');
   }
 
-  const mesh = MeshHandles.get(handle)?.transform([...transform] as Mat4);
-  if (!mesh) {
+  const source = MeshHandles.get(handle);
+  if (!source) {
     throw new Error(`No mesh found for handle ${handle}`);
   }
-
-  const [a, b] = mesh.splitByPlane([planeNormalX, planeNormalY, planeNormalZ], planeOffset);
-
-  const aEncoded = encodeManifoldMesh(a, false);
-  const bEncoded = encodeManifoldMesh(b, false);
-
-  // calling `transform` creates a new manifold, so we can delete the original
-  mesh.delete();
-
-  splitOutput = [aEncoded, bEncoded];
+  const mesh = source.transform([...transform] as Mat4);
+  let halves: Manifold[] = [];
+  try {
+    halves = mesh.splitByPlane([planeNormalX, planeNormalY, planeNormalZ], planeOffset);
+    const aEncoded = encodeManifoldMesh(halves[0], false);
+    halves.shift();
+    const bEncoded = encodeManifoldMesh(halves[0], false);
+    halves.shift();
+    splitOutput = [aEncoded, bEncoded];
+  } finally {
+    halves.forEach(m => m.delete());
+    mesh.delete();
+  }
 };
 
+/** Each output is read once, so it's released as it's handed over. */
 export const get_split_output = (i: number): Uint8Array => {
-  if (i === 0) {
-    return splitOutput[0];
-  } else if (i === 1) {
-    return splitOutput[1];
-  } else {
+  if (i !== 0 && i !== 1) {
     throw new Error('split produces exactly two outputs; split ix must be 0 or 1');
   }
+  const out = splitOutput[i];
+  splitOutput[i] = new Uint8Array();
+  return out;
 };

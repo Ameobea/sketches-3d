@@ -56,6 +56,25 @@ pub(crate) fn release(retained: &mut Retained, roots: &[usize]) -> usize {
   freed
 }
 
+/// Bytes [`release`] would free for these roots, leaving `retained` untouched.
+pub(crate) fn releasable(retained: &Retained, roots: &[usize]) -> usize {
+  let mut dropped: FxHashMap<usize, u32> = FxHashMap::default();
+  let mut freed = 0;
+  let mut stack = roots.to_vec();
+  while let Some(addr) = stack.pop() {
+    let Some(node) = retained.get(&addr) else {
+      continue;
+    };
+    let n = dropped.entry(addr).or_default();
+    *n += 1;
+    if *n == node.refs {
+      freed += node.bytes;
+      stack.extend(&node.children);
+    }
+  }
+  freed
+}
+
 struct Walk<'a> {
   retained: &'a mut Retained,
   /// One per in-progress `value`/`path`/`callable` call: the first allocation it added, which
@@ -76,6 +95,12 @@ fn linked_mesh_bytes(m: &LinkedMesh<()>) -> usize {
       + m.displacement_normals.capacity()
       + m.edge_displacement_normals.capacity())
       * size_of::<Vec3>()
+}
+
+/// Estimate of what the Manifold-side copy of a mesh holds in that module's heap: f64 positions
+/// and normals per vertex; halfedges, face normal, tri ref and ~2 BVH nodes per triangle.
+fn manifold_twin_bytes(m: &LinkedMesh<()>) -> usize {
+  m.vertices.len() * 48 + m.faces.len() * 200
 }
 
 impl Walk<'_> {
@@ -148,7 +173,16 @@ impl Walk<'_> {
         }
       }
       Value::Mesh(handle) => {
-        if !self.charge(Rc::as_ptr(handle) as usize, size_of::<crate::MeshHandle>()) {
+        let is_new = self.charge(Rc::as_ptr(handle) as usize, size_of::<crate::MeshHandle>());
+        // Created on the mesh's first boolean, which is usually after its handle was first
+        // retained, so it's looked for on every visit.
+        if handle.manifold_handle.get() != 0 {
+          self.charge(
+            Rc::as_ptr(&handle.manifold_handle) as usize,
+            manifold_twin_bytes(&handle.mesh),
+          );
+        }
+        if !is_new {
           return;
         }
         self.charge(

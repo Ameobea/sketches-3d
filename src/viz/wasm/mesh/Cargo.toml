@@ -8,7 +8,7 @@ edition = "2021"
 nalgebra = "0.35"
 slotmap = "1.0"
 fxhash = "0.2"
-smallvec = "1.15"
+smallvec = { version = "1.15", features = ["union"] }
 bitvec = { version = "1",  default-features = false, features = ["alloc", "std"] }
 log = { version = "0.4", features = [] }
 arrayvec = "0.7"

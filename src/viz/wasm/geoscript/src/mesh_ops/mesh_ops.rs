@@ -280,11 +280,12 @@ pub fn transfer_attrs_into(
   }
   let bvh = src.get_or_create_bvh();
   let src_faces: Vec<FaceKey> = src.mesh.faces.keys().collect();
+  let slots = dst.vertex_slots();
   let mut channels: Vec<(&String, &Channel<VertexKey>, Channel<VertexKey>)> = src
     .mesh
     .vertex_channels
     .iter()
-    .map(|(name, ch)| (name, ch, ch.empty_like()))
+    .map(|(name, ch)| (name, ch, ch.empty_like().with_capacity(slots)))
     .collect();
 
   for (key, vtx) in dst.vertices.iter() {
@@ -506,7 +507,8 @@ pub fn split_mesh_by_plane(
       Interp::LerpNormalize,
       FlipXform::Identity,
       SpatialXform::Direction,
-    );
+    )
+    .with_capacity(m.vertex_slots());
     for (k, n) in m.shading_normals.iter() {
       ch.set(k, [n.x, n.y, n.z, 0.]);
     }
@@ -910,9 +912,10 @@ fn transfer_attrs_by_source(
   let mut channels: Vec<_> = src
     .vertex_channels
     .iter()
-    .map(|(name, ch)| (name, ch, ch.empty_like()))
+    .map(|(name, ch)| (name, ch, ch.empty_like().with_capacity(out.vertex_slots())))
     .collect();
-  let mut done = fxhash::FxHashSet::default();
+  let mut done =
+    fxhash::FxHashSet::with_capacity_and_hasher(out.vertices.len(), Default::default());
   for (fk, face) in out.faces.iter() {
     let keys = src.faces[face_src[&fk]].vertices;
     let tri = keys.map(|vk| src.vertices[vk].position);

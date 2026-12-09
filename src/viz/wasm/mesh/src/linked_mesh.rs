@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::{f32::consts::PI, fmt::Debug, hash::Hash, marker::PhantomData, num::NonZeroU32};
 
 use arrayvec::ArrayVec;
@@ -18,7 +17,8 @@ use crate::models::{
 use crate::{
   slotmap_utils::{
     build_slotmap_from_iter, build_slotmap_from_iter_with_key, ekey_ix, fkey_ix,
-    slotmap_insert_dense, slotmap_insert_dense_with_key, vkey, vkey_ix, vkey_ix_mut, vkey_version,
+    slotmap_insert_dense, slotmap_insert_dense_with_key, slotmap_reserve_exact,
+    slotmap_shrink_to_fit, slotmap_slot_count, vkey, vkey_ix, vkey_ix_mut, vkey_version,
     LocalKeyData, LocalSlotMap,
   },
   OwnedIndexedMesh, OwnedIndexedMeshBuilder, OwnedMesh, Triangle,
@@ -36,8 +36,12 @@ new_key_type! {
 #[derive(Clone, Debug, Default)]
 pub struct Vertex {
   pub position: Vec3,
-  pub edges: SmallVec<[EdgeKey; 9]>,
+  /// Inline for valence ≤ 6, which covers 94% of vertices across the composition corpus.
+  pub edges: SmallVec<[EdgeKey; 6]>,
 }
+
+#[cfg(target_arch = "wasm32")]
+const _: () = assert!(size_of::<Vertex>() == 64);
 
 impl Vertex {
   pub fn new(position: Vec3) -> Self {
@@ -371,6 +375,26 @@ impl<FaceData> LinkedMesh<FaceData> {
     self.flags & flag != 0
   }
 
+  /// `SecondaryMap` capacity that covers every vertex key.
+  pub fn vertex_slots(&self) -> usize {
+    slotmap_slot_count(&self.vertices)
+  }
+
+  /// Room for exactly this many more vertices/faces/edges. Exact, so never call it per step of an
+  /// incremental build (each call would copy the arenas); reserve the total once instead.
+  pub fn reserve_exact(&mut self, vertices: usize, faces: usize, edges: usize) {
+    slotmap_reserve_exact(&mut self.vertices, vertices);
+    slotmap_reserve_exact(&mut self.faces, faces);
+    slotmap_reserve_exact(&mut self.edges, edges);
+  }
+
+  /// Drops the arenas' growth slack (vacant slots stay: keys index them).
+  pub fn shrink_to_fit(&mut self) {
+    slotmap_shrink_to_fit(&mut self.vertices);
+    slotmap_shrink_to_fit(&mut self.faces);
+    slotmap_shrink_to_fit(&mut self.edges);
+  }
+
   pub fn shading_normal(&self, key: VertexKey) -> Option<Vec3> {
     self.shading_normals.get(key).copied()
   }
@@ -531,6 +555,15 @@ impl<K: Key> ChannelStore<K> {
       Arity::Vec2 => ChannelStore::Vec2(SecondaryMap::new()),
       Arity::Vec3 => ChannelStore::Vec3(SecondaryMap::new()),
       Arity::Vec4 => ChannelStore::Vec4(SecondaryMap::new()),
+    }
+  }
+
+  pub fn set_capacity(&mut self, n: usize) {
+    match self {
+      ChannelStore::Scalar(m) => m.set_capacity(n),
+      ChannelStore::Vec2(m) => m.set_capacity(n),
+      ChannelStore::Vec3(m) => m.set_capacity(n),
+      ChannelStore::Vec4(m) => m.set_capacity(n),
     }
   }
 
@@ -699,6 +732,12 @@ impl<K: Key> Channel<K> {
     }
   }
 
+  /// Presizes for keys up to index `n`; exact only on a still-empty channel.
+  pub fn with_capacity(mut self, n: usize) -> Self {
+    self.store.set_capacity(n);
+    self
+  }
+
   /// Carries a `Direction` channel through a spatial transform via its linear part; no-op
   /// otherwise.
   pub fn transform_directions(&mut self, m: &Matrix3<f32>) {
@@ -725,6 +764,23 @@ impl<K: Key> Channel<K> {
       v[2] = out.z;
       self.store.set(key, v);
     }
+  }
+
+  /// `v` carried through a transform with linear part `m` per this channel's rules, as
+  /// `transform_directions` then `flip_all` (when `flip`) would leave it.
+  pub fn carry(&self, mut v: [f32; 4], m: &Matrix3<f32>, flip: bool) -> [f32; 4] {
+    if self.spatial == SpatialXform::Direction
+      && !matches!(self.store, ChannelStore::Scalar(_) | ChannelStore::Vec2(_))
+    {
+      let out = m * Vec3::new(v[0], v[1], v[2]);
+      let n = out.norm();
+      let out = if n > 1e-12 { out / n } else { out };
+      v[..3].copy_from_slice(out.as_slice());
+    }
+    if flip && self.flip == FlipXform::Negate {
+      v.iter_mut().for_each(|x| *x = -*x);
+    }
+    v
   }
 
   /// Applies this channel's flip rule to one slot (surface winding reversed there).
@@ -1099,6 +1155,40 @@ fn outward_tri(verts: &[Vec3], a: usize, b: usize, c: usize) -> [u32; 3] {
   }
 }
 
+/// Number of distinct undirected edges in a triangle index buffer, via a CSR bucketing of each
+/// edge under its lower vertex index.
+fn count_unique_edges(indices: &[u32], vtx_count: usize) -> usize {
+  let tris = indices.as_chunks::<3>().0;
+  let mut ends = vec![0u32; vtx_count];
+  for &[a, b, c] in tris {
+    for (u, v) in [(a, b), (b, c), (c, a)] {
+      ends[u.min(v) as usize] += 1;
+    }
+  }
+  let mut acc = 0;
+  for e in &mut ends {
+    acc += *e;
+    *e = acc - *e;
+  }
+  let mut hi = vec![0u32; tris.len() * 3];
+  for &[a, b, c] in tris {
+    for (u, v) in [(a, b), (b, c), (c, a)] {
+      let cursor = &mut ends[u.min(v) as usize];
+      hi[*cursor as usize] = u.max(v);
+      *cursor += 1;
+    }
+  }
+  let mut count = 0;
+  let mut start = 0;
+  for &end in &ends {
+    let bucket = &mut hi[start..end as usize];
+    bucket.sort_unstable();
+    count += bucket.chunk_by(|a, b| a == b).count();
+    start = end as usize;
+  }
+  count
+}
+
 impl<FaceData: Default> LinkedMesh<FaceData> {
   pub fn new(vertex_count: usize, face_count: usize, transform: Option<Mat4>) -> Self {
     Self {
@@ -1140,16 +1230,22 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
       );
     }
 
+    let edge_count = count_unique_edges(indices, vertices.len());
     let vertices: SlotMap<VertexKey, Vertex> =
       build_slotmap_from_iter(vertices.iter().map(|&vtx_pos| Vertex::new(vtx_pos)));
 
     // `build_slotmap_from_iter` assigns dense keys `{ ix: i + 1, version: 1 }`.
     let shading_normals = match normals {
-      Some(normals) => normals
-        .iter()
-        .enumerate()
-        .map(|(i, &n)| (vkey(i as u32 + 1, 1), n))
-        .collect(),
+      Some(normals) => {
+        let mut map = SecondaryMap::with_capacity(normals.len());
+        map.extend(
+          normals
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| (vkey(i as u32 + 1, 1), n)),
+        );
+        map
+      }
       None => SecondaryMap::new(),
     };
 
@@ -1162,7 +1258,7 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
     let mut mesh = Self {
       vertices,
       faces: unsafe { std::mem::transmute(temp_faces) },
-      edges: SlotMap::with_key(),
+      edges: SlotMap::with_capacity_and_key(edge_count),
       transform,
       shading_normals,
       displacement_normals: SecondaryMap::new(),
@@ -1213,6 +1309,7 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
     let (min_size, max_size) = triangles.size_hint();
     let size = max_size.unwrap_or(min_size);
     let mut mesh = Self::new(size * 3, size, None);
+    mesh.edges = SlotMap::with_capacity_and_key(size * 3);
 
     // TODO: optimize using fastpath slotmap methods
     for tri in triangles {
@@ -2599,6 +2696,7 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
     // We have to wait until we've walked all the fans for the mesh before splitting
     // vertices because if we do it dynamically while walking, the mesh topology
     // will get torn up and make smooth fan walking incorrect.
+    slotmap_reserve_exact(&mut self.vertices, smooth_fans.len());
     for SmoothFan {
       old_key,
       face_keys,
@@ -4099,22 +4197,31 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
   where
     FaceData: Clone,
   {
-    // A pure translation only moves positions, so it's applied on the fly without a baked copy.
-    let translation = (xform.fixed_view::<3, 3>(0, 0) == Matrix3::identity())
-      .then(|| xform.fixed_view::<3, 1>(0, 3).into_owned());
-    let other: Cow<LinkedMesh<FaceData>> = if translation.is_some() {
-      Cow::Borrowed(other)
-    } else {
-      let mut baked = other.clone();
-      baked.bake_transform(*xform);
-      Cow::Owned(baked)
+    let linear = xform.fixed_view::<3, 3>(0, 0).into_owned();
+    let rotates = linear != Matrix3::identity();
+    let normal_mat = linear
+      .try_inverse()
+      .map(|inv| inv.transpose())
+      .unwrap_or(linear);
+    let flip = linear.determinant() < 0.;
+    let renorm = |v: Vec3| {
+      let n = v.norm();
+      if n > 1e-12 {
+        v / n
+      } else {
+        v
+      }
     };
-    let offset = translation.unwrap_or_else(Vec3::zeros);
+    let offset = xform.fixed_view::<3, 1>(0, 3).into_owned();
+    // Same per-element math as `bake_transform`, applied while copying.
+    let normal = |n: &Vec3| if rotates { renorm(normal_mat * n) } else { *n };
 
     let zero = [0f32; 4];
     for (name, ch) in &other.vertex_channels {
       if !self.vertex_channels.contains_key(name) {
-        let mut mine = ch.empty_like();
+        let mut mine = ch
+          .empty_like()
+          .with_capacity(self.vertex_slots() + other.vertices.len());
         for k in self.vertices.keys() {
           mine.set(k, zero);
         }
@@ -4124,33 +4231,58 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
 
     let mut remap: FxHashMap<VertexKey, VertexKey> = FxHashMap::default();
     for face in other.faces.values() {
-      let verts = face.vertices.map(|vk| {
+      // A mirroring transform reverses winding as `Face::flip_winding` does: vertices 0 and 2
+      // swap, and with them edges 0 and 1.
+      let ([v0, v1, v2], [e0, e1, e2]) = (face.vertices, face.edges);
+      let (src_verts, src_edges) = if flip {
+        ([v2, v1, v0], [e1, e0, e2])
+      } else {
+        (face.vertices, face.edges)
+      };
+      let verts = src_verts.map(|vk| {
         *remap.entry(vk).or_insert_with(|| {
-          let nk = self
-            .vertices
-            .insert(Vertex::new(other.vertices[vk].position + offset));
+          let p = other.vertices[vk].position;
+          let p = if rotates {
+            (xform * p.push(1.)).xyz()
+          } else {
+            p + offset
+          };
+          let nk = self.vertices.insert(Vertex::new(p));
           if let Some(n) = other.shading_normals.get(vk) {
-            self.shading_normals.insert(nk, *n);
+            self.shading_normals.insert(nk, normal(n));
           }
           if let Some(n) = other.displacement_normals.get(vk) {
-            self.displacement_normals.insert(nk, *n);
+            self.displacement_normals.insert(nk, normal(n));
           }
           nk
         })
       });
       let new_face = self.add_face::<false>(verts, face.data.clone());
       let new_edges = self.faces[new_face].edges;
-      for (&ek, nk) in face.edges.iter().zip(new_edges) {
+      for (ek, nk) in src_edges.into_iter().zip(new_edges) {
         self.edges[nk].sharp |= other.edges[ek].sharp;
         if let Some(n) = other.edge_displacement_normals.get(ek) {
-          self.edge_displacement_normals.insert(nk, *n);
+          self.edge_displacement_normals.insert(nk, normal(n));
         }
       }
     }
     for (name, ch) in self.vertex_channels.iter_mut() {
-      let src = other.vertex_channels.get(name);
+      let Some(src) = other.vertex_channels.get(name) else {
+        for &nk in remap.values() {
+          ch.set(nk, zero);
+        }
+        continue;
+      };
       for (&ok, &nk) in &remap {
-        ch.set(nk, src.and_then(|c| c.get(ok)).unwrap_or(zero));
+        let v = src.get(ok).unwrap_or(zero);
+        ch.set(
+          nk,
+          if rotates {
+            src.carry(v, &linear, flip)
+          } else {
+            v
+          },
+        );
       }
     }
     self.flags |= other.flags;
@@ -4167,9 +4299,14 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
   where
     FaceData: Clone,
   {
-    let mut outs: Vec<LinkedMesh<FaceData>> = (0..num_partitions)
-      .map(|_| {
-        let mut out = LinkedMesh::new(0, 0, None);
+    let mut face_counts = vec![0usize; num_partitions];
+    for face_key in self.faces.keys() {
+      face_counts[partition_of(face_key)] += 1;
+    }
+    let mut outs: Vec<LinkedMesh<FaceData>> = face_counts
+      .iter()
+      .map(|&face_count| {
+        let mut out = LinkedMesh::new(0, face_count, None);
         for (name, ch) in &self.vertex_channels {
           out.vertex_channels.insert(name.clone(), ch.empty_like());
         }
@@ -4397,6 +4534,108 @@ mod tests {
   use crate::slotmap_utils::fkey;
 
   use super::*;
+
+  #[test]
+  fn append_transforms_in_place_like_bake_then_append() {
+    let mut src = LinkedMesh::<()>::new_icosphere(1., 1);
+    let keys: Vec<_> = src.vertices.keys().collect();
+    let mut tangent = Channel::new(
+      Arity::Vec3,
+      Interp::LerpNormalize,
+      FlipXform::Negate,
+      SpatialXform::Direction,
+    );
+    let mut uv = Channel::new(
+      Arity::Vec2,
+      Interp::Lerp,
+      FlipXform::Identity,
+      SpatialXform::Identity,
+    );
+    for (i, &k) in keys.iter().enumerate() {
+      let f = i as f32;
+      src
+        .shading_normals
+        .insert(k, Vec3::new(f.sin(), f.cos(), 0.5).normalize());
+      src
+        .displacement_normals
+        .insert(k, Vec3::new(0.2, f.cos(), f.sin()).normalize());
+      tangent.set(k, [f.cos(), 0.3, f.sin(), 1.]);
+      uv.set(k, [f * 0.1, 1. - f * 0.1, 0., 0.]);
+    }
+    src.vertex_channels.insert("tangent".into(), tangent);
+    src.vertex_channels.insert("uv".into(), uv);
+    for (i, (ek, e)) in src.edges.iter_mut().enumerate() {
+      e.sharp = i % 3 == 0;
+      if i % 2 == 0 {
+        src
+          .edge_displacement_normals
+          .insert(ek, Vec3::new(1., i as f32, 0.).normalize());
+      }
+    }
+
+    let rot = Mat4::new_rotation(Vec3::new(0.3, -0.7, 0.2));
+    let xforms = [
+      Mat4::new_translation(&Vec3::new(1., 2., 3.)),
+      Mat4::new_translation(&Vec3::new(0., 1., 0.))
+        * rot
+        * Mat4::new_nonuniform_scaling(&Vec3::new(2., 0.5, 1.)),
+      rot * Mat4::new_nonuniform_scaling(&Vec3::new(-1., 1., 1.)),
+    ];
+    for xform in xforms {
+      let mut got = LinkedMesh::<()>::new_box(1., 1., 1.);
+      let mut want = got.clone();
+      got.append(&src, &xform);
+      // The reference is the old path: a pure translation only moved positions, anything else
+      // went through a baked copy.
+      let mut baked = src.clone();
+      if xform.fixed_view::<3, 3>(0, 0) == Matrix3::identity() {
+        let t = xform.fixed_view::<3, 1>(0, 3).into_owned();
+        baked.vertices.values_mut().for_each(|v| v.position += t);
+      } else {
+        baked.bake_transform(xform);
+      }
+      want.append(&baked, &Mat4::identity());
+
+      let close = |a: Vec3, b: Vec3| (a - b).norm() < 1e-5;
+      let pairs = || got.vertices.keys().zip(want.vertices.keys());
+      assert!(pairs().all(|(g, w)| close(got.vertices[g].position, want.vertices[w].position)));
+      for (g, w) in pairs() {
+        for (a, b) in [
+          (&got.shading_normals, &want.shading_normals),
+          (&got.displacement_normals, &want.displacement_normals),
+        ] {
+          assert_eq!(a.get(g).is_some(), b.get(w).is_some());
+          if let (Some(&x), Some(&y)) = (a.get(g), b.get(w)) {
+            assert!(close(x, y));
+          }
+        }
+        for name in ["tangent", "uv"] {
+          let x = got.vertex_channels[name].get(g).unwrap();
+          let y = want.vertex_channels[name].get(w).unwrap();
+          assert!(
+            x.iter().zip(y).all(|(a, b)| (a - b).abs() < 1e-5),
+            "{name}: {x:?} vs {y:?}"
+          );
+        }
+      }
+      let ffi = |f: &Face<()>| f.vertices.map(|k| k.data().as_ffi());
+      assert!(got
+        .faces
+        .values()
+        .zip(want.faces.values())
+        .all(|(g, w)| ffi(g) == ffi(w)));
+      for (g, w) in got.edges.iter().zip(want.edges.iter()) {
+        assert_eq!(g.1.sharp, w.1.sharp);
+        match (
+          got.edge_displacement_normals.get(g.0),
+          want.edge_displacement_normals.get(w.0),
+        ) {
+          (Some(&x), Some(&y)) => assert!(close(x, y)),
+          (x, y) => assert_eq!(x.is_some(), y.is_some()),
+        }
+      }
+    }
+  }
 
   #[test]
   fn basic_edge_split() {

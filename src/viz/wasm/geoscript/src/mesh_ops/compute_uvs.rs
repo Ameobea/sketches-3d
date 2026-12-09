@@ -567,7 +567,9 @@ fn rebuild_split_mesh(
     if attr.name == attrs::UV || attr.name == attrs::TANGENT {
       continue;
     }
-    let mut ch = src.mesh.vertex_channels[&attr.name].empty_like();
+    let mut ch = src.mesh.vertex_channels[&attr.name]
+      .empty_like()
+      .with_capacity(solved.src.len());
     for (i, &from) in solved.src.iter().enumerate() {
       let mut v = [0.; 4];
       v[..attr.arity].copy_from_slice(&attr.data[from as usize * attr.arity..][..attr.arity]);
@@ -868,8 +870,8 @@ fn planar_uvs(mesh: &MeshHandle, scale: f32) -> Result<MeshHandle, ErrorStack> {
     .fold(Vec3::zeros(), |acc, (_, v)| acc + v.position)
     / out.vertices.len() as f32;
 
-  let mut uv_ch = uv_channel();
-  let mut tan_ch = tangent_channel();
+  let mut uv_ch = uv_channel().with_capacity(out.vertex_slots());
+  let mut tan_ch = tangent_channel().with_capacity(out.vertex_slots());
   for (key, v) in out.iter_vertices() {
     let d = v.position - centroid;
     uv_ch.set(
@@ -897,7 +899,7 @@ pub(super) fn attach_uv_tangent(
   scale: f32,
 ) {
   let vtx_count = uvs.len() / 2;
-  let mut uv_ch = uv_channel();
+  let mut uv_ch = uv_channel().with_capacity(vtx_count);
   for i in 0..vtx_count {
     uv_ch.set(
       vkey(i as u32 + 1, 1),
@@ -907,7 +909,7 @@ pub(super) fn attach_uv_tangent(
   mesh.vertex_channels.insert(attrs::UV.to_owned(), uv_ch);
 
   if let Some(t) = tangents.filter(|t| t.len() == vtx_count * 4) {
-    let mut tan_ch = tangent_channel();
+    let mut tan_ch = tangent_channel().with_capacity(vtx_count);
     for i in 0..vtx_count {
       tan_ch.set(
         vkey(i as u32 + 1, 1),

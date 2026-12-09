@@ -168,7 +168,9 @@ pub(crate) fn add_impl(def_ix: usize, lhs: Value, rhs: Value) -> Result<Value, E
       let rhs = rhs.as_mesh().unwrap();
 
       let (mut combined, transform, inv) = crate::mesh_ops::mesh_ops::mesh_append_base(lhs);
-      combined.append(&rhs.mesh, &(inv * rhs.transform));
+      let r = &rhs.mesh;
+      combined.reserve_exact(r.vertices.len(), r.faces.len(), r.edges.len());
+      combined.append(r, &(inv * rhs.transform));
 
       let maybe_combined_aabb = match (&*lhs.aabb.borrow(), &*rhs.aabb.borrow()) {
         (Some(a), Some(b)) => Some(a.union(b)),
@@ -3539,8 +3541,8 @@ fn embed_path_impl(
             })
           };
 
-          let mut uv_ch = uv_channel();
-          let mut tan_ch = tangent_channel();
+          let mut uv_ch = uv_channel().with_capacity(mesh.vertex_slots());
+          let mut tan_ch = tangent_channel().with_capacity(mesh.vertex_slots());
           for vk in mesh.vertices.keys().collect::<Vec<_>>() {
             let p = mesh.vertices[vk].position;
             let Some(&(is_off, ix)) = by_pos.get(&pos_key(p)) else {
@@ -3888,8 +3890,8 @@ fn embed_path_impl(
           })
         };
 
-        let mut uv_ch = uv_channel();
-        let mut tan_ch = tangent_channel();
+        let mut uv_ch = uv_channel().with_capacity(mesh.vertex_slots());
+        let mut tan_ch = tangent_channel().with_capacity(mesh.vertex_slots());
         for vk in mesh.vertices.keys().collect::<Vec<_>>() {
           let p = mesh.vertices[vk].position;
           let Some(&(i, is_top)) = by_pos.get(&pos_key(p)) else {

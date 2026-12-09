@@ -18,7 +18,7 @@ import { initCGAL, setCGALWasmURL } from 'src/viz/wasm/cgal/cgal';
 import { initClipper2, setClipper2WasmURL } from 'src/viz/wasm/clipper2/clipper2';
 import { initUVUnwrap, setUVUnwrapWasmURL } from './uvUnwrap';
 import { initUVSolvers, setUVSolversWasmURL } from './uvSolvers';
-import { initImageData } from './imageData';
+import { imageDataBeginRun, initImageData } from './imageData';
 import { initModelData, setModelDataURLs } from './modelData';
 import { textToSvg } from './text_to_path';
 import { initMeshopt } from './meshopt';
@@ -507,6 +507,7 @@ const runAttempt = (
 /** Deps a program needs but that weren't preloaded surface as a sentinel error; load them and
  *  re-run from scratch. `text_to_path` always takes this route since its args are runtime values. */
 const runJobWithRetries = async (ctxPtr: number, job: WorkerRunJob) => {
+  imageDataBeginRun();
   if (job.asyncDeps?.length) {
     await initAsyncDeps(depsOf(job.asyncDeps), {});
   }

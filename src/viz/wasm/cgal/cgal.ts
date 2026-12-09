@@ -177,8 +177,11 @@ export const cgal_alpha_wrap_mesh = (
     mesh.delete();
   }
 
-  setOutputMeshFromCGALMesh(wrapped, 'alpha wrap');
-  wrapped.delete();
+  try {
+    setOutputMeshFromCGALMesh(wrapped, 'alpha wrap');
+  } finally {
+    wrapped.delete();
+  }
 };
 
 export const cgal_alpha_wrap_points = (
@@ -197,12 +200,18 @@ export const cgal_alpha_wrap_points = (
 
   const vec_points = newVecF32(points);
   const vec_seeds = newVecF32(seeds);
-  const wrapped = CGAL.alphaWrapPointCloud(vec_points, relativeAlpha, relativeOffset, manifold, vec_seeds);
-  vec_points.delete();
-  vec_seeds.delete();
-
-  setOutputMeshFromCGALMesh(wrapped, 'alpha wrap');
-  wrapped.delete();
+  let wrapped;
+  try {
+    wrapped = CGAL.alphaWrapPointCloud(vec_points, relativeAlpha, relativeOffset, manifold, vec_seeds);
+  } finally {
+    vec_points.delete();
+    vec_seeds.delete();
+  }
+  try {
+    setOutputMeshFromCGALMesh(wrapped, 'alpha wrap');
+  } finally {
+    wrapped.delete();
+  }
 };
 
 export const cgal_get_output_mesh_verts = (): Float32Array => {
@@ -223,18 +232,34 @@ export const cgal_clear_output_mesh = (): void => {
   OutputMesh = null;
 };
 
-const smoothMesh =
-  (method: 'catmull_smooth' | 'loop_smooth' | 'dooSabin_smooth' | 'sqrt_smooth', label: string) =>
-  (verts: Float32Array, indices: Uint32Array, iterations: number) => {
-    const mesh = buildCGALPolymesh(verts, indices);
-    if (!mesh) {
+/** Builds a PolyMesh, runs `op` on it in place and publishes the result; `op` returning false
+ *  reports the mesh's own error instead. The mesh is freed even when CGAL throws. */
+const withPolymesh = (
+  verts: Float32Array,
+  indices: Uint32Array,
+  featureEdges: Uint32Array | undefined,
+  label: string,
+  op: (mesh: any) => boolean | void
+) => {
+  const mesh = buildCGALPolymesh(verts, indices, featureEdges);
+  if (!mesh) {
+    return;
+  }
+  try {
+    if (op(mesh) === false) {
+      LastBuildPolymeshError = mesh.getLastError();
       return;
     }
-    mesh[method](iterations);
-
     setOutputMeshFromCGALMesh(mesh, label);
+  } finally {
     mesh.delete();
-  };
+  }
+};
+
+const smoothMesh =
+  (method: 'catmull_smooth' | 'loop_smooth' | 'dooSabin_smooth' | 'sqrt_smooth', label: string) =>
+  (verts: Float32Array, indices: Uint32Array, iterations: number) =>
+    withPolymesh(verts, indices, undefined, label, mesh => mesh[method](iterations));
 
 export const cgal_catmull_smooth_mesh = smoothMesh('catmull_smooth', 'catmull-clark smoothing');
 export const cgal_loop_smooth_mesh = smoothMesh('loop_smooth', 'loop smoothing');
@@ -253,18 +278,9 @@ export const cgal_remesh_planar_patches = (
     throw new Error('CGALWasm not initialized');
   }
 
-  const mesh = buildCGALPolymesh(verts, indices, featureEdges);
-  if (!mesh) {
-    return;
-  }
-  if (!mesh.remesh_planar_patches(maxAngleDegrees, maxOffset, leastSquares)) {
-    LastBuildPolymeshError = mesh.getLastError();
-    mesh.delete();
-    return;
-  }
-
-  setOutputMeshFromCGALMesh(mesh, 'remesh_planar_patches');
-  mesh.delete();
+  withPolymesh(verts, indices, featureEdges, 'remesh_planar_patches', mesh =>
+    mesh.remesh_planar_patches(maxAngleDegrees, maxOffset, leastSquares)
+  );
 };
 
 export const cgal_remesh_isotropic = (
@@ -281,20 +297,15 @@ export const cgal_remesh_isotropic = (
     throw new Error('CGALWasm not initialized');
   }
 
-  const mesh = buildCGALPolymesh(verts, indices, featureEdges);
-  if (!mesh) {
-    return;
-  }
-  mesh.isotropic_remesh(
-    targetEdgeLength,
-    iterations,
-    protectBorders,
-    autoSharpEdges,
-    sharpAngleThresholdDegrees
-  );
-
-  setOutputMeshFromCGALMesh(mesh, 'isotropic remeshing');
-  mesh.delete();
+  withPolymesh(verts, indices, featureEdges, 'isotropic remeshing', mesh => {
+    mesh.isotropic_remesh(
+      targetEdgeLength,
+      iterations,
+      protectBorders,
+      autoSharpEdges,
+      sharpAngleThresholdDegrees
+    );
+  });
 };
 
 export const cgal_self_union = (verts: Float32Array, indices: Uint32Array, nonzero: boolean) => {
@@ -303,30 +314,37 @@ export const cgal_self_union = (verts: Float32Array, indices: Uint32Array, nonze
   const vecIndices = new CGAL.vector$uint32_t$();
   vecIndices.resize(indices.length, 0);
   (CGAL.HEAPU32 as Uint32Array).set(indices, vecIndices.data() / 4);
-  // Up to 8 resolve/round passes; cells thinner than 1e-5 of the bounding box diagonal are merged
-  // into their neighbor.
-  const res = CGAL.selfUnion(vecVerts, vecIndices, nonzero, 8, 1e-5);
-  vecVerts.delete();
-  vecIndices.delete();
-
-  const err: string = res.getError();
-  if (err) {
-    LastBuildPolymeshError = err;
-  } else {
-    LastBuildPolymeshError = null;
-    const residual: number = res.getResidualIntersections();
-    if (residual > 0) {
-      console.warn(`self_union: ${residual} intersecting triangle pairs remain after rounding to f32`);
-    }
-    const [outVerts, outIndices] = [res.getVertices(), res.getIndices()];
-    OutputMesh = { verts: readVecF32(outVerts), indices: readVecU32(outIndices) };
-    outVerts.delete();
-    outIndices.delete();
-    if (OutputMesh.indices.length === 0) {
-      LastBuildPolymeshError = 'self_union result is empty; the mesh encloses no positive volume (is it inside-out?)';
-    }
+  let res;
+  try {
+    // Up to 8 resolve/round passes; cells thinner than 1e-5 of the bounding box diagonal are
+    // merged into their neighbor.
+    res = CGAL.selfUnion(vecVerts, vecIndices, nonzero, 8, 1e-5);
+  } finally {
+    vecVerts.delete();
+    vecIndices.delete();
   }
-  res.delete();
+
+  try {
+    const err: string = res.getError();
+    if (err) {
+      LastBuildPolymeshError = err;
+    } else {
+      LastBuildPolymeshError = null;
+      const residual: number = res.getResidualIntersections();
+      if (residual > 0) {
+        console.warn(`self_union: ${residual} intersecting triangle pairs remain after rounding to f32`);
+      }
+      const [outVerts, outIndices] = [res.getVertices(), res.getIndices()];
+      OutputMesh = { verts: readVecF32(outVerts), indices: readVecU32(outIndices) };
+      outVerts.delete();
+      outIndices.delete();
+      if (OutputMesh.indices.length === 0) {
+        LastBuildPolymeshError = 'self_union result is empty; the mesh encloses no positive volume (is it inside-out?)';
+      }
+    }
+  } finally {
+    res.delete();
+  }
 };
 
 export const cgal_remesh_delaunay = (
@@ -341,14 +359,9 @@ export const cgal_remesh_delaunay = (
     throw new Error('CGALWasm not initialized');
   }
 
-  const mesh = buildCGALPolymesh(verts, indices);
-  if (!mesh) {
-    return;
-  }
-  mesh.delaunay_remesh(targetEdgeLength, facetDistance, autoSharpEdges, sharpAngleThresholdDegrees);
-
-  setOutputMeshFromCGALMesh(mesh, 'delaunay remeshing');
-  mesh.delete();
+  withPolymesh(verts, indices, undefined, 'delaunay remeshing', mesh => {
+    mesh.delaunay_remesh(targetEdgeLength, facetDistance, autoSharpEdges, sharpAngleThresholdDegrees);
+  });
 };
 
 export interface CDT2DResult {

@@ -148,8 +148,7 @@ pub fn slotmap_insert_dense_with_key<K: Key, V>(
   slotmap: &mut SlotMap<K, V>,
   f: impl FnOnce(K) -> V,
 ) -> K {
-  let slotmap =
-    unsafe { std::mem::transmute::<&mut SlotMap<K, V>, &mut LocalSlotMap<K, V>>(slotmap) };
+  let slotmap = as_local(slotmap);
 
   debug_assert!(slotmap.slots.get_mut(slotmap.free_head as usize).is_none());
 
@@ -174,6 +173,28 @@ pub fn slotmap_insert_dense_with_key<K: Key, V>(
   });
 
   key
+}
+
+fn as_local<K: Key, V>(slotmap: &mut SlotMap<K, V>) -> &mut LocalSlotMap<K, V> {
+  unsafe { std::mem::transmute::<&mut SlotMap<K, V>, &mut LocalSlotMap<K, V>>(slotmap) }
+}
+
+/// `SlotMap::reserve` goes through amortized `Vec::reserve`, which can double; this allocates
+/// exactly enough for `additional` more inserts (vacant slots are reused first).
+pub fn slotmap_reserve_exact<K: Key, V>(slotmap: &mut SlotMap<K, V>, additional: usize) {
+  let sm = as_local(slotmap);
+  let needed = (sm.num_elems as usize + additional).saturating_sub(sm.slots.len() - 1);
+  sm.slots.reserve_exact(needed);
+}
+
+pub fn slotmap_shrink_to_fit<K: Key, V>(slotmap: &mut SlotMap<K, V>) {
+  as_local(slotmap).slots.shrink_to_fit();
+}
+
+/// Highest key index ever handed out, i.e. the `SecondaryMap` capacity covering every key.
+pub fn slotmap_slot_count<K: Key, V>(slotmap: &SlotMap<K, V>) -> usize {
+  let sm = unsafe { std::mem::transmute::<&SlotMap<K, V>, &LocalSlotMap<K, V>>(slotmap) };
+  sm.slots.len() - 1
 }
 
 pub fn slotmap_insert_dense<K, V>(slotmap: &mut SlotMap<K, V>, value: V) -> K

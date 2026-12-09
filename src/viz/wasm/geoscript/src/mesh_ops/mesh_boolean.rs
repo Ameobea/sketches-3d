@@ -309,7 +309,10 @@ fn canonicalize_run_order(out: ManifoldOutput) -> ManifoldOutput {
   }
 }
 
-pub fn interleave_props(raw: &OwnedIndexedMesh) -> Vec<f32> {
+pub fn interleave_props(raw: &OwnedIndexedMesh) -> Cow<'_, [f32]> {
+  if raw.attrs.is_empty() {
+    return Cow::Borrowed(&raw.vertices);
+  }
   let n = raw.vertices.len() / 3;
   let lanes: usize = raw.attrs.iter().map(|a| a.arity).sum();
   let mut out = Vec::with_capacity(n * (3 + lanes));
@@ -319,7 +322,7 @@ pub fn interleave_props(raw: &OwnedIndexedMesh) -> Vec<f32> {
       out.extend_from_slice(&a.data[i * a.arity..(i + 1) * a.arity]);
     }
   }
-  out
+  Cow::Owned(out)
 }
 
 /// `(mergeFromVert, mergeToVert)` pairing every position-coincident duplicate with the first
@@ -467,7 +470,10 @@ pub fn manifold_output_to_mesh(
   let pkey = |i: usize| vkey(i as u32 + 1, 1);
 
   // per-property-vertex channels, so the fixups can use the channel policy helpers
-  let mut tmp: Vec<Channel<VertexKey>> = layout.iter().map(LaneSpec::channel).collect();
+  let mut tmp: Vec<Channel<VertexKey>> = layout
+    .iter()
+    .map(|s| s.channel().with_capacity(n))
+    .collect();
   let mut offset = 3;
   for (spec, ch) in layout.iter().zip(&mut tmp) {
     for i in 0..n {
@@ -553,7 +559,7 @@ pub fn manifold_output_to_mesh(
   let mut mesh = LinkedMesh::from_indexed_vertices(&positions, &indices, None, None);
 
   for (spec, src) in layout.iter().zip(&tmp) {
-    let mut ch = spec.channel();
+    let mut ch = spec.channel().with_capacity(groups.len());
     for (j, group) in groups.iter().enumerate() {
       let w = 1. / group.len() as f32;
       let srcs: SmallVec<[(VertexKey, f32); 4]> =

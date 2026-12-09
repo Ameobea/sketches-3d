@@ -1138,7 +1138,7 @@ pub(crate) fn warp_impl(
 }
 
 fn fill_channel(m: &mut LinkedMesh<()>, name: &str, value: f32) {
-  let mut ch = Channel::for_attr(name, Arity::Scalar);
+  let mut ch = Channel::for_attr(name, Arity::Scalar).with_capacity(m.vertex_slots());
   for k in m.vertices.keys() {
     ch.set(k, [value, 0., 0., 0.]);
   }
@@ -1480,7 +1480,7 @@ pub(crate) fn surface_chart_impl(
   let up = *arg_refs[2].resolve(args, kwargs).as_vec3().unwrap();
   let name = attr_name(arg_refs[3].resolve(args, kwargs).as_str().unwrap())?;
   let mut out = (*mesh.mesh).clone();
-  let mut ch = Channel::for_attr(name, Arity::Vec2);
+  let mut ch = Channel::for_attr(name, Arity::Vec2).with_capacity(out.vertex_slots());
   for (k, uv) in surface_chart(&out, origin, up) {
     ch.set(k, [uv.x, uv.y, 0., 0.]);
   }

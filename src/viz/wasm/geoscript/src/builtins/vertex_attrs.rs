@@ -284,7 +284,7 @@ pub(crate) fn set_attr_impl(
       )));
     }
   }
-  let mut ch = Channel::for_attr(name, arity);
+  let mut ch = Channel::for_attr(name, arity).with_capacity(out.vertex_slots());
   if let Some(spatial) = spatial {
     ch.spatial = spatial;
     if spatial == SpatialXform::Direction {
@@ -531,7 +531,7 @@ pub(crate) fn bake_ao_impl(
     },
     refine.as_ref(),
   )?;
-  let mut ch = Channel::for_attr(into, Arity::Scalar);
+  let mut ch = Channel::for_attr(into, Arity::Scalar).with_capacity(out.vertex_slots());
   for (k, v) in ao {
     ch.set(k, [v, 0., 0., 0.]);
   }

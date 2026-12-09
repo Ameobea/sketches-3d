@@ -50,6 +50,14 @@ pub(crate) struct ConstEvalCacheLookup {
   key: u128,
   uses: Uses,
   prints_start: usize,
+  /// Set by a miss: the cost clock the value's computation starts from.
+  started: Cell<Option<(f64, f64)>>,
+}
+
+impl ConstEvalCacheLookup {
+  pub(crate) fn started_ms(&self) -> Option<f64> {
+    self.started.get().map(|(t0, _)| t0)
+  }
 }
 
 fn const_eval_cache_lookup_with(
@@ -76,6 +84,7 @@ fn const_eval_cache_lookup_with(
     key,
     uses,
     prints_start: ctx.prints.borrow().len(),
+    started: Cell::new(None),
   })
 }
 
@@ -90,7 +99,10 @@ fn ambient_fold_blocked(ctx: &EvalCtx, lookup: &Option<ConstEvalCacheLookup>) ->
 }
 
 pub(crate) fn const_eval_cache_get(ctx: &EvalCtx, lookup: &ConstEvalCacheLookup) -> Option<Value> {
-  let hit = ctx.const_eval_cache.borrow_mut().get(lookup.key)?;
+  let Some(hit) = ctx.const_eval_cache.borrow_mut().get(lookup.key) else {
+    lookup.started.set(Some(ctx.cache_cost_clock()));
+    return None;
+  };
   if let Some(rng_end_state) = hit.rng_end_state {
     ctx.set_rng_state(rng_end_state);
   }
@@ -118,6 +130,7 @@ pub(crate) fn const_eval_cache_store(ctx: &EvalCtx, lookup: ConstEvalCacheLookup
     rng_end_state,
     lookup.uses.pins,
     prints,
+    lookup.started.get().map_or(0., |s| ctx.cache_cost_since(s)),
   );
 }
 
@@ -5566,24 +5579,32 @@ fn test_const_eval_cache_skips_values_larger_than_cap() {
   assert!(cache.len() > 0 && cache.retained_bytes() <= 4096);
 }
 
-/// Re-running unchanged code — what a gizmo drag or slider does every frame — is all hits and
-/// no inserts, so the LRU queue has to be pruned on the lookup path or it grows unbounded.
+/// Eviction weighs recompute time per freed byte, not age, and never takes an entry another
+/// entry's key is built from.
 #[test]
-fn test_const_eval_cache_lru_queue_bounded_without_inserts() {
-  let ctx = EvalCtx::default();
-  let code = "a = icosphere(1, 2) | translate(1., 0., 0.)\nb = a | scale(2.)\nout = b";
-  let mut peak = 0;
-  for _ in 0..200 {
-    let mut ast = crate::parse_program_src(&ctx, code).unwrap();
-    optimize_ast(&ctx, &mut ast).unwrap();
-    peak = peak.max(ctx.const_eval_cache.borrow().access_queue.len());
-  }
-  let cache = ctx.const_eval_cache.borrow();
-  assert!(
-    peak <= 2 * cache.len() + 65,
-    "lru queue grew to {peak} for {} entries",
-    cache.len()
-  );
+fn test_const_eval_cache_evicts_cheapest_per_byte_and_spares_inputs() {
+  let ctx = crate::parse_and_eval_program(
+    "big_a = 0..1000 | collect\nbig_b = 1..1001 | collect\nbig_c = 2..1002 | collect\nsmall = \
+     0..20 | collect",
+  )
+  .unwrap();
+  let val = |name| ctx.get_global(name).unwrap();
+  let mut cache = crate::ConstEvalCache::default();
+  let insert = |cache: &mut crate::ConstEvalCache, key, name, pins: Vec<Value>, cost| {
+    cache.insert(key, val(name), None, pins, Vec::new(), cost)
+  };
+  insert(&mut cache, 1, "big_a", vec![], 500.);
+  insert(&mut cache, 2, "big_b", vec![], 1.);
+  cache.max_bytes = cache.retained_bytes() + 1000;
+  // Room for `small` must come from the cheap entry even though the expensive one is older.
+  insert(&mut cache, 3, "small", vec![], 1.);
+  assert_eq!(cache.len(), 2);
+  assert!(cache.get(1).is_some() && cache.get(2).is_none());
+
+  // `big_a` is an input to entry 4's key, so it survives even though it frees the most.
+  insert(&mut cache, 4, "small", vec![val("big_a")], 0.);
+  insert(&mut cache, 5, "big_c", vec![], 1000.);
+  assert!(cache.get(1).is_some() && cache.get(5).is_some());
 }
 
 /// A swizzle, crop or channel concat is a plane-list permutation over its source's buffers,
