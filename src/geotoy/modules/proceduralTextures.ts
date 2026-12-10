@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 
 import { getDefaultAnisotropy, getDefaultMagFilter } from 'src/viz/conf';
+import { refreshTextureMeanColor } from 'src/viz/shaders/meanTextureColor';
 
 import type { MaterialDef } from 'src/geoscript/materials';
 import { TEXTURE_SLOTS } from 'src/viz/materials/schema';
@@ -218,6 +219,7 @@ const applyGeneratedTexture = (tex: THREE.DataTexture | THREE.DataArrayTexture, 
   tex.wrapS = tex.wrapT = WRAP[t.wrap];
   tex.anisotropy = getDefaultAnisotropy();
   tex.needsUpdate = true;
+  refreshTextureMeanColor(tex);
 };
 
 /** Flips the stack-ness of handles whose output changed kind under the same name
