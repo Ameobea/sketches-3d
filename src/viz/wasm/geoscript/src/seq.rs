@@ -1091,13 +1091,16 @@ impl Sequence for ApplyTransformsSeq {
       if mesh.transform == Matrix4::identity() {
         return Ok(val);
       }
-      let mut new_mesh = (*mesh.mesh).clone();
-      new_mesh.bake_transform(mesh.transform);
-      Ok(Value::Mesh(Rc::new(MeshHandle::new_with(
-        Rc::new(new_mesh),
-        Matrix4::identity(),
-        mesh.material.clone(),
-      ))))
+      let mut val = val;
+      let mut shell = crate::MeshShell::of(val.as_mesh().unwrap());
+      let mut new_mesh = crate::take_mesh_data(
+        &crate::ArgRef::Positional(0),
+        std::slice::from_mut(&mut val),
+        crate::EMPTY_KWARGS,
+      );
+      new_mesh.bake_transform(shell.transform);
+      shell.transform = Matrix4::identity();
+      Ok(shell.wrap(new_mesh))
     }))
   }
 }

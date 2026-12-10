@@ -119,25 +119,28 @@ fn collect_path(ctx: &EvalCtx, path: &Value) -> Result<Vec<String>, ErrorStack> 
   Ok(out)
 }
 
+/// `Nil` stands for a missing entry. Maps along the path and the leaf are moved through when
+/// nothing else holds them, so the leaf callback can receive its value uniquely held.
 fn update_path(
-  cur: Option<&Value>,
+  cur: Value,
   path: &[String],
-  leaf: &mut dyn FnMut(Option<&Value>) -> Result<Value, ErrorStack>,
+  leaf: &mut dyn FnMut(Value) -> Result<Value, ErrorStack>,
 ) -> Result<Value, ErrorStack> {
   let Some((key, rest)) = path.split_first() else {
     return leaf(cur);
   };
   let mut map = match cur {
-    None | Some(Value::Nil) => ValueMap::default(),
-    Some(Value::Map(map)) => (**map).clone(),
-    Some(other) => {
+    Value::Nil => ValueMap::default(),
+    Value::Map(map) => Rc::unwrap_or_clone(map),
+    other => {
       return Err(ErrorStack::new(format!(
         "Cannot descend into path segment `{key}`; parent has type {:?}, expected map",
         other.get_type()
       )))
     }
   };
-  let new_child = update_path(map.get(key.as_str()), rest, leaf)?;
+  let child = map.take(key).unwrap_or_default();
+  let new_child = update_path(child, rest, leaf)?;
   map.insert(key.clone(), new_child);
   Ok(Value::Map(Rc::new(map)))
 }
@@ -170,32 +173,32 @@ pub(crate) fn get_in_impl(
 pub(crate) fn set_in_impl(
   ctx: &EvalCtx,
   arg_refs: &[ArgRef],
-  args: &[Value],
+  args: &mut [Value],
   kwargs: &FxHashMap<Sym, Value>,
 ) -> Result<Value, ErrorStack> {
   let path = collect_path(ctx, arg_refs[0].resolve(args, kwargs))?;
-  let val = arg_refs[1].resolve(args, kwargs).clone();
-  let map = arg_refs[2].resolve(args, kwargs);
-  update_path(Some(map), &path, &mut |_| Ok(val.clone()))
+  let mut val = Some(arg_refs[1].take(args, kwargs));
+  let map = arg_refs[2].take(args, kwargs);
+  update_path(map, &path, &mut |_| Ok(val.take().unwrap()))
 }
 
 pub(crate) fn update_in_impl(
   ctx: &EvalCtx,
   arg_refs: &[ArgRef],
-  args: &[Value],
+  args: &mut [Value],
   kwargs: &FxHashMap<Sym, Value>,
 ) -> Result<Value, ErrorStack> {
   let path = collect_path(ctx, arg_refs[0].resolve(args, kwargs))?;
-  let cb = arg_refs[1].resolve(args, kwargs).as_callable().unwrap();
-  let map = arg_refs[2].resolve(args, kwargs);
-  let default = arg_refs[3].resolve(args, kwargs);
-  update_path(Some(map), &path, &mut |cur| {
+  let cb = Rc::clone(arg_refs[1].resolve(args, kwargs).as_callable().unwrap());
+  let default = arg_refs[3].resolve(args, kwargs).clone();
+  let map = arg_refs[2].take(args, kwargs);
+  update_path(map, &path, &mut |cur| {
     let cur = match cur {
-      None | Some(Value::Nil) => default.clone(),
-      Some(val) => val.clone(),
+      Value::Nil => default.clone(),
+      val => val,
     };
     ctx
-      .invoke_callable(cb, &[cur], EMPTY_KWARGS)
+      .invoke_callable_owned(&cb, &mut [cur], EMPTY_KWARGS)
       .map_err(|err| err.wrap("Error in user-provided callback to `update_in`"))
   })
 }

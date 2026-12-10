@@ -101,6 +101,39 @@ fn try_take_dense(
   }
 }
 
+/// Planes of a texture arg for an op that writes into a copy of it, plus the handle to rebuild
+/// around them: moved out when the positional arg holds the only reference, copied otherwise.
+pub(crate) fn take_planes_for_write(
+  arg_ref: &ArgRef,
+  args: &mut [Value],
+  kwargs: &FxHashMap<Sym, Value>,
+) -> Result<(TextureHandle, Vec<Vec<f32>>), ErrorStack> {
+  let t = match arg_ref {
+    ArgRef::Positional(ix) => match std::mem::take(&mut args[*ix]) {
+      Value::Texture(t) => t,
+      _ => unreachable!(),
+    },
+    r => Rc::clone(r.resolve(args, kwargs).as_texture().unwrap()),
+  };
+  match try_take_dense(t) {
+    Ok((h, planes)) => {
+      let planes = planes
+        .into_iter()
+        .map(|p| match Rc::try_unwrap(p) {
+          Ok(p) => Ok(p.into_vec()),
+          Err(p) => {
+            let mut v = crate::tex_mem::try_reserve(p.len())?;
+            v.extend_from_slice(&p);
+            Ok(v)
+          }
+        })
+        .collect::<Result<_, ErrorStack>>()?;
+      Ok((h, planes))
+    }
+    Err(t) => Ok(((*t).clone(), t.try_copy_planes()?)),
+  }
+}
+
 pub(crate) fn texture_zip_owned(
   a: Rc<TextureHandle>,
   b: Rc<TextureHandle>,

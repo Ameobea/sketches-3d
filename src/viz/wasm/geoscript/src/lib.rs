@@ -2324,6 +2324,14 @@ pub enum ArgRef {
 }
 
 impl ArgRef {
+  /// The arg itself when the caller gave it up (positional), else a clone.
+  pub(crate) fn take(&self, args: &mut [Value], kwargs: &FxHashMap<Sym, Value>) -> Value {
+    match self {
+      ArgRef::Positional(ix) => std::mem::take(&mut args[*ix]),
+      r => r.resolve(args, kwargs).clone(),
+    }
+  }
+
   pub fn resolve<'a>(&'a self, args: &'a [Value], kwargs: &'a FxHashMap<Sym, Value>) -> &'a Value {
     match self {
       ArgRef::Positional(ix) => &args[*ix],
@@ -4369,6 +4377,26 @@ impl EvalCtx {
     let meta: &ResolvedBody = &closure.resolved;
     let mut slots_vec = self.get_frame_scratch();
     slots_vec.resize(meta.n_slots as usize, Value::Nil);
+    if meta.ident_params && kwargs.is_empty() && args.view().len() == closure.params.len() {
+      for param_ix in 0..closure.params.len() {
+        let arg = args.take(param_ix);
+        let val = match closure.param_hint(param_ix) {
+          Some(hint) => match hint.fit(self, &arg) {
+            Ok(fitted) => fitted.unwrap_or(arg),
+            Err(err) => {
+              self.restore_frame_scratch(slots_vec);
+              return Err(err.wrap(format!(
+                "Type error for positional closure arg `{:?}`",
+                closure.params[param_ix].ident.debug(self)
+              )));
+            }
+          },
+          None => arg,
+        };
+        slots_vec[meta.param_slots[param_ix] as usize] = val;
+      }
+      return self.run_closure_frame(callable, closure, RefCell::new(slots_vec));
+    }
     let slots = RefCell::new(slots_vec);
     let frame = FrameEnv {
       slots: &slots,

@@ -3219,6 +3219,7 @@ impl Renamer<'_> {
               .map(|(n, f)| Ok((*n, self.cap(*f, *loc)?)))
               .collect::<Result<_, CErr>>()?,
             param_slots: m.param_slots.clone(),
+            ident_params: m.ident_params,
           })),
           None => None,
         },

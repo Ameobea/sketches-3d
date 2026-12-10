@@ -11,8 +11,8 @@ use std::rc::Rc;
 use fxhash::FxHashMap;
 
 use crate::{
-  ArgRef, ErrorStack, EvalCtx, MipLevel, Plane, Sym, TextureHandle, TextureWrap, Value,
-  EMPTY_KWARGS,
+  builtins::texture::take_planes_for_write, ArgRef, ErrorStack, EvalCtx, MipLevel, Plane, Sym,
+  TextureHandle, TextureWrap, Value, EMPTY_KWARGS,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -691,39 +691,41 @@ fn resolve_blend_and_filter(
 
 pub(crate) fn blit_impl(
   arg_refs: &[ArgRef],
-  args: &[Value],
+  args: &mut [Value],
   kwargs: &FxHashMap<Sym, Value>,
 ) -> Result<Value, ErrorStack> {
-  let stamp = arg_refs[0].resolve(args, kwargs).as_texture().unwrap();
-  let base = arg_refs[1].resolve(args, kwargs).as_texture().unwrap();
+  let stamp = Rc::clone(arg_refs[0].resolve(args, kwargs).as_texture().unwrap());
   let (blend, filter) = resolve_blend_and_filter(arg_refs, args, kwargs, 2)?;
-
-  let mut planes = base.try_copy_planes()?;
+  let (base, mut planes) = take_planes_for_write(&arg_refs[1], args, kwargs)?;
   blit_into(
     &mut planes,
     base.width,
     base.height,
     base.channels,
     base.wrap,
-    stamp,
+    &stamp,
     blend,
     filter,
   )?;
-  Ok(Value::Texture(Rc::new(TextureHandle {
+  Ok(rebuilt(base, planes))
+}
+
+fn rebuilt(base: TextureHandle, planes: Vec<Vec<f32>>) -> Value {
+  Value::Texture(Rc::new(TextureHandle {
     storage: crate::TexStorage::from_plane_vecs(planes),
     mips: Default::default(),
-    ..(**base).clone()
-  })))
+    ..base
+  }))
 }
 
 /// Per-pixel alpha composite of two same-size textures. Unlike `blit` this carries no
 /// placement at all — texel (x, y) over texel (x, y) — so it always takes the aligned path.
 pub(crate) fn composite_impl(
   arg_refs: &[ArgRef],
-  args: &[Value],
+  args: &mut [Value],
   kwargs: &FxHashMap<Sym, Value>,
 ) -> Result<Value, ErrorStack> {
-  let top = arg_refs[0].resolve(args, kwargs).as_texture().unwrap();
+  let top = Rc::clone(arg_refs[0].resolve(args, kwargs).as_texture().unwrap());
   let bottom = arg_refs[1].resolve(args, kwargs).as_texture().unwrap();
   let blend = BlendMode::from_name(arg_refs[2].resolve(args, kwargs).as_str().unwrap())?;
   if (top.width, top.height) != (bottom.width, bottom.height) {
@@ -734,7 +736,7 @@ pub(crate) fn composite_impl(
     )));
   }
   let (val_ch, has_alpha) = channel_layout(top.channels, bottom.channels)?;
-  let mut planes = bottom.try_copy_planes()?;
+  let (bottom, mut planes) = take_planes_for_write(&arg_refs[1], args, kwargs)?;
   blit_aligned(
     &mut planes,
     bottom.width,
@@ -750,18 +752,14 @@ pub(crate) fn composite_impl(
     blend,
     Aligned { dx: 0, dy: 0 },
   );
-  Ok(Value::Texture(Rc::new(TextureHandle {
-    storage: crate::TexStorage::from_plane_vecs(planes),
-    mips: Default::default(),
-    ..(**bottom).clone()
-  })))
+  Ok(rebuilt(bottom, planes))
 }
 
 pub(crate) fn scatter_impl(
   ctx: &EvalCtx,
   def_ix: usize,
   arg_refs: &[ArgRef],
-  args: &[Value],
+  args: &mut [Value],
   kwargs: &FxHashMap<Sym, Value>,
 ) -> Result<Value, ErrorStack> {
   let (base_ix, blend_ix) = match def_ix {
@@ -769,13 +767,9 @@ pub(crate) fn scatter_impl(
     1 => (1, 2),
     _ => unimplemented!(),
   };
-  let base = arg_refs[base_ix]
-    .resolve(args, kwargs)
-    .as_texture()
-    .unwrap();
   let (blend, filter) = resolve_blend_and_filter(arg_refs, args, kwargs, blend_ix)?;
+  let (base, mut planes) = take_planes_for_write(&arg_refs[base_ix], args, kwargs)?;
   let (bw, bh, bch, bwrap) = (base.width, base.height, base.channels, base.wrap);
-  let mut planes = base.try_copy_planes()?;
 
   let mut blit_stamp = |val: &Value, ix: usize| -> Result<(), ErrorStack> {
     let stamp = val.as_texture().ok_or_else(|| {
@@ -816,11 +810,7 @@ pub(crate) fn scatter_impl(
     _ => unimplemented!(),
   }
 
-  Ok(Value::Texture(Rc::new(TextureHandle {
-    storage: crate::TexStorage::from_plane_vecs(planes),
-    mips: Default::default(),
-    ..(**base).clone()
-  })))
+  Ok(rebuilt(base, planes))
 }
 
 #[cfg(test)]

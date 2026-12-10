@@ -163,18 +163,19 @@ pub(crate) fn add_impl(def_ix: usize, lhs: Value, rhs: Value) -> Result<Value, E
     }
     4 => {
       // combine meshes w/o boolean operation
-      let lhs = lhs.as_mesh().unwrap();
-      let rhs = rhs.as_mesh().unwrap();
+      let (Value::Mesh(lhs), Value::Mesh(rhs)) = (lhs, rhs) else {
+        unreachable!()
+      };
+      let maybe_combined_aabb = match (&*lhs.aabb.borrow(), &*rhs.aabb.borrow()) {
+        (Some(a), Some(b)) => Some(a.union(b)),
+        _ => None,
+      };
+      let material = lhs.material.clone();
 
       let (mut combined, transform, inv) = crate::mesh_ops::mesh_ops::mesh_append_base(lhs);
       let r = &rhs.mesh;
       combined.reserve_exact(r.vertices.len(), r.faces.len(), r.edges.len());
       combined.append(r, &(inv * rhs.transform));
-
-      let maybe_combined_aabb = match (&*lhs.aabb.borrow(), &*rhs.aabb.borrow()) {
-        (Some(a), Some(b)) => Some(a.union(b)),
-        _ => None,
-      };
 
       Ok(Value::Mesh(Rc::new(MeshHandle {
         mesh: Rc::new(combined),
@@ -182,7 +183,7 @@ pub(crate) fn add_impl(def_ix: usize, lhs: Value, rhs: Value) -> Result<Value, E
         manifold_handle: Rc::new(ManifoldHandle::new_empty()),
         aabb: RefCell::new(maybe_combined_aabb),
         bvh: RefCell::new(None),
-        material: lhs.material.clone(),
+        material,
       })))
     }
     5 => translate_impl(
@@ -211,9 +212,11 @@ pub(crate) fn add_impl(def_ix: usize, lhs: Value, rhs: Value) -> Result<Value, E
     }
     // string + string
     9 => {
-      let a = lhs.as_str().unwrap();
-      let b = rhs.as_str().unwrap();
-      Ok(Value::String(format!("{a}{b}")))
+      let (Value::String(mut a), Value::String(b)) = (lhs, rhs) else {
+        unreachable!()
+      };
+      a.push_str(&b);
+      Ok(Value::String(a))
     }
     // vec4 + vec4
     10 => {
@@ -287,17 +290,22 @@ fn clampi(x: i64, lo: i64, hi: i64) -> i64 {
 
 /// `f` over every component of `v`.  `def_ix` follows the signature order shared by the
 /// componentwise math builtins: float, vec3, vec2, texture, vec4.
+/// Only a texture arg is taken (to reuse its planes in place); scalars and vectors are read.
 pub(crate) fn map_components(
   def_ix: usize,
-  v: &Value,
+  c: &mut BuiltinCall,
+  ix: usize,
   f: impl Fn(f32) -> f32,
 ) -> Result<Value, ErrorStack> {
   match def_ix {
-    0 => Ok(Value::Float(f(v.as_float().unwrap()))),
-    1 => Ok(Value::Vec3(v.as_vec3().unwrap().map(f))),
-    2 => Ok(Value::Vec2(v.as_vec2().unwrap().map(f))),
-    3 => texture::texture_map_unary(v.as_texture().unwrap(), f),
-    4 => Ok(Value::Vec4(Rc::new(v.as_vec4().unwrap().map(f)))),
+    0 => Ok(Value::Float(f(c.arg(ix).as_float().unwrap()))),
+    1 => Ok(Value::Vec3(c.arg(ix).as_vec3().unwrap().map(f))),
+    2 => Ok(Value::Vec2(c.arg(ix).as_vec2().unwrap().map(f))),
+    3 => match c.take(ix) {
+      Value::Texture(t) => texture::texture_map_unary_owned(t, f),
+      _ => unreachable!(),
+    },
+    4 => Ok(Value::Vec4(Rc::new(c.arg(ix).as_vec4().unwrap().map(f)))),
     _ => unimplemented!(),
   }
 }
@@ -8182,8 +8190,9 @@ fn join_meshes(
     }
   };
 
+  let material = base.material.clone();
   let (mut combined, out_transform, out_transform_inv) =
-    crate::mesh_ops::mesh_ops::mesh_append_base(&base);
+    crate::mesh_ops::mesh_ops::mesh_append_base(base);
 
   for val in iter {
     let rhs = match val? {
@@ -8201,7 +8210,7 @@ fn join_meshes(
   Ok(Value::Mesh(Rc::new(MeshHandle::new_with(
     Rc::new(combined),
     out_transform,
-    base.material.clone(),
+    material,
   ))))
 }
 
@@ -8465,15 +8474,16 @@ fn append_impl(
       let val = arg_refs[0].resolve(args, kwargs);
       let seq = arg_refs[1].resolve(args, kwargs).as_sequence().unwrap();
 
-      let mut inner = match seq_as_eager(&*seq) {
-        Some(eager) => eager.inner.to_vec(),
+      let mut inner: crate::seq::SeqBuf = match seq_as_eager(&*seq) {
+        Some(eager) => eager.inner.clone(),
         None => seq
           .consume(ctx)
           .collect::<Result<Vec<_>, _>>()
-          .map_err(|err| err.wrap("error produced during `collect`"))?,
+          .map_err(|err| err.wrap("error produced during `collect`"))?
+          .into(),
       };
       inner.push(val.clone());
-      Ok(Value::Sequence(Rc::new(EagerSeq::new(inner))))
+      Ok(Value::Sequence(Rc::new(EagerSeq::from_buf(inner))))
     }
     _ => unimplemented!(),
   }
@@ -8795,6 +8805,10 @@ impl BuiltinCall<'_> {
   pub fn arg(&self, ix: usize) -> &Value {
     self.arg_refs[ix].resolve(self.args, self.kwargs)
   }
+
+  pub fn take(&mut self, ix: usize) -> Value {
+    self.arg_refs[ix].take(self.args, self.kwargs)
+  }
 }
 
 #[inline(always)]
@@ -8830,7 +8844,7 @@ pub(crate) use builtin_fn;
 /// A math builtin that applies `$f` to every component of its only argument.
 macro_rules! componentwise {
   ($name:ident, $f:expr) => {
-    builtin_fn!($name, |c| map_components(c.def_ix, c.arg(0), $f))
+    builtin_fn!($name, |mut c| map_components(c.def_ix, &mut c, 0, $f))
   };
 }
 pub(crate) use componentwise;

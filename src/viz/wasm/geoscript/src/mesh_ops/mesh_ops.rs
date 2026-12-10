@@ -13,14 +13,19 @@ use wasm_bindgen::prelude::wasm_bindgen;
 use crate::ErrorStack;
 use crate::MeshHandle;
 
-/// Clone of `m.mesh` plus the frame (transform, inverse) other meshes get appended into. A
-/// singular transform (e.g. zero scale) is baked in so the frame stays invertible.
-pub(crate) fn mesh_append_base(m: &MeshHandle) -> (LinkedMesh<()>, Mat4, Mat4) {
-  let mut mesh = (*m.mesh).clone();
-  match m.transform.try_inverse() {
-    Some(inv) => (mesh, m.transform, inv),
+/// `m`'s mesh data (moved out when nothing else holds it) plus the frame (transform, inverse)
+/// other meshes get appended into. A singular transform (e.g. zero scale) is baked in so the
+/// frame stays invertible.
+pub(crate) fn mesh_append_base(m: Rc<MeshHandle>) -> (LinkedMesh<()>, Mat4, Mat4) {
+  let transform = m.transform;
+  let mut mesh = match Rc::try_unwrap(m) {
+    Ok(h) => Rc::unwrap_or_clone(h.mesh),
+    Err(m) => (*m.mesh).clone(),
+  };
+  match transform.try_inverse() {
+    Some(inv) => (mesh, transform, inv),
     None => {
-      mesh.bake_transform(m.transform);
+      mesh.bake_transform(transform);
       (mesh, Mat4::identity(), Mat4::identity())
     }
   }

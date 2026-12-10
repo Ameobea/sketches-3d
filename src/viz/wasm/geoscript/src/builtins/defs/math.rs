@@ -319,10 +319,9 @@ pub const DEFS: &[FnDef] = &[
       ),
     ]),
   def("add")
-    .imp(builtin_fn!(add, |c| {
-      let lhs = c.arg(0);
-      let rhs = c.arg(1);
-      add_impl(c.def_ix, lhs.clone(), rhs.clone())
+    .imp(builtin_fn!(add, |mut c| {
+      let (lhs, rhs) = (c.take(0), c.take(1));
+      add_impl(c.def_ix, lhs, rhs)
     }))
     .sigs(sigs![
       sig(
@@ -436,10 +435,9 @@ pub const DEFS: &[FnDef] = &[
       ),
     ]),
   def("sub")
-    .imp(builtin_fn!(sub, |c| {
-      let lhs = c.arg(0);
-      let rhs = c.arg(1);
-      sub_impl(c.ctx, c.def_ix, lhs.clone(), rhs.clone())
+    .imp(builtin_fn!(sub, |mut c| {
+      let (lhs, rhs) = (c.take(0), c.take(1));
+      sub_impl(c.ctx, c.def_ix, lhs, rhs)
     }))
     .sigs(sigs![
       sig(
@@ -562,10 +560,9 @@ pub const DEFS: &[FnDef] = &[
       ),
     ]),
   def("mul")
-    .imp(builtin_fn!(mul, |c| {
-      let lhs = c.arg(0);
-      let rhs = c.arg(1);
-      mul_impl(c.def_ix, lhs.clone(), rhs.clone())
+    .imp(builtin_fn!(mul, |mut c| {
+      let (lhs, rhs) = (c.take(0), c.take(1));
+      mul_impl(c.def_ix, lhs, rhs)
     }))
     .sigs(sigs![
       sig(
@@ -701,10 +698,9 @@ pub const DEFS: &[FnDef] = &[
       ),
     ]),
   def("div")
-    .imp(builtin_fn!(div, |c| {
-      let lhs = c.arg(0);
-      let rhs = c.arg(1);
-      div_impl(c.def_ix, lhs.clone(), rhs.clone())
+    .imp(builtin_fn!(div, |mut c| {
+      let (lhs, rhs) = (c.take(0), c.take(1));
+      div_impl(c.def_ix, lhs, rhs)
     }))
     .sigs(sigs![
       sig(
@@ -793,10 +789,9 @@ pub const DEFS: &[FnDef] = &[
       ),
     ]),
   def("mod")
-    .imp(builtin_fn!(mod, |c| {
-      let lhs = c.arg(0);
-      let rhs = c.arg(1);
-      mod_impl(c.def_ix, lhs.clone(), rhs.clone())
+    .imp(builtin_fn!(mod, |mut c| {
+      let (lhs, rhs) = (c.take(0), c.take(1));
+      mod_impl(c.def_ix, lhs, rhs)
     }))
     .sigs(sigs![
       sig("int", "a % b", args![arg("a", "int"), arg("b", "int"),]),
@@ -960,14 +955,14 @@ pub const DEFS: &[FnDef] = &[
       ),
     ]),
   def("clamp")
-    .imp(builtin_fn!(clamp, |c| {
-      let (min, max, value) = (c.arg(0), c.arg(1), c.arg(2));
+    .imp(builtin_fn!(clamp, |mut c| {
+      let (min, max) = (c.arg(0), c.arg(1));
       if c.def_ix == 0 {
         let (min, max) = (min.as_int().unwrap(), max.as_int().unwrap());
-        return Ok(Value::Int(clampi(value.as_int().unwrap(), min, max)));
+        return Ok(Value::Int(clampi(c.arg(2).as_int().unwrap(), min, max)));
       }
       let (min, max) = (min.as_float().unwrap(), max.as_float().unwrap());
-      map_components(c.def_ix - 1, value, |x| clampf(x, min, max))
+      map_components(c.def_ix - 1, &mut c, 2, |x| clampf(x, min, max))
     }))
     .sigs(sigs![
       sig(
@@ -1254,9 +1249,9 @@ pub const DEFS: &[FnDef] = &[
       ),
     ]),
   def("pow")
-    .imp(builtin_fn!(pow, |c| {
+    .imp(builtin_fn!(pow, |mut c| {
       let exponent = c.arg(1).as_float().unwrap();
-      map_components(c.def_ix, c.arg(0), |x| dmath::powf(x, exponent))
+      map_components(c.def_ix, &mut c, 0, |x| dmath::powf(x, exponent))
     }))
     .sigs(sigs![
       // TODO: should split into int and float versions
@@ -1522,8 +1517,8 @@ pub const DEFS: &[FnDef] = &[
       ),
     ]),
   def("fix_float")
-    .imp(builtin_fn!(fix_float, |c| {
-      map_components(c.def_ix, c.arg(0), |x| if x.is_normal() { x } else { 0. })
+    .imp(builtin_fn!(fix_float, |mut c| {
+      map_components(c.def_ix, &mut c, 0, |x| if x.is_normal() { x } else { 0. })
     }))
     .sigs(sigs![
       sig(

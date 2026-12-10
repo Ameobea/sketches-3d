@@ -3,8 +3,8 @@ use crate::builtins::*;
 
 pub const DEFS: &[FnDef] = &[
   def("fold")
-    .imp(builtin_fn!(fold, |c| {
-      let initial_val = c.arg(0).clone();
+    .imp(builtin_fn!(fold, |mut c| {
+      let initial_val = c.take(0);
       let fn_value = c.arg_refs[1]
         .resolve(c.args, c.kwargs)
         .as_callable()

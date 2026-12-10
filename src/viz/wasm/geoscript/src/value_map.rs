@@ -100,6 +100,18 @@ impl ValueMap {
     }
   }
 
+  /// Moves the value at `key` out, leaving `Nil` in its slot (entry order is kept).
+  pub fn take(&mut self, key: &str) -> Option<Value> {
+    self.holds_callable.take();
+    match &mut self.repr {
+      Repr::Small(v) => v
+        .iter_mut()
+        .find(|(k, _)| k == key)
+        .map(|(_, val)| std::mem::take(val)),
+      Repr::Big(m) => m.get_mut(key).map(std::mem::take),
+    }
+  }
+
   pub fn remove(&mut self, key: &str) -> Option<Value> {
     self.holds_callable.take();
     match &mut self.repr {

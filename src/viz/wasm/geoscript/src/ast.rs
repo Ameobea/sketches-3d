@@ -897,6 +897,8 @@ pub struct ResolvedBody {
   /// Starting frame slot per param; pattern params occupy a contiguous run of slots in
   /// `visit_idents` order.
   pub param_slots: Vec<u16>,
+  /// Every param is a plain identifier, so positional args bind one slot each.
+  pub ident_params: bool,
 }
 
 pub(crate) fn next_resolved_body_id() -> u64 {

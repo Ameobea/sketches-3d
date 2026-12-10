@@ -319,6 +319,9 @@ impl Resolver {
       n_slots: cctx.next_slot as u16,
       captures: cctx.captures,
       param_slots,
+      ident_params: params
+        .iter()
+        .all(|p| matches!(p.ident, crate::ast::DestructurePattern::Ident(..))),
     })
   }
 }

@@ -115,13 +115,7 @@ fn main() {
       Some(err) if err.is_empty() => {}
       Some(err) => println!(
         "{name}\tFAIL\t{}",
-        err
-          .lines()
-          .next()
-          .unwrap_or("")
-          .chars()
-          .take(160)
-          .collect::<String>()
+        err.lines().map(str::trim).collect::<Vec<_>>().join(" | ")
       ),
       None => {
         let (p, o, e) = (median(&mut parse), median(&mut opt), median(&mut eval));

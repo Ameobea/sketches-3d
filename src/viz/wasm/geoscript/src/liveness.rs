@@ -333,3 +333,46 @@ out = 0..4 | fold(base, |m, i| m | set_attr("w", |p| p.x * i) | compute_normals(
     assert_eq!(MESH_DATA_TAKES.get(), 7);
   }
 }
+
+#[cfg(test)]
+mod consume_tests {
+  use crate::{parse_and_eval_program, Value};
+
+  /// In-place edits only ever touch uniquely-held inputs: every shared source here keeps its
+  /// value while the loops that consume their own accumulators produce the right results.
+  #[test]
+  fn shared_inputs_survive_in_place_edits() {
+    let src = r#"
+base = [1, 2]
+a = base | append(3)
+b = 0..3 | fold(base, |acc, i| acc | append(i))
+m0 = {xs: [1], n: 0}
+m1 = 0..3 | fold(m0, |m, i| update_in(["xs"], |xs| xs | append(i), m))
+s0 = "ab"
+s1 = 0..3 | fold(s0, |s, i| s + "c")
+mesh0 = box(1)
+mesh1 = 0..3 | fold(mesh0, |acc, i| acc + (box(1) | translate(i * 3, 0, 0)))
+t0 = texture(4, 4, |uv| uv.x)
+t1 = 0..3 | fold(t0, |t, i| t | sin | abs)
+canvas = texture(8, 8, |uv| 0.)
+c1 = 0..2 | fold(canvas, |acc, i| blit(texture(2, 2, |uv| 1.), acc))
+r = [len(base), len(a), len(b), len(m0.xs), len(m1.xs), s0, s1, len(mesh0 | verts), len(mesh1 | verts)]
+"#;
+    let ctx = parse_and_eval_program(src).unwrap();
+    let Value::Sequence(r) = ctx.get_global("r").unwrap() else {
+      panic!()
+    };
+    assert_eq!(
+      format!("{:?}", crate::seq_as_eager(&*r).unwrap().inner),
+      "[Int(2), Int(3), Int(5), Int(1), Int(4), String(ab), String(abccc), Int(8), Int(32)]"
+    );
+    let sum = |name: &str| match ctx.get_global(name).unwrap() {
+      Value::Texture(t) => t.as_interleaved().iter().sum::<f32>(),
+      v => panic!("{v:?}"),
+    };
+    assert!((sum("t0") - 16. * 0.5).abs() < 1e-4);
+    assert!(sum("t1") < sum("t0"));
+    assert_eq!(sum("canvas"), 0.);
+    assert!(sum("c1") > 0.);
+  }
+}
