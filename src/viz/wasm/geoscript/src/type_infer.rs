@@ -370,8 +370,8 @@ pub mod record {
       }
       for scheme in open {
         done.insert(Rc::as_ptr(&scheme));
-        let unknown = vec![AbstractType::Unknown; scheme.params.len()];
-        instantiate(ctx, &scheme, unknown, scheme.type_vars.clone());
+        let hinted = scheme.shape.params.iter().map(|p| p.ty.clone()).collect();
+        instantiate(ctx, &scheme, hinted, scheme.type_vars.clone());
       }
     }
     ON.set(outer.1);
@@ -512,27 +512,37 @@ fn infer_expr_inner(ctx: &EvalCtx, env: &mut TypeEnv, expr: &Expr) -> AbstractTy
       // each branch runs knowing how the nil tests before it came out
       let depth = env.frames.len();
       let mut ty = AbstractType::NEVER;
+      let mut exhausted = false;
       let conds =
         std::iter::once((&**cond, &**then)).chain(else_if_exprs.iter().map(|(c, e)| (c, e)));
       for (cond, branch) in conds {
         infer_expr(ctx, env, cond);
         let narrowed = nil_test(env, cond);
         env.push_scope();
-        if let Some((name, is_nil, not_nil)) = &narrowed {
-          env.define(*name, is_nil.clone());
-          ty = merge_types(&ty, &infer_branch(ctx, env, branch));
-          env.define(*name, not_nil.clone());
+        if let Some((name, holds, fails)) = &narrowed {
+          // a branch the test rules out for these types is never entered
+          if !matches!(holds, AbstractType::Prim(0)) {
+            env.define(*name, holds.clone());
+            ty = merge_types(&ty, &infer_branch(ctx, env, branch));
+          }
+          env.define(*name, fails.clone());
+          if matches!(fails, AbstractType::Prim(0)) {
+            exhausted = true;
+            break;
+          }
         } else {
           ty = merge_types(&ty, &infer_branch(ctx, env, branch));
         }
       }
-      ty = merge_types(
-        &ty,
-        &match else_expr {
-          Some(else_expr) => infer_branch(ctx, env, else_expr),
-          None => AbstractType::of(ArgType::Nil),
-        },
-      );
+      if !exhausted {
+        ty = merge_types(
+          &ty,
+          &match else_expr {
+            Some(else_expr) => infer_branch(ctx, env, else_expr),
+            None => AbstractType::of(ArgType::Nil),
+          },
+        );
+      }
       env.frames.truncate(depth);
       ty
     }

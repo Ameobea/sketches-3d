@@ -579,20 +579,24 @@ fn refine_height(
       return Ok(if free { Crease::Slid(k) } else { Crease::None });
     }
     let d = d_at(t)?;
-    // A seam edge's coincident copies split with it, at the one point.
-    let mut copies: SmallVec<[(EdgeKey, VertexKey); 2]> = SmallVec::from_slice(&[(ek, a)]);
+    // A seam edge's coincident copies split with it, at the one point.  Held by endpoints: a
+    // split re-keys the other edges of the faces it replaces.
+    let mut copies: SmallVec<[[VertexKey; 2]; 2]> = SmallVec::from_slice(&[[a, b]]);
     if e.faces.len() == 1 {
       let twins = twins.borrow();
       let (ta, tb) = (&twins[&bits(pa)], &twins[&bits(pb)]);
       let pairs = ta.iter().flat_map(|&x| tb.iter().map(move |&y| (x, y)));
       copies.extend(pairs.filter_map(|(x, y)| {
         let k = out.get_edge_key([x, y])?;
-        (k != ek && out.edges[k].faces.len() == 1).then_some((k, x))
+        (k != ek && out.edges[k].faces.len() == 1).then_some([x, y])
       }));
     }
     let h = height.at(ctx, target, n, d).map_err(wrap_err)?;
     let mut vm = None;
-    for (k, start) in copies {
+    for [start, end] in copies {
+      let Some(k) = out.get_edge_key([start, end]) else {
+        continue;
+      };
       let v = out.split_edge_cb(
         k,
         EdgeSplitPos {

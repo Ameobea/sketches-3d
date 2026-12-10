@@ -765,6 +765,8 @@ fine = grid(4, 1) | displace(bump, refine=0.005, min_edge=0.02)
 bent = grid(4, 1) | warp(|p| v3(p.x, sin(p.x * 2), p.z), refine=0.01, min_edge=0.02)
 ramp = grid(4, 1) | displace(|p| 0.5 * p.x, split_seams=true)
 welded = box(2) | displace(|p| 0.1 * abs(p.x), refine=0.01, min_edge=0.1)
+// a zero-area face holding a crease edge and its seam twin
+sliver = mesh([v3(-1,0,0), v3(1,0,0), v3(1,0,0), v3(0,0,1)], [0,1,2, 1,3,2]) | displace(|p| abs(p.x) * 0.3, refine=0.01)
 "#,
   )
   .unwrap();

@@ -7758,6 +7758,26 @@ fn test_hints_check_elements_and_function_shapes() {
       "does not match",
     ),
     ("f = |x|: seq<int> [x]\nf(1.5)", "sequence element 0"),
+    // nothing holds a builtin's callers to the hinted param types
+    (
+      "k = |g: <|int|: int>, x| g(x) + 1\nm = {f: abs, x: -2.5}\nk(m.f, m.x)",
+      "Type error for return value",
+    ),
+    // a closure already stamped with another function type
+    (
+      "k = |h: <|int|: str>, x| h(x) + \"a\"\nf: <|int|: int> = |x| x\nm = {f: f}\nk(m.f, 1)",
+      "Type error for return value",
+    ),
+    // too few arguments to a builtin held to a function type leave a partial
+    (
+      "k = |n: int| { f: <|int, int|: int> = add\ng = f(n)\ng + 1 }\nm = {a: 1}\nk(m.a)",
+      "No valid function signature",
+    ),
+    // a callback wanting more arguments than `map` passes yields partials, not ints
+    (
+      "f = |n: int| { xs = 0..n -> |x, i, k| x * 2\nys = xs -> |y| y + 1\nys | collect }\nf(2)",
+      "No valid function signature",
+    ),
   ] {
     let err = out(src).unwrap_err();
     assert!(format!("{err}").contains(needle), "{src}: {err}");

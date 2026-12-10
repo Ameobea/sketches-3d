@@ -82,8 +82,9 @@ impl DynamicCallable for CheckedFn {
     }
   }
 
+  /// Given too few arguments the result is a partial, not the declared return.
   fn get_return_type_hint(&self) -> Option<ArgType> {
-    self.sig.ret.single
+    None
   }
 }
 
@@ -183,8 +184,10 @@ fn fit_callable(
           sig.params.len()
         )));
       }
-      if closure.stamp.is_some() {
-        return Ok(None);
+      match &closure.stamp {
+        Some(stamp) if Rc::ptr_eq(stamp, sig) => return Ok(None),
+        Some(_) => return Ok(Some(checked_fn(callable, sig))),
+        None => {}
       }
       Ok(Some(Value::Callable(Rc::new(Callable::Closure(Closure {
         stamp: Some(Rc::clone(sig)),
@@ -211,11 +214,9 @@ fn fit_callable(
           "Builtin `{name}` does not fit the function type: {err}"
         )));
       }
-      // what the signatures say it returns for these arguments needs no checking per call
-      let proven = !sig.ret.is_deep()
-        && !matches!(resolved.return_ty, AbstractType::Unknown)
-        && resolved.return_ty.possible_type_flags() & !sig.ret.mask == 0;
-      Ok((!proven).then(|| checked_fn(callable, sig)))
+      // Nothing holds callers to the param types, so the return is checked per call even when
+      // the signatures prove it for conforming arguments.
+      Ok(Some(checked_fn(callable, sig)))
     }
     Callable::Dynamic { inner, .. } => {
       let same = inner

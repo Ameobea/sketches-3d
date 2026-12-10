@@ -709,7 +709,9 @@ pub(crate) fn mod_impl(def_ix: usize, lhs: Value, rhs: Value) -> Result<Value, E
       // int % int
       let a = lhs.as_int().unwrap();
       let b = rhs.as_int().unwrap();
-      Ok(Value::Int(a % b))
+      a.checked_rem(b)
+        .map(Value::Int)
+        .ok_or_else(|| ErrorStack::new("Integer modulo by zero"))
     }
     1 => {
       // float % float

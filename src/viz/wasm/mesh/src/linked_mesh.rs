@@ -3429,8 +3429,10 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
     let dir = dir.normalize();
 
     let face_keys: Vec<FaceKey> = self.faces.keys().collect();
-    let mut edge_events: FxHashMap<EdgeKey, (f32, u32)> = FxHashMap::default();
-    let mut interior_events: Vec<(FaceKey, Vec3, [f32; 3])> = Vec::new();
+    // Edges are keyed by endpoints and faces by versioned key: a split re-keys the edges and
+    // faces around it.
+    let mut edge_events: FxHashMap<[VertexKey; 2], (f32, u32)> = FxHashMap::default();
+    let mut interior_events = Vec::new();
 
     for face_key in face_keys {
       let face = &self.faces[face_key];
@@ -3448,25 +3450,28 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
         } => {
           let edge_key = face.edges[face_edge_ix];
           let face_v0 = face.vertices[face_edge_ix];
-          let edge_v0 = self.edges[edge_key].vertices[0];
-          let t_canonical = if face_v0 == edge_v0 {
+          let edge_vtxs = self.edges[edge_key].vertices;
+          let t_canonical = if face_v0 == edge_vtxs[0] {
             t_along
           } else {
             1. - t_along
           };
-          let entry = edge_events.entry(edge_key).or_insert((0., 0));
+          let entry = edge_events.entry(edge_vtxs).or_insert((0., 0));
           entry.0 += t_canonical;
           entry.1 += 1;
         }
         LineTriHit::Interior { point, bary } => {
-          interior_events.push((face_key, point, bary));
+          interior_events.push((self.faces.versioned(face_key), point, bary));
         }
       }
     }
 
-    for (edge_key, (sum_t, count)) in edge_events {
+    for (vtxs, (sum_t, count)) in edge_events {
+      let Some(edge_key) = self.get_edge_key(vtxs) else {
+        continue;
+      };
       let t_avg = (sum_t / count as f32).clamp(0., 1.);
-      let start_vtx_key = self.edges[edge_key].vertices[0];
+      let start_vtx_key = vtxs[0];
       self.split_edge(
         edge_key,
         EdgeSplitPos {
@@ -3480,7 +3485,7 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
     for (face_key, point, bary) in interior_events {
       // Skip if a prior edge_event already removed this face (adjacent-face classifier
       // disagreement near a shared edge under f32 jitter).
-      if self.faces.contains_key(face_key) {
+      if let Some(face_key) = self.faces.resolve(face_key) {
         self.split_face_interior(face_key, point, bary);
       }
     }
@@ -4939,6 +4944,18 @@ mod tests {
       .expect("Mesh should remain manifold after edge-hit skewer");
     // 12 base tris, top+bottom diagonal edge splits each turn 2 tris into 4 (+2 each, +4 total)
     assert_eq!(mesh.faces.len(), 16);
+  }
+
+  #[test]
+  fn skewer_edge_hit_removes_neighbors_interior_hit() {
+    let mut mesh: LinkedMesh<()> = LinkedMesh::new_box(2., 2., 2.);
+    mesh.subdivide_by_line(Vec3::new(0.99, 1., 0.3), Vec3::new(1., -3., 0.), 0.02);
+    mesh
+      .check_is_manifold::<true>()
+      .expect("Mesh should remain manifold after mixed edge/interior skewer");
+    let area: f32 = mesh.faces.values().map(|f| f.area(&mesh.vertices)).sum();
+    assert_eq!(mesh.faces.len(), 14);
+    assert!((area - 24.).abs() < 1e-3);
   }
 
   #[test]

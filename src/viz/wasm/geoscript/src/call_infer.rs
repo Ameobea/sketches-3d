@@ -474,13 +474,16 @@ pub(crate) fn solve_vars(
         _ => &[],
       };
       let required = takes.iter().filter(|param| !param.has_default).count();
+      let padded = required > passed.len();
       passed.resize(passed.len().max(required), AbstractType::Unknown);
       let call = resolve_call(ctx, arg, &passed, &[]);
       if call.error.is_some() {
         return Err(());
       }
-      // a callable still waiting for arguments is not what the builtin gets back
+      // A callable still waiting for arguments is not what the builtin gets back, and only
+      // some builtins pass the extra arguments a padded closure completes with.
       let returned = match call.return_ty {
+        _ if padded => AbstractType::Unknown,
         AbstractType::PartiallyApplied(_) => AbstractType::Unknown,
         ty => ty,
       };
