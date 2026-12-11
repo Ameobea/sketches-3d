@@ -34,7 +34,8 @@ let geoscriptReplWasmURL: string | null = null;
 
 let geoscriptModule: WebAssembly.Module | null = null;
 let cores: { tokens: CoreTokens; owner: number } | null = null;
-const wasmMemory = Promise.withResolvers<WebAssembly.Memory>();
+let trapped = false;
+const wasm = Promise.withResolvers<Geoscript.InitOutput>();
 
 const initGeoscript = async (module?: WebAssembly.Module) => {
   if (!geoscriptReplWasmURL) {
@@ -42,7 +43,7 @@ const initGeoscript = async (module?: WebAssembly.Module) => {
   }
   // With the `<link rel="preload">` from the scene route, the fetch is a cache hit.
   geoscriptModule = module ?? (await WebAssembly.compileStreaming(fetch(geoscriptReplWasmURL)));
-  wasmMemory.resolve((await Geoscript.default({ module_or_path: geoscriptModule })).memory);
+  wasm.resolve(await Geoscript.default({ module_or_path: geoscriptModule }));
   return Geoscript;
 };
 
@@ -600,13 +601,15 @@ const methods = {
   },
   /** What kernel helpers need to attach to this instance; null for a single-threaded build. */
   kernelMemory: async (ctl: HelperCtl, slot: number) => {
-    const memory = await wasmMemory.promise;
+    const { memory } = await wasm.promise;
     if (!(memory.buffer instanceof SharedArrayBuffer)) {
       return null;
     }
     setKernelHost(ctl, slot);
     return { module: geoscriptModule!, memory };
   },
+  /** Arms a kernel-helper fault for the failure-path tests; see `geoscript_par_fault`. */
+  parFault: async (mode: number) => (await wasm.promise).geoscript_par_fault(mode),
   /** The compiled geoscript module, for instantiating further workers without recompiling. */
   getModule: async () => {
     await initPromise;
@@ -638,7 +641,8 @@ const methods = {
    * Claims units off the shared `claim` counter until none are left, running each unit's jobs
    * back to back and streaming results to `onResult` (a `Comlink.proxy`) without waiting for the
    * main thread. Several workers may be handed the same `units` + `claim`. A wasm trap leaves
-   * this instance unusable: returns the ids left unrun in the claimed unit, else `null`.
+   * this instance unusable: returns the ids left unrun in the claimed unit, else `null`; batches
+   * that reach it before the main thread replaces it claim nothing and return `[]`.
    */
   runUnits: async (
     ctxPtr: number,
@@ -647,6 +651,9 @@ const methods = {
     onResult: (id: string, payload: WorkerRunPayload) => void
   ): Promise<string[] | null> => {
     try {
+      if (trapped) {
+        return [];
+      }
       for (;;) {
         const unit = units[Atomics.add(claim, 0, 1)];
         if (!unit) {
@@ -666,6 +673,7 @@ const methods = {
             console.error('[geoscriptWorker] onResult failed:', err)
           );
           if (wasmTrap) {
+            trapped = true;
             return unit.slice(i + 1).map(j => j.id);
           }
         }

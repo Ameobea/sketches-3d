@@ -24,8 +24,7 @@ use crate::{ArgRef, EvalCtx, Value};
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen(module = "src/geoscript/manifold")]
 extern "C" {
-  /// Lane maps per `lane_map`, with a fill value per union lane for the lanes an operand lacks;
-  /// `num_prop` counts xyz plus the union lanes.
+  /// Lane maps per `lane_map`, with a fill value per union lane for the lanes an operand lacks.
   pub fn apply_boolean(
     a_handle: usize,
     a_transform: &[f32],
@@ -35,7 +34,6 @@ extern "C" {
     b_transform: &[f32],
     b_lane_map: &[i32],
     b_fill: &[f32],
-    num_prop: u32,
     op: u8,
     handle_only: bool,
   ) -> Vec<u8>;
@@ -642,8 +640,6 @@ pub(crate) fn apply_mesh_boolean_op(
     .map_err(|err| err.wrap("Error applying mesh boolean op"))?;
   let (a_layout, b_layout) = (a.manifold_handle.layout(), b.manifold_handle.layout());
   let (union, [(a_map, a_fill), (b_map, b_fill)]) = boolean_lanes(&a_layout, &b_layout, tag)?;
-  let num_prop = 3 + union.iter().map(|s| s.lanes).sum::<usize>();
-
   let encoded_output = apply_boolean(
     a_handle,
     a.transform.as_slice(),
@@ -653,7 +649,6 @@ pub(crate) fn apply_mesh_boolean_op(
     b.transform.as_slice(),
     &b_map,
     &b_fill,
-    num_prop as u32,
     op as u8,
     handle_only,
   );

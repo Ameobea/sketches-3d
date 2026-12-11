@@ -161,15 +161,14 @@ export const create_manifold = (
 };
 
 // Re-lays an operand's property lanes onto the boolean's union layout (see `lane_map` in Rust).
-const widenProps = (m: Manifold, laneMap: Int32Array, fill: Float32Array, numProp: number): Manifold => {
-  const lanes = numProp - 3;
-  const identity = m.numProp() === lanes && laneMap.every((src, k) => src === k);
-  if (identity) return m;
-  return m.setProperties(lanes, (newProp, _pos, oldProp) => {
-    for (let k = 0; k < lanes; k += 1) {
-      newProp[k] = laneMap[k] < 0 ? fill[k] : oldProp[laneMap[k]];
-    }
-  });
+const widenProps = (m: Manifold, laneMap: Int32Array, fill: Float32Array): Manifold => {
+  // Asking `m` for its own lane count would evaluate it, and a fold's accumulator has to stay a
+  // lazy node for Manifold to union the whole chain as one batch.
+  if (laneMap.every((src, k) => src === k)) return m;
+  return (m as Manifold & { remapProperties(map: Int32Array, fill: Float32Array): Manifold }).remapProperties(
+    laneMap,
+    fill
+  );
 };
 
 export const apply_boolean = (
@@ -181,7 +180,6 @@ export const apply_boolean = (
   bTransform: Float32Array,
   bLaneMap: Int32Array,
   bFill: Float32Array,
-  numProp: number,
   op: BooleanOperation,
   handleOnly: boolean
 ): Uint8Array => {
@@ -199,7 +197,7 @@ export const apply_boolean = (
     }
     const moved = mesh.transform([...transform] as Mat4);
     temps.add(moved);
-    const widened = widenProps(moved, laneMap, fill, numProp);
+    const widened = widenProps(moved, laneMap, fill);
     temps.add(widened);
     return widened;
   };

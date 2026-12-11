@@ -29,7 +29,7 @@ test('booleans free every temporary manifold, including when they throw', async 
   const proto = Object.getPrototypeOf(probe);
   const handleProto = Object.getPrototypeOf(proto);
   probe.delete();
-  for (const name of ['transform', 'setProperties']) {
+  for (const name of ['transform', 'remapProperties']) {
     const orig = proto[name];
     proto[name] = function (...args: unknown[]) {
       live += 1;
@@ -57,10 +57,10 @@ test('booleans free every temporary manifold, including when they throw', async 
   const lanes = new Int32Array(),
     fill = new Float32Array();
 
-  assert.throws(() => apply_boolean(a, ident, lanes, fill, 12345, ident, lanes, fill, 3, 0, true));
+  assert.throws(() => apply_boolean(a, ident, lanes, fill, 12345, ident, lanes, fill, 0, true));
   assert.equal(live, 0);
 
-  const encoded = apply_boolean(a, ident, lanes, fill, b, ident, lanes, fill, 3, 0, true);
+  const encoded = apply_boolean(a, ident, lanes, fill, b, ident, lanes, fill, 0, true);
   assert.equal(live, 1, 'only the registered result survives');
   drop_mesh_handle(new Uint32Array(encoded.buffer)[2]);
   assert.equal(live, 0);

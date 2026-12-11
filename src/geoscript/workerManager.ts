@@ -2,7 +2,7 @@ import * as Comlink from 'comlink';
 import GeoscriptWorker from 'src/geoscript/geoscriptWorker.worker?worker';
 import { takePrespawnedGeoscriptWorker } from './prespawnWorker';
 import type { GeoscriptWorkerMethods } from './geoscriptWorker.worker';
-import { getCoreTokens, nextCoreOwner, releaseCores } from './coreTokens';
+import { getCoreTokens, nextCoreOwner } from './coreTokens';
 import { attachHelpers, getHelperCtl, releaseHelperSlot, takeHelperSlot } from './kernelHelpers';
 
 export class WorkerManager {
@@ -34,8 +34,7 @@ export class WorkerManager {
   /** A worker killed mid-run can't give its core tokens back itself. */
   private killWorker(): void {
     this.rawWorker!.terminate();
-    releaseCores(getCoreTokens(), this.coreOwner);
-    releaseHelperSlot(this.helperSlot);
+    releaseHelperSlot(this.helperSlot, this.coreOwner);
     this.helperSlot = -1;
   }
 

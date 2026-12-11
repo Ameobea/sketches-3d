@@ -64,10 +64,11 @@ export const attachHelpers = (slot: number, module: WebAssembly.Module, memory: 
 
 /**
  * The owner may have died holding a lock the helpers share with it (the allocator's is a bare
- * spin lock), which wedges any helper still in its region for good: replace those.
+ * spin lock), which wedges any helper still in its region for good: replace those. Termination
+ * is asynchronous, so the owner may also have taken a core or posted a region after its release.
  */
-const reap = (slot: number) => {
-  helpers!.forEach((helper, i) => {
+const reap = (slot: number, owner: number) => {
+  helpers?.forEach((helper, i) => {
     if (Atomics.load(whereabouts, i) !== slot + 1) {
       return;
     }
@@ -76,24 +77,25 @@ const reap = (slot: number) => {
     Atomics.store(whereabouts, i, 0);
     helpers![i] = spawnHelper(i);
   });
+  releaseCores(getCoreTokens(), owner);
+  Atomics.store(getHelperCtl(), slotBase(slot) + JOB, 0);
   Atomics.store(getHelperCtl(), slotBase(slot) + REFS, 0);
   taken.delete(slot);
 };
 
-/** For an instance that is going away, possibly mid-region: helpers still in it stop claiming. */
-export const releaseHelperSlot = (slot: number) => {
+/** For a terminated instance, possibly mid-region: helpers still in it stop claiming. */
+export const releaseHelperSlot = (slot: number, owner: number) => {
+  releaseCores(getCoreTokens(), owner);
   const job = Atomics.exchange(getHelperCtl(), slotBase(slot) + JOB, 0);
   const memory = attached.get(slot)?.memory;
-  if (!memory) {
-    taken.delete(slot);
-    return;
+  if (memory) {
+    attached.delete(slot);
+    if (job) {
+      Atomics.store(new Int32Array(memory.buffer), job >> 2, 1);
+    }
+    for (const helper of helpers!) {
+      helper.worker.postMessage({ detach: slot });
+    }
   }
-  attached.delete(slot);
-  if (job) {
-    Atomics.store(new Int32Array(memory.buffer), job >> 2, 1);
-  }
-  for (const helper of helpers!) {
-    helper.worker.postMessage({ detach: slot });
-  }
-  setTimeout(reap, REAP_AFTER_MS, slot);
+  setTimeout(reap, REAP_AFTER_MS, slot, owner);
 };

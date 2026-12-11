@@ -1304,7 +1304,7 @@ var AsciiToString_cache = {};
 var AsciiToString = ptr => {
   ptr >>>= 0;
   var origPtr = ptr;
-  var useCache = ptr >= 1024 && ptr < 25125;
+  var useCache = ptr >= 1024 && ptr < 25349;
   if (useCache) {
     var rtn = AsciiToString_cache[origPtr];
     if (rtn != null) {
@@ -3195,7 +3195,7 @@ var UTF8ToString_cache = {};
   ptr >>>= 0;
   // Only cache full string reads (when maxBytesToRead is omitted).
   // We use `== null` here since its shorter than `=== undefined`
-  var useCache = maxBytesToRead == null && ptr >= 1024 && ptr < 25125;
+  var useCache = maxBytesToRead == null && ptr >= 1024 && ptr < 25349;
   if (useCache) {
     var rtn = UTF8ToString_cache[ptr];
     if (rtn != null) {
@@ -3998,12 +3998,12 @@ var wasmImports = {
   /** @export */ t: __embind_register_value_object,
   /** @export */ i: __embind_register_value_object_field,
   /** @export */ C: __embind_register_void,
-  /** @export */ v: __emval_array_to_memory_view,
+  /** @export */ u: __emval_array_to_memory_view,
   /** @export */ e: __emval_create_invoker,
   /** @export */ b: __emval_decref,
   /** @export */ r: __emval_equals,
   /** @export */ h: __emval_get_property,
-  /** @export */ u: __emval_incref,
+  /** @export */ v: __emval_incref,
   /** @export */ d: __emval_invoke,
   /** @export */ f: __emval_new_cstring,
   /** @export */ x: __emval_new_object,

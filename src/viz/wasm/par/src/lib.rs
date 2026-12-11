@@ -151,6 +151,8 @@ impl Region {
         break;
       }
       let chunk = start..(start + job.grain).min(job.n);
+      #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+      host::fault(self, job);
       #[cfg(target_arch = "wasm32")]
       (job.body)(chunk);
       // Unwinding out of here would free jobs that other threads are still running.
@@ -221,7 +223,7 @@ impl Region {
     }
   }
 
-  /// Returns once every claimed chunk of `job` is done; false if the region was stopped.
+  /// Returns once every chunk of `job` is done; false if the region was stopped.
   /// `announce` runs once the job is visible.
   fn run(&self, job: &Job, announce: impl FnOnce()) -> bool {
     let Some(slot) = self.slots.iter().find(|s| !s.busy.swap(true, SeqCst)) else {
@@ -239,7 +241,8 @@ impl Region {
     slot.job.store(null_mut(), SeqCst);
     self.want.fetch_sub(job.wanted.swap(0, SeqCst), SeqCst);
     self.offer();
-    let finished = self.work_until(|| slot.refs.load(SeqCst) == 0);
+    // A stop can leave chunks unclaimed with no refs outstanding.
+    let finished = self.work_until(|| slot.refs.load(SeqCst) == 0) && !self.stopped();
     #[cfg(not(target_arch = "wasm32"))]
     while slot.refs.load(SeqCst) != 0 {
       std::thread::yield_now();
@@ -293,6 +296,38 @@ mod host {
   pub fn published(region: &Region) {
     if region.demand.load(SeqCst) > region.inside.load(SeqCst) {
       geoscript_par_wake();
+    }
+  }
+
+  /// Failure-path test hook (`scripts/par-faults.ts`), read by helpers before each chunk: 1 panic,
+  /// 2 panic in a nested job, 3 stall a nested job's chunk until the region stops, 4 never return.
+  /// All but 3 fire once.
+  static FAULT: AtomicU32 = AtomicU32::new(0);
+
+  #[no_mangle]
+  pub extern "C" fn geoscript_par_fault(mode: u32) {
+    FAULT.store(mode, SeqCst);
+  }
+
+  pub fn fault(region: &Region, job: &Job) {
+    if !IS_HELPER.get() {
+      return;
+    }
+    // The root job always takes the fresh region's first slot.
+    let nested = !std::ptr::addr_eq(job, region.slots[0].job.load(SeqCst));
+    let once = |mode| FAULT.compare_exchange(mode, 0, SeqCst, SeqCst).is_ok();
+    match FAULT.load(SeqCst) {
+      1 if once(1) => panic!("injected helper fault"),
+      2 if nested && once(2) => panic!("injected nested helper fault"),
+      3 if nested => {
+        while !region.stopped() {
+          std::hint::spin_loop();
+        }
+      }
+      4 if once(4) => loop {
+        std::hint::spin_loop();
+      },
+      _ => {}
     }
   }
 
@@ -494,9 +529,14 @@ pub fn par_fill<T: Send>(out: &mut [T], grain: usize, f: impl Fn(usize) -> T + S
   });
 }
 
-/// `(0..n).map(f).collect()`, in index order.
-pub fn par_map<T: Send>(n: usize, grain: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-  let mut out: Vec<T> = Vec::with_capacity(n);
+/// Appends `f(i)` for `i` in `0..n` to the empty `out`, whose capacity is already reserved.
+pub fn par_extend<T: Send>(
+  out: &mut Vec<T>,
+  n: usize,
+  grain: usize,
+  f: impl Fn(usize) -> T + Sync,
+) {
+  assert!(out.is_empty() && out.capacity() >= n);
   let slots = Out(out.as_mut_ptr());
   par_for(n, grain, |r| {
     let slots = &slots;
@@ -505,6 +545,12 @@ pub fn par_map<T: Send>(n: usize, grain: usize, f: impl Fn(usize) -> T + Sync) -
     }
   });
   unsafe { out.set_len(n) };
+}
+
+/// `(0..n).map(f).collect()`, in index order.
+pub fn par_map<T: Send>(n: usize, grain: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+  let mut out = Vec::with_capacity(n);
+  par_extend(&mut out, n, grain, f);
   out
 }
 
@@ -523,14 +569,19 @@ mod tests {
 
   #[test]
   fn body_panic_reaches_the_caller() {
+    let short = AtomicBool::new(false);
     let caught = std::panic::catch_unwind(|| {
       par_for(1 << 16, 64, |r| {
+        let hits = AtomicUsize::new(0);
         par_for(r.len(), 4, |inner| {
-          assert!(!inner.contains(&7) || r.start != 40_000, "boom")
-        })
+          assert!(!inner.contains(&7) || r.start != 40_000, "boom");
+          hits.fetch_add(inner.len(), SeqCst);
+        });
+        short.fetch_or(hits.into_inner() < r.len(), SeqCst);
       })
     });
     assert_eq!(*caught.unwrap_err().downcast::<&str>().unwrap(), "boom");
+    assert!(!short.into_inner(), "a stopped par_for returned normally");
     assert_eq!(par_map(100, 3, |i| i), (0..100).collect::<Vec<_>>());
   }
 

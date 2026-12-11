@@ -3554,13 +3554,11 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
   /// World-space BVH over the faces in `faces.values()` order (degenerate ones included).
   pub fn build_bvh(&self, transform: &Matrix4<f32>) -> TriBvh {
     let xf = |v: Vec3| (transform * v.push(1.)).xyz();
-    TriBvh::build(
-      self
-        .faces
-        .values()
-        .map(|f| f.vertices.map(|k| xf(self.vertices[k].position)))
-        .collect(),
-    )
+    let faces: Vec<[VertexKey; 3]> = self.faces.values().map(|f| f.vertices).collect();
+    let vertices = &self.vertices;
+    TriBvh::build(par::par_map(faces.len(), 4096, |i| {
+      faces[i].map(|k| xf(vertices[k].position))
+    }))
   }
 
   pub fn new_box(width: f32, height: f32, depth: f32) -> Self {

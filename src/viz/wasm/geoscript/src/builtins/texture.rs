@@ -6,7 +6,7 @@ use fxhash::FxHashMap;
 use super::tex_kernels as kern;
 use crate::materials::Sampler;
 use crate::{
-  par::{par_fill_planes, par_rows_into, TEXEL_GRAIN},
+  par::{par_chunks_mut, par_extend, par_fill_planes, par_rows_into, TEXEL_GRAIN},
   ArgRef, Callable, ErrorStack, EvalCtx, Mat4, Plane, RenderedTexture, Sym, TexKind, TexStorage,
   TextureHandle, TextureUsage, TextureWrap, Value, Vec2, Vec3, Vec4, EMPTY_KWARGS,
 };
@@ -1142,27 +1142,40 @@ pub(crate) fn dense_rc(t: &Rc<TextureHandle>) -> Rc<TextureHandle> {
 /// Owned plane copies with RGBA premultiplied so transparent texels' RGB doesn't bleed
 /// into visible ones under filtering; a plain copy below 4 channels.
 pub(crate) fn premultiplied_planes(tex: &TextureHandle) -> Result<Vec<Vec<f32>>, ErrorStack> {
-  let mut planes = tex.try_copy_planes()?;
-  if tex.channels == 4 {
-    let (rgb, a) = planes.split_at_mut(3);
-    for p in rgb {
-      for (v, &a) in p.iter_mut().zip(a[0].iter()) {
-        *v *= a;
-      }
-    }
+  if tex.channels != 4 {
+    return tex.try_copy_planes();
   }
-  Ok(planes)
+  let src = tex.as_planes();
+  let (src, n): (Vec<&[f32]>, _) = (src.iter().map(|p| &p[..]).collect(), tex.width * tex.height);
+  let _sized = crate::par::sized(n as f32 * 0.001);
+  (0..4)
+    .map(|c| {
+      let mut out = crate::tex_mem::try_reserve(n)?;
+      par_extend(&mut out, n, TEXEL_GRAIN, |i| {
+        if c < 3 {
+          src[c][i] * src[3][i]
+        } else {
+          src[3][i]
+        }
+      });
+      Ok(out)
+    })
+    .collect()
 }
 
 pub(crate) fn unpremultiply_planes(planes: &mut [Vec<f32>]) {
   debug_assert!(planes.len() >= 4);
   let (rgb, a) = planes.split_at_mut(3);
+  let a = &a[0][..];
+  let _sized = crate::par::sized(a.len() as f32 * 0.001);
   for p in rgb {
-    for (v, &a) in p.iter_mut().zip(a[0].iter()) {
-      if a > 1e-8 {
-        *v /= a;
+    par_chunks_mut(p, TEXEL_GRAIN, |c, out| {
+      for (v, &a) in out.iter_mut().zip(&a[c * TEXEL_GRAIN..]) {
+        if a > 1e-8 {
+          *v /= a;
+        }
       }
-    }
+    });
   }
 }
 
