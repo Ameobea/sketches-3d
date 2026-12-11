@@ -4,6 +4,15 @@ set dotenv-load := true
 # ~7x larger intermediates. Native release builds (perf line info) are unaffected.
 export CARGO_PROFILE_RELEASE_DEBUG := "0"
 
+# geoscript_repl is built with wasm threads so kernel helpers can attach to its memory. rustc
+# doesn't pass the shared-memory link args on this target, and without them wasm-bindgen silently
+# emits a non-threaded module. GEOSCRIPT_ATOMICS=0 builds the plain single-threaded module.
+atomics := env_var_or_default("GEOSCRIPT_ATOMICS", "1")
+atomics_rustflags := ",+atomics,+bulk-memory,+mutable-globals -Clink-arg=--shared-memory -Clink-arg=--import-memory -Clink-arg=--max-memory=4294967296 -Clink-arg=--export=__wasm_init_tls -Clink-arg=--export=__tls_size -Clink-arg=--export=__tls_align -Clink-arg=--export=__tls_base"
+repl_rustflags := "-Ctarget-feature=+simd128" + (if atomics == "1" { atomics_rustflags } else { "" }) + " -Z threads=8"
+repl_cargo := "--target wasm32-unknown-unknown --package geoscript_repl" + (if atomics == "1" { " -Z build-std=std,panic_abort --target-dir target/atomics" } else { "" })
+repl_out := if atomics == "1" { "./target/atomics/wasm32-unknown-unknown" } else { "./target/wasm32-unknown-unknown" }
+
 copy-files:
   cp -r ./build/* ../wasmComp
   cp ./build2/*.wasm ../wasmComp
@@ -17,7 +26,7 @@ bindgen profile="release":
   wasm-bindgen ./target/wasm32-unknown-unknown/{{profile}}/tessellation_sandbox.wasm --target web --remove-producers-section --out-dir ./build
   wasm-bindgen ./target/wasm32-unknown-unknown/{{profile}}/basalt.wasm --target web --remove-producers-section --out-dir ./build
   wasm-bindgen ./target/wasm32-unknown-unknown/{{profile}}/csg_sandbox.wasm --target web --remove-producers-section --out-dir ./build
-  wasm-bindgen ./target/wasm32-unknown-unknown/{{profile}}/geoscript_repl.wasm --target web --remove-producers-section --out-dir ./build
+  wasm-bindgen {{repl_out}}/{{profile}}/geoscript_repl.wasm --target web --remove-producers-section --out-dir ./build
   wasm-bindgen ./target/wasm32-unknown-unknown/{{profile}}/geoscript_analysis_wasm.wasm --target web --remove-producers-section --out-dir ./build
   wasm-bindgen ./target/wasm32-unknown-unknown/{{profile}}/uv_solvers.wasm --target web --remove-producers-section --out-dir ./build
 
@@ -50,7 +59,8 @@ build:
   #!/bin/bash
 
   rm -rf ./build/*
-  RUSTFLAGS="-Ctarget-feature=+simd128 -Z threads=8" cargo build --release --target wasm32-unknown-unknown --workspace
+  RUSTFLAGS="-Ctarget-feature=+simd128 -Z threads=8" cargo build --release --target wasm32-unknown-unknown --workspace --exclude geoscript_repl
+  RUSTFLAGS="{{repl_rustflags}}" cargo build --release {{repl_cargo}}
 
   just bindgen
   just build-geodesics
@@ -91,7 +101,8 @@ build-geodesics:
 
 # No wasm-opt and no geodesics rebuild: CI only needs loadable, current blobs, fast.
 ci-build:
-  RUSTFLAGS="-C target-feature=+simd128 -Z threads=8" cargo build --profile dev-opt --target wasm32-unknown-unknown --workspace
+  RUSTFLAGS="-C target-feature=+simd128 -Z threads=8" cargo build --profile dev-opt --target wasm32-unknown-unknown --workspace --exclude geoscript_repl
+  RUSTFLAGS="{{repl_rustflags}}" cargo build --profile dev-opt {{repl_cargo}}
   just bindgen dev-opt
   cp -r ./build/* ../wasmComp
 
@@ -130,14 +141,14 @@ build-csg-sandbox:
   cp ./build/csg_sandbox* ../wasmComp
 
 build-geoscript-repl:
-  RUSTFLAGS="-C target-feature=+simd128 -Z threads=8" cargo build --profile dev-opt --target wasm32-unknown-unknown --package geoscript_repl
-  wasm-bindgen ./target/wasm32-unknown-unknown/dev-opt/geoscript_repl.wasm --target web --remove-producers-section --out-dir ./build
+  RUSTFLAGS="{{repl_rustflags}}" cargo build --profile dev-opt {{repl_cargo}}
+  wasm-bindgen {{repl_out}}/dev-opt/geoscript_repl.wasm --target web --remove-producers-section --out-dir ./build
   WASM_OPT_MODE=dev ./optimize-wasm.sh ./build/geoscript_repl_bg.wasm
   cp ./build/geoscript_repl* ../wasmComp
 
 build-geoscript-repl-release:
-  RUSTFLAGS="-C target-feature=+simd128 -Z threads=8" cargo build --release --target wasm32-unknown-unknown --package geoscript_repl
-  wasm-bindgen ./target/wasm32-unknown-unknown/release/geoscript_repl.wasm --target web --remove-producers-section --out-dir ./build
+  RUSTFLAGS="{{repl_rustflags}}" cargo build --release {{repl_cargo}}
+  wasm-bindgen {{repl_out}}/release/geoscript_repl.wasm --target web --remove-producers-section --out-dir ./build
   ./optimize-wasm.sh ./build/geoscript_repl_bg.wasm
   cp ./build/geoscript_repl* ../wasmComp
 
@@ -156,10 +167,12 @@ build-geoscript-analysis-release:
 build-geoscript:
   #!/bin/bash
   set -e
-  RUSTFLAGS="-C target-feature=+simd128 -Z threads=8" cargo build --profile dev-opt --target wasm32-unknown-unknown --package geoscript_repl --package geoscript_analysis_wasm --package uv_solvers
+  RUSTFLAGS="-C target-feature=+simd128 -Z threads=8" cargo build --profile dev-opt --target wasm32-unknown-unknown --package geoscript_analysis_wasm --package uv_solvers & others=$!
+  RUSTFLAGS="{{repl_rustflags}}" cargo build --profile dev-opt {{repl_cargo}}
+  wait $others
   export WASM_OPT_MODE=dev
   (
-    wasm-bindgen ./target/wasm32-unknown-unknown/dev-opt/geoscript_repl.wasm --target web --remove-producers-section --out-dir ./build
+    wasm-bindgen {{repl_out}}/dev-opt/geoscript_repl.wasm --target web --remove-producers-section --out-dir ./build
     ./optimize-wasm.sh ./build/geoscript_repl_bg.wasm
     cp ./build/geoscript_repl* ../wasmComp
   ) & repl=$!

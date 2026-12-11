@@ -61,6 +61,33 @@ fn lerp(a: Lanes, b: Lanes, t: f32) -> Lanes {
   std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
 }
 
+/// How the walk probes the field. A closure is asked for one probe at a time, depth-first.
+pub trait FieldSampler {
+  /// Batched samplers get each wave of faces' probes together instead, which makes the walk
+  /// breadth-first: probes then see the mesh as it stood when their wave began.
+  const BATCHED: bool = false;
+
+  fn sample(&mut self, m: &LinkedMesh<()>, p: Vec3, site: Site) -> Result<Lanes, ErrorStack>;
+
+  fn batch(
+    &mut self,
+    _m: &LinkedMesh<()>,
+    _probes: &[(Vec3, Site)],
+  ) -> Result<Vec<Lanes>, ErrorStack> {
+    unreachable!()
+  }
+}
+
+struct OneByOne<F>(F);
+
+impl<F: FnMut(&LinkedMesh<()>, Vec3, Site) -> Result<Lanes, ErrorStack>> FieldSampler
+  for OneByOne<F>
+{
+  fn sample(&mut self, m: &LinkedMesh<()>, p: Vec3, site: Site) -> Result<Lanes, ErrorStack> {
+    self.0(m, p, site)
+  }
+}
+
 /// `vals` holds every vertex's value on entry and gains the split vertices'. `sample` receives
 /// the mesh, a local-space position on it, and the probe's site; `xf` measures edge lengths in
 /// world units. With
@@ -113,9 +140,22 @@ pub fn refine_region(
   vals: &mut FxHashMap<VertexKey, Lanes>,
   r: &Refine,
   straddle: Option<f32>,
+  region: Option<&mut FxHashSet<FaceKey>>,
+  crease: Option<CreaseHook>,
+  sample: impl FnMut(&LinkedMesh<()>, Vec3, Site) -> Result<Lanes, ErrorStack>,
+) -> Result<(), ErrorStack> {
+  refine_region_with(out, xf, vals, r, straddle, region, crease, OneByOne(sample))
+}
+
+pub fn refine_region_with<S: FieldSampler>(
+  out: &mut LinkedMesh<()>,
+  xf: &Matrix4<f32>,
+  vals: &mut FxHashMap<VertexKey, Lanes>,
+  r: &Refine,
+  straddle: Option<f32>,
   mut region: Option<&mut FxHashSet<FaceKey>>,
   mut crease: Option<CreaseHook>,
-  mut sample: impl FnMut(&LinkedMesh<()>, Vec3, Site) -> Result<Lanes, ErrorStack>,
+  mut sampler: S,
 ) -> Result<(), ErrorStack> {
   let pair = |a: VertexKey, b: VertexKey| if a < b { [a, b] } else { [b, a] };
   let world = |p: Vec3| (xf * p.push(1.)).xyz();
@@ -180,8 +220,95 @@ pub fn refine_region(
   let mut mid: FxHashMap<[VertexKey; 2], Lanes> = FxHashMap::default();
   let mut quarters: FxHashMap<[VertexKey; 2], [Lanes; 2]> = FxHashMap::default();
 
+  // Lerped from the same end on every seam twin, so their probes are bit-identical.
+  let quarter_points = |a: Vec3, b: Vec3| {
+    let flip = pos_key(a) > pos_key(b);
+    let (lo, hi) = if flip { (b, a) } else { (a, b) };
+    (lo.lerp(&hi, 0.25), lo.lerp(&hi, 0.75), flip)
+  };
+  let off_chord = |f0: Lanes, f1: Lanes, m: Lanes, q: Option<[Lanes; 2]>| {
+    lane_dist(m, lerp(f0, f1, 0.5)) > r.tol
+      || q.is_some_and(|[q1, q3]| {
+        lane_dist(q1, lerp(f0, f1, 0.25)) > r.tol || lane_dist(q3, lerp(f0, f1, 0.75)) > r.tol
+      })
+  };
+
   let mut queue: Vec<_> = out.faces.versioned_keys().collect();
-  while let Some(fk) = queue.pop() {
+  let mut wave = Vec::new();
+  // Only ever holds the current wave's faces: face keys are reused once a face splits.
+  let mut centroids: FxHashMap<FaceKey, Lanes> = FxHashMap::default();
+  loop {
+    if S::BATCHED && wave.is_empty() {
+      wave = std::mem::take(&mut queue);
+      centroids.clear();
+      let live: Vec<FaceKey> = (wave.iter())
+        .filter_map(|&v| out.faces.resolve(v))
+        .filter(|fk| region.as_ref().is_none_or(|r| r.contains(fk)))
+        .filter(|&fk| edge_len(out, longest_edge(out, &coincident, fk)) >= r.min_edge)
+        .collect();
+      let probed = |out: &LinkedMesh<()>, ek: EdgeKey| edge_len(out, ek) >= r.min_edge;
+
+      enum Dest {
+        Mid([VertexKey; 2]),
+        Quarter([VertexKey; 2], usize),
+      }
+      let mut groups = Vec::new();
+      let mut reqs: Vec<(Vec3, usize, Dest)> = Vec::new();
+      let mut asked: FxHashSet<[VertexKey; 2]> = FxHashSet::default();
+      for &fk in &live {
+        for &ek in out.faces[fk].edges.iter().filter(|&&ek| probed(out, ek)) {
+          let [v0, v1] = out.edges[ek].vertices;
+          let key = pair(v0, v1);
+          let want_mid = !mid.contains_key(&key);
+          let want_quarters =
+            lane_dist(vals[&v0], vals[&v1]) > r.tol && !quarters.contains_key(&key);
+          if !(want_mid || want_quarters) || !asked.insert(key) {
+            continue;
+          }
+          let [a, b] = ends(out, ek);
+          let g = groups.len();
+          groups.push(group(out, &coincident, ek));
+          if want_mid {
+            reqs.push(((a + b) * 0.5, g, Dest::Mid(key)));
+          }
+          if want_quarters {
+            let (q1, q3, flip) = quarter_points(a, b);
+            reqs.push((q1, g, Dest::Quarter(key, flip as usize)));
+            reqs.push((q3, g, Dest::Quarter(key, !flip as usize)));
+          }
+        }
+      }
+      let probes: Vec<_> = (reqs.iter())
+        .map(|(p, g, _)| (*p, Site::Edge(&groups[*g])))
+        .collect();
+      for ((_, _, dest), v) in reqs.iter().zip(sampler.batch(out, &probes)?) {
+        match *dest {
+          Dest::Mid(key) => drop(mid.insert(key, v)),
+          Dest::Quarter(key, i) => quarters.entry(key).or_insert([[0.; 4]; 2])[i] = v,
+        }
+      }
+
+      let flat: Vec<FaceKey> = (live.into_iter())
+        .filter(|&fk| {
+          !out.faces[fk].edges.iter().any(|&ek| {
+            let [v0, v1] = out.edges[ek].vertices;
+            let key = pair(v0, v1);
+            probed(out, ek)
+              && off_chord(vals[&v0], vals[&v1], mid[&key], quarters.get(&key).copied())
+          })
+        })
+        .collect();
+      let probes: Vec<_> = (flat.iter())
+        .map(|&fk| {
+          let [p, q, r_] = out.faces[fk].vertices.map(|k| out.vertices[k].position);
+          ((p + q + r_) / 3., Site::Face(fk))
+        })
+        .collect();
+      centroids.extend(flat.iter().copied().zip(sampler.batch(out, &probes)?));
+    }
+    let Some(fk) = (if S::BATCHED { &mut wave } else { &mut queue }).pop() else {
+      break;
+    };
     let Some(fk) = out.faces.resolve(fk) else {
       continue;
     };
@@ -209,25 +336,22 @@ pub fn refine_region(
       let m = match mid.get(&pair(v0, v1)) {
         Some(m) => *m,
         None => {
-          let m = sample(out, (a + b) * 0.5, Site::Edge(&g))?;
+          let m = sampler.sample(out, (a + b) * 0.5, Site::Edge(&g))?;
           mid.insert(pair(v0, v1), m);
           m
         }
       };
       cross |= side(m) != s0;
-      nonlinear |= lane_dist(m, lerp(f0, f1, 0.5)) > r.tol;
       // Steep edges get quarter probes too: an S-shaped transition centred on an edge puts its
       // midpoint right on the chord.
-      if lane_dist(f0, f1) > r.tol {
-        let [q1, q3] = match quarters.get(&pair(v0, v1)) {
+      let q = if lane_dist(f0, f1) > r.tol {
+        let q = match quarters.get(&pair(v0, v1)) {
           Some(q) => *q,
           None => {
-            // Lerped from the same end on every seam twin, so their probes are bit-identical.
-            let flip = pos_key(a) > pos_key(b);
-            let (lo, hi) = if flip { (b, a) } else { (a, b) };
+            let (p1, p3, flip) = quarter_points(a, b);
             let mut q = [
-              sample(out, lo.lerp(&hi, 0.25), Site::Edge(&g))?,
-              sample(out, lo.lerp(&hi, 0.75), Site::Edge(&g))?,
+              sampler.sample(out, p1, Site::Edge(&g))?,
+              sampler.sample(out, p3, Site::Edge(&g))?,
             ];
             if flip {
               q.reverse();
@@ -236,10 +360,12 @@ pub fn refine_region(
             q
           }
         };
-        cross |= side(q1) != s0 || side(q3) != s0;
-        nonlinear |=
-          lane_dist(q1, lerp(f0, f1, 0.25)) > r.tol || lane_dist(q3, lerp(f0, f1, 0.75)) > r.tol;
-      }
+        cross |= side(q[0]) != s0 || side(q[1]) != s0;
+        Some(q)
+      } else {
+        None
+      };
+      nonlinear |= off_chord(f0, f1, m, q);
     }
     // Corners on creases carry compromise normals, so a big face can be wrong inside while every
     // edge midpoint agrees with its endpoints; the centroid catches that.
@@ -248,7 +374,10 @@ pub fn refine_region(
       let mean = face.vertices.iter().fold([0.; 4], |acc, k| {
         std::array::from_fn(|i| acc[i] + vals[k][i] / 3.)
       });
-      let c = sample(out, (p + q + r_) / 3., Site::Face(fk))?;
+      let c = match centroids.get(&fk) {
+        Some(c) => *c,
+        None => sampler.sample(out, (p + q + r_) / 3., Site::Face(fk))?,
+      };
       cross |= side(c) != s0;
       nonlinear = lane_dist(c, mean) > r.tol;
     }
@@ -276,6 +405,9 @@ pub fn refine_region(
               let [v0, v1] = out.edges[e].vertices;
               mid.remove(&pair(v0, v1));
               quarters.remove(&pair(v0, v1));
+            }
+            for f in around(out, k) {
+              centroids.remove(&f);
             }
             queue.extend(around(out, k).into_iter().map(|f| out.faces.versioned(f)));
           }
@@ -315,7 +447,7 @@ pub fn refine_region(
         let [a, b] = ends(out, e);
         let m = match mid.get(&pair(v0, v1)) {
           Some(m) => *m,
-          None => sample(out, (a + b) * 0.5, Site::Edge(&group(out, &coincident, e)))?,
+          None => sampler.sample(out, (a + b) * 0.5, Site::Edge(&group(out, &coincident, e)))?,
         };
         let apexes: SmallVec<[VertexKey; 2]> = (out.edges[e].faces.iter())
           .filter_map(|&f| {

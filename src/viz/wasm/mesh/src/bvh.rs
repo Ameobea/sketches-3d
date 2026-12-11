@@ -53,10 +53,65 @@ pub struct TriBvh {
   tris: Vec<[Vec3; 3]>,
   /// input index of each (reordered) triangle
   prim: Vec<u32>,
-  /// Last signed sample `(point, signed distance)`: the field is 1-Lipschitz, so every point
-  /// closer to it than its distance shares its sign without casting parity rays.
-  sign_anchor: std::cell::Cell<(Vec3, f32)>,
+  sign_anchor: std::cell::Cell<SignAnchor>,
 }
+
+/// The queries that leave `sign_anchor` alone, shareable across threads.
+#[derive(Clone, Copy)]
+pub struct SyncBvh<'a>(&'a TriBvh);
+
+unsafe impl Send for SyncBvh<'_> {}
+unsafe impl Sync for SyncBvh<'_> {}
+
+impl SyncBvh<'_> {
+  pub fn escaping_mask(&self, origin: &Vec3, dirs: &[Vec3], max_t: f32, active: u64) -> u64 {
+    self.0.escaping_mask(origin, dirs, max_t, active)
+  }
+
+  pub fn any_above_plane(&self, origin: &Vec3, n: &Vec3, max_dist: f32) -> bool {
+    self.0.any_above_plane(origin, n, max_dist)
+  }
+
+  pub fn closest_point(&self, p: &Vec3) -> Option<(u32, [f32; 3], f32)> {
+    self.0.closest_point(p)
+  }
+
+  /// `closest_point` for each of `pts`; the tree must not be empty.
+  pub fn closest_points(&self, pts: &[Vec3]) -> Vec<(u32, [f32; 3], f32)> {
+    par::par_map(pts.len(), par::QUERY_GRAIN, |i| {
+      self.closest_point(&pts[i]).unwrap()
+    })
+  }
+
+  /// Signed distance from each of `pts`; the tree must not be empty.
+  pub fn signed_distances(&self, pts: &[Vec3]) -> Vec<f32> {
+    let mut out = vec![0f32; pts.len()];
+    par::par_chunks_mut(&mut out, par::QUERY_GRAIN, |c, out| {
+      let mut anchor = Default::default();
+      for (d, p) in out.iter_mut().zip(&pts[c * par::QUERY_GRAIN..]) {
+        *d = self
+          .signed_distance(p, f32::INFINITY, true, &mut anchor)
+          .unwrap();
+      }
+    });
+    out
+  }
+
+  /// `TriBvh::signed_distance` with the caller's own anchor: one per run of nearby queries.
+  pub fn signed_distance(
+    &self,
+    p: &Vec3,
+    max_dist: f32,
+    signed: bool,
+    anchor: &mut SignAnchor,
+  ) -> Option<f32> {
+    self.0.signed_distance_from(p, max_dist, signed, anchor)
+  }
+}
+
+/// Last signed sample `(point, signed distance)`: the field is 1-Lipschitz, so every point closer
+/// to it than its distance shares its sign without casting parity rays.
+pub type SignAnchor = (Vec3, f32);
 
 /// Children are SoA so the slab test vectorizes across the four lanes. `count > 0` marks a leaf
 /// (`child` = first triangle); `count == 0 && child == u32::MAX` is an empty lane, whose
@@ -87,10 +142,15 @@ enum BinNode {
   Inner {
     left: u32,
     right: u32,
+    /// triangles below
+    count: u32,
     bmin: Vec3,
     bmax: Vec3,
   },
 }
+
+/// Subtrees with at least this many triangles are built and collapsed as their own tasks.
+const FORK_TRIS: usize = 4096;
 
 impl BinNode {
   fn bounds(&self) -> (Vec3, Vec3) {
@@ -210,11 +270,34 @@ fn build_binary(
     )
   };
   let (l, r) = prims.split_at_mut(split);
-  let left = build_binary(l, start, lb, lc, out);
-  let right = build_binary(r, start + split as u32, rb, rc, out);
+  let r_start = start + split as u32;
+  let (left, right) = if n < FORK_TRIS {
+    (
+      build_binary(l, start, lb, lc, out),
+      build_binary(r, r_start, rb, rc, out),
+    )
+  } else {
+    // The right half lands after the left one exactly as in the serial order, so the tree is
+    // the same either way.
+    let mut tail = Vec::with_capacity(r.len() / 2 + 1);
+    let (left, right) = par::par_join(
+      || build_binary(l, start, lb, lc, out),
+      || build_binary(r, r_start, rb, rc, &mut tail),
+    );
+    let base = out.len() as u32;
+    out.extend(tail.into_iter().map(|mut node| {
+      if let BinNode::Inner { left, right, .. } = &mut node {
+        *left += base;
+        *right += base;
+      }
+      node
+    }));
+    (left, right + base)
+  };
   out.push(BinNode::Inner {
     left,
     right,
+    count: n as u32,
     bmin,
     bmax,
   });
@@ -226,16 +309,15 @@ type Cell = (u32, u8);
 
 impl TriBvh {
   pub fn build(mut tris: Vec<[Vec3; 3]>) -> Self {
-    let mut prims: Vec<Prim> = tris
-      .iter()
-      .enumerate()
-      .map(|(ix, [a, b, c])| Prim {
+    let mut prims: Vec<Prim> = par::par_map(tris.len(), FORK_TRIS, |ix| {
+      let [a, b, c] = &tris[ix];
+      Prim {
         bmin: a.inf(b).inf(c),
         bmax: a.sup(b).sup(c),
         centroid: (a + b + c) / 3.,
         ix: ix as u32,
-      })
-      .collect();
+      }
+    });
     if prims.is_empty() {
       return Self {
         nodes: Vec::new(),
@@ -248,7 +330,7 @@ impl TriBvh {
     let (b, c) = (bounds_of(&prims), centroid_bounds(&prims));
     let root = build_binary(&mut prims, 0, b, c, &mut bin);
     let prim: Vec<u32> = prims.iter().map(|p| p.ix).collect();
-    tris = prim.iter().map(|&i| tris[i as usize]).collect();
+    tris = par::par_map(prim.len(), FORK_TRIS, |i| tris[prim[i] as usize]);
 
     let mut nodes = Vec::with_capacity(bin.len() / 2 + 1);
     Self::collapse(&bin, root, &mut nodes);
@@ -310,11 +392,39 @@ impl TriBvh {
           nodes[slot].child[k] = start;
           nodes[slot].count[k] = count;
         }
-        BinNode::Inner { .. } => {
-          let child = Self::collapse(bin, l, nodes);
-          nodes[slot].child[k] = child;
-        }
+        BinNode::Inner { .. } => {}
       }
+    }
+    let inner = |l: u32| matches!(bin[l as usize], BinNode::Inner { .. });
+    let big =
+      matches!(bin[ix as usize], BinNode::Inner { count, .. } if count as usize >= FORK_TRIS);
+    let subtrees = if big {
+      par::par_map(lanes.len(), 1, |k| {
+        let mut sub = Vec::new();
+        if inner(lanes[k]) {
+          Self::collapse(bin, lanes[k], &mut sub);
+        }
+        sub
+      })
+    } else {
+      Vec::new()
+    };
+    for (k, &l) in lanes.iter().enumerate().filter(|(_, &l)| inner(l)) {
+      let base = nodes.len() as u32;
+      nodes[slot].child[k] = base;
+      if !big {
+        Self::collapse(bin, l, nodes);
+        continue;
+      }
+      nodes.extend(subtrees[k].iter().map(|node| {
+        let mut node = *node;
+        for j in 0..4 {
+          if node.count[j] == 0 && node.child[j] != u32::MAX {
+            node.child[j] += base;
+          }
+        }
+        node
+      }));
     }
     slot as u32
   }
@@ -389,6 +499,10 @@ impl TriBvh {
       }
     }
     n
+  }
+
+  pub fn shared(&self) -> SyncBvh<'_> {
+    SyncBvh(self)
   }
 
   /// Packet form of `any_hit` for up to 64 rays sharing `origin`: returns the subset of `active`
@@ -513,6 +627,19 @@ impl TriBvh {
   /// when `signed`. `None` for an empty mesh. Sign is crossing parity along three fixed
   /// directions, majority vote: one ray can graze an edge or vertex and miscount.
   pub fn signed_distance(&self, p: &Vec3, max_dist: f32, signed: bool) -> Option<f32> {
+    let mut anchor = self.sign_anchor.get();
+    let d = self.signed_distance_from(p, max_dist, signed, &mut anchor);
+    self.sign_anchor.set(anchor);
+    d
+  }
+
+  fn signed_distance_from(
+    &self,
+    p: &Vec3,
+    max_dist: f32,
+    signed: bool,
+    anchor: &mut SignAnchor,
+  ) -> Option<f32> {
     if self.nodes.is_empty() {
       return None;
     }
@@ -522,7 +649,7 @@ impl TriBvh {
     if !signed {
       return Some(d);
     }
-    let (ap, ad) = self.sign_anchor.get();
+    let (ap, ad) = *anchor;
     let anchored = (p - ap).norm() < ad.abs() * 0.999;
     let inside = if anchored {
       ad < 0.
@@ -542,7 +669,7 @@ impl TriBvh {
     };
     let sd = if inside { -d } else { d };
     if !anchored || d > ad.abs() {
-      self.sign_anchor.set((*p, sd));
+      *anchor = (*p, sd);
     }
     Some(sd)
   }
@@ -921,6 +1048,29 @@ mod tests {
       let near = bvh.signed_distance(&p, 0.25, true).unwrap();
       assert_eq!(near, fresh.clamp(-0.25, 0.25));
     }
+  }
+
+  #[test]
+  fn forked_build_matches_serial_build() {
+    let tris = soup(&mut rng(4242), 60_000, 40.);
+    let (a, b) = (
+      TriBvh::build(tris.clone()),
+      par::serially(|| TriBvh::build(tris)),
+    );
+    let flat = |t: &TriBvh| {
+      let nodes: Vec<_> = (t.nodes.iter())
+        .map(|n| {
+          (
+            n.mins.map(f32x4::to_array),
+            n.maxs.map(f32x4::to_array),
+            n.child,
+            n.count,
+          )
+        })
+        .collect();
+      (nodes, t.tris.clone(), t.prim.clone())
+    };
+    assert!(flat(&a) == flat(&b));
   }
 
   #[test]

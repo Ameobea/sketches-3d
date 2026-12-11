@@ -46,7 +46,11 @@ fn maybe_init() {
     16,
     "would like to keep this 16 bytes"
   );
-  console_error_panic_hook::set_once();
+  std::panic::set_hook(Box::new(|info| {
+    if !geoscript::par::note_helper_panic(info) {
+      console_error_panic_hook::hook(info)
+    }
+  }));
   // Allocation failure aborts without a message by default; route it through the panic hook
   // with the texture ledger, for the allocations that don't go through `tex_mem`.
   std::alloc::set_alloc_error_hook(|layout| {

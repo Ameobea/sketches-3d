@@ -26,12 +26,16 @@ use super::{
 use crate::{
   ast::DestructurePattern,
   mesh_ops::{
-    bake_ao::{AoParams, Sampler},
+    bake_ao::{occluder_bvhs, AoParams, Sampler},
     bake_texture::UvRaster,
   },
+  par::{par_chunks_mut, par_fill, par_fill_planes, par_map, TEXEL_GRAIN},
   ArgRef, Callable, ErrorStack, EvalCtx, Mat4, MeshHandle, MipLevel, Sym, TexStorage,
   TextureHandle, TextureWrap, Value,
 };
+
+/// AO texels cast dozens of rays and vary a lot in cost, so their chunks stay small.
+const AO_TEXEL_GRAIN: usize = 64;
 
 /// Byte budget across cached atlases; the newest entry always stays, and the texture memory
 /// manager may evict the rest under pressure.
@@ -220,16 +224,14 @@ fn field_planes(
   normalize: bool,
 ) -> Result<Vec<Vec<f32>>, ErrorStack> {
   let mut planes = crate::tex_mem::try_planes(3, raster.w * raster.h)?;
-  for i in (0..raster.w * raster.h).filter(|&i| raster.covered(i)) {
-    let v = if normalize {
-      unit(raster, i, vals)
-    } else {
-      raster.lerp(i, vals)
+  par_fill_planes(&mut planes, TEXEL_GRAIN, |i| {
+    let v = match (raster.covered(i), normalize) {
+      (false, _) => return None,
+      (_, true) => unit(raster, i, vals),
+      (_, false) => raster.lerp(i, vals),
     };
-    for c in 0..3 {
-      planes[c][i] = v[c];
-    }
-  }
+    Some([v.x, v.y, v.z, 0.])
+  });
   Ok(planes)
 }
 
@@ -298,14 +300,35 @@ impl<'a> MipSampler<'a> {
     }
   }
 
+  fn taps(&'a self) -> MipTaps<'a> {
+    MipTaps {
+      base: (&self.base.0, self.base.1, self.base.2, self.base.3),
+      dims: (self.tex.width, self.tex.height, self.tex.channels),
+      mips: (self.mips.iter())
+        .map(|m| (&m.planes[..], m.width, m.height))
+        .collect(),
+      repeat: self.repeat,
+    }
+  }
+}
+
+/// A `MipSampler`'s planes without its `Rc`s, so kernels can share it.
+struct MipTaps<'a> {
+  base: (&'a [&'a [f32]], isize, isize, isize),
+  dims: (usize, usize, usize),
+  mips: Vec<(&'a [Vec<f32>], usize, usize)>,
+  repeat: bool,
+}
+
+impl MipTaps<'_> {
   #[inline(always)]
   fn level(&self, l: usize, u: f32, v: f32, out: &mut [f32; 4]) {
-    let ml = (l > 0).then(|| &self.mips[l.min(self.mips.len()) - 1]);
+    let ml = (l > 0).then(|| self.mips[l.min(self.mips.len()) - 1]);
     let (w, h, origin, xp, yp) = match ml {
-      Some(ml) => (ml.width, ml.height, 0, 1, ml.width as isize),
+      Some((_, w, h)) => (w, h, 0, 1, w as isize),
       None => (
-        self.tex.width,
-        self.tex.height,
+        self.dims.0,
+        self.dims.1,
         self.base.1,
         self.base.2,
         self.base.3,
@@ -341,9 +364,9 @@ impl<'a> MipSampler<'a> {
       (1. - fx) * fy,
       fx * fy,
     );
-    for (c, o) in out.iter_mut().enumerate().take(self.tex.channels) {
+    for (c, o) in out.iter_mut().enumerate().take(self.dims.2) {
       let p: &[f32] = match ml {
-        Some(ml) => &ml.planes[c],
+        Some((planes, ..)) => &planes[c],
         None => self.base.0[c],
       };
       *o = p[i00] * w00 + p[i10] * w10 + p[i01] * w01 + p[i11] * w11;
@@ -503,20 +526,24 @@ pub(crate) fn bake_sdf_impl(
   let atlas = atlas_for(ctx, mesh, w, h, dilate)?;
   let raster = &atlas.raster;
   let pos = atlas.positions(mesh, &Frame::new(mesh, transformed));
-  let at = |i: usize| raster.lerp(i, &pos);
-  let d_at = |p: Vec3, reach: f32| bvh.signed_distance(&p, reach, signed).unwrap();
+  let (bvh, pos) = (bvh.shared(), &pos[..]);
+  let at = |i: usize| raster.lerp(i, pos);
   let mut out = crate::tex_mem::try_vec(w * h, 0f32)?;
   // Distance fields are 1-Lipschitz: a block whose centre is farther than its half-diagonal
   // plus `max_dist` from the surface is uniformly saturated.
   const B: usize = 8;
-  for by in (0..h).step_by(B) {
+  par_chunks_mut(&mut out, B * w, |band, out| {
+    let mut anchor = Default::default();
+    let mut d_at =
+      |p: Vec3, reach: f32| bvh.signed_distance(&p, reach, signed, &mut anchor).unwrap();
+    let rows = out.len() / w;
     for bx in (0..w).step_by(B) {
-      let texels =
-        (by..(by + B).min(h)).flat_map(|y| (bx..(bx + B).min(w)).map(move |x| y * w + x));
+      let texels = (0..rows).flat_map(|y| (bx..(bx + B).min(w)).map(move |x| y * w + x));
+      let covered = |i: &usize| raster.covered(band * B * w + i);
       let (mut lo, mut hi) = (Vec3::repeat(f32::INFINITY), Vec3::repeat(f32::NEG_INFINITY));
-      for i in texels.clone().filter(|&i| raster.covered(i)) {
-        lo = lo.inf(&at(i));
-        hi = hi.sup(&at(i));
+      for i in texels.clone().filter(covered) {
+        lo = lo.inf(&at(band * B * w + i));
+        hi = hi.sup(&at(band * B * w + i));
       }
       if lo.x == f32::INFINITY {
         continue;
@@ -524,11 +551,11 @@ pub(crate) fn bake_sdf_impl(
       let reach = max_dist + (hi - lo).norm() * 0.5;
       let dc = d_at((lo + hi) * 0.5, reach);
       let fill = (dc.abs() >= reach).then(|| dc.signum() * max_dist);
-      for i in texels.filter(|&i| raster.covered(i)) {
-        out[i] = fill.unwrap_or_else(|| d_at(at(i), max_dist));
+      for i in texels.filter(covered) {
+        out[i] = fill.unwrap_or_else(|| d_at(at(band * B * w + i), max_dist));
       }
     }
-  }
+  });
   Ok(Value::Texture(Rc::new(atlas_texture(w, h, vec![out]))))
 }
 
@@ -556,6 +583,7 @@ pub(crate) fn bake_triplanar_impl(
   let pos = atlas.positions(mesh, &fr);
   let nrm = atlas.normals(mesh, &fr);
   let sampler = MipSampler::new(tex, tex.wrap);
+  let sampler = sampler.taps();
   let pw = |x: f32| {
     if sharpness == 4. {
       (x * x) * (x * x)
@@ -572,12 +600,13 @@ pub(crate) fn bake_triplanar_impl(
   let ch = tex.channels;
   let n = w * h;
   let mut planes = crate::tex_mem::try_planes(ch, n)?;
-  for i in 0..n {
+  let (pos, nrm) = (&pos[..], &nrm[..]);
+  par_fill_planes(&mut planes, TEXEL_GRAIN, |i| {
     if !raster.covered(i) {
-      continue;
+      return None;
     }
-    let p = raster.lerp(i, &pos);
-    let nv = unit(raster, i, &nrm);
+    let p = raster.lerp(i, pos);
+    let nv = unit(raster, i, nrm);
     let mut wgt = [pw(nv.x.abs()), pw(nv.y.abs()), pw(nv.z.abs())];
     let mut sum: f32 = wgt.iter().sum();
     if sum <= 1e-12 {
@@ -597,10 +626,8 @@ pub(crate) fn bake_triplanar_impl(
         acc[c] += px[c] * wgt[ax] / sum;
       }
     }
-    for c in 0..ch {
-      planes[c][i] = acc[c];
-    }
-  }
+    Some(acc)
+  });
   Ok(Value::Texture(Rc::new(atlas_texture(w, h, planes))))
 }
 
@@ -644,6 +671,7 @@ pub(crate) fn bake_decal_impl(
   let pos = atlas.positions(mesh, &fr);
   let nrm = atlas.normals(mesh, &fr);
   let sampler = MipSampler::new(stamp, TextureWrap::Clamp);
+  let sampler = sampler.taps();
   let (sch, out_ch) = (
     stamp.channels,
     if stamp.channels == 4 {
@@ -653,36 +681,33 @@ pub(crate) fn bake_decal_impl(
     },
   );
   let texel_scale = fr.length_scale();
+  let (stamp_w, stamp_h) = (stamp.width as f32, stamp.height as f32);
   let n = w * h;
   let mut planes = crate::tex_mem::try_planes(out_ch, n)?;
-  for i in 0..n {
+  let (pos, nrm) = (&pos[..], &nrm[..]);
+  par_fill_planes(&mut planes, TEXEL_GRAIN, |i| {
     if !raster.covered(i) {
-      continue;
+      return None;
     }
-    let p = raster.lerp(i, &pos);
-    let nv = unit(raster, i, &nrm);
+    let p = raster.lerp(i, pos);
+    let nv = unit(raster, i, nrm);
     let q = (inv * p.push(1.)).xyz();
     if q.x.abs() > 0.5
       || q.y.abs() > 0.5
       || q.z.abs() * sz > depth
       || !(two_sided || nv.dot(&z_world) > 0.)
     {
-      continue;
+      return None;
     }
     let t = raster.texel_size(i) * texel_scale;
-    let lod = (t * stamp.width as f32 / sx)
-      .max(t * stamp.height as f32 / sy)
-      .max(1.)
-      .log2();
+    let lod = (t * stamp_w / sx).max(t * stamp_h / sy).max(1.).log2();
     let mut px = [0f32; 4];
     sampler.sample(q.x + 0.5, q.y + 0.5, lod, &mut px);
-    for c in 0..sch {
-      planes[c][i] = px[c];
-    }
     if sch != 4 {
-      planes[sch][i] = 1.;
+      px[sch] = 1.;
     }
-  }
+    Some(px)
+  });
   Ok(Value::Texture(Rc::new(atlas_texture(w, h, planes))))
 }
 
@@ -738,14 +763,16 @@ pub(crate) fn bake_ao_texture_impl(
     bias,
     intensity,
   };
-  let sampler = Sampler::new(mesh, &occluders, &params);
+  let bvhs = occluder_bvhs(mesh, &occluders);
+  let sampler = Sampler::new(&bvhs, &params);
   let n = w * h;
   // R2 sequence over texel coordinates: low-discrepancy rotations turn the estimator's white
   // noise into high-frequency structure that `blur_atlas` removes cleanly.
   let rot = |i: usize| {
     ((0.754_877_7 * (i % w) as f32 + 0.569_840_3 * (i / w) as f32).fract()) * std::f32::consts::TAU
   };
-  let at = |i: usize| (raster.lerp(i, &pos), unit(raster, i, &nrm));
+  let (pos, nrm): (&[Vec3], &[Vec3]) = (&pos, &nrm);
+  let at = |i: usize| (raster.lerp(i, pos), unit(raster, i, nrm));
   const OPEN: u8 = u8::MAX;
   // Pass 1: a strided probe subset everywhere the tangent plane isn't provably open. Pass 2:
   // the remaining rays only where the probe's 3×3 neighbourhood is neither all-open nor
@@ -757,25 +784,25 @@ pub(crate) fn bake_ao_texture_impl(
     .min(OPEN as usize - 1);
   let probe: Vec<usize> = (0..k).map(|j| j * samples / k).collect();
   let rest: Vec<usize> = (0..samples).filter(|i| !probe.contains(i)).collect();
-  let mut hits = vec![OPEN; n];
-  for i in 0..n {
+  let hits = par_map(n, AO_TEXEL_GRAIN, |i| {
     if !raster.covered(i) {
-      continue;
+      return OPEN;
     }
     let (p, nv) = at(i);
-    if !sampler.open_above(p, nv) {
-      hits[i] = sampler.escaped(rot(i), p, nv, &probe) as u8;
+    if sampler.open_above(p, nv) {
+      OPEN
+    } else {
+      sampler.escaped(rot(i), p, nv, &probe) as u8
     }
-  }
+  });
   let (wi, hi) = (w as isize, h as isize);
   let mut out = crate::tex_mem::try_vec(n, 0f32)?;
-  for i in 0..n {
+  par_fill(&mut out, AO_TEXEL_GRAIN, |i| {
     if !raster.covered(i) {
-      continue;
+      return 0.;
     }
     if hits[i] == OPEN {
-      out[i] = 1.;
-      continue;
+      return 1.;
     }
     let (x, y) = ((i % w) as isize, (i / w) as isize);
     let mut lo = k as u8;
@@ -796,13 +823,13 @@ pub(crate) fn bake_ao_texture_impl(
       }
     }
     let settled = (lo == k as u8 && up == k as u8) || (lo == 0 && up == 0);
-    out[i] = sampler.shape(if settled || rest.is_empty() {
+    sampler.shape(if settled || rest.is_empty() {
       hits[i] as f32 / k as f32
     } else {
       let (p, nv) = at(i);
       (hits[i] as u32 + sampler.escaped(rot(i), p, nv, &rest)) as f32 / samples as f32
-    });
-  }
+    })
+  });
   Ok(Value::Texture(Rc::new(atlas_texture(w, h, vec![out]))))
 }
 
@@ -837,49 +864,52 @@ pub(crate) fn blur_atlas_impl(
   for i in (0..n).filter(|&i| raster.covered(i)) {
     (pts[i], nrms[i]) = (raster.lerp(i, &pos), unit(raster, i, &nrm));
   }
-  let at = |i: usize| pts[i];
-  let nv = |i: usize| nrms[i];
-  for y in 0..h as isize {
-    for x in 0..w as isize {
-      let i = (y * w as isize + x) as usize;
-      if !raster.covered(i) {
-        continue;
-      }
-      let (pi, ni) = (at(i), nv(i));
-      // Gaussian over WORLD distance (σ = radius texels of this face's texel size), gated by
-      // normal agreement: neighbours across a UV seam are far away in 3D, neighbours across a
-      // crease face the other way, so neither leaks in.
-      let sigma = radius * raster.texel_size(i) * fr.length_scale();
-      let inv2s2 = 1. / (2. * sigma * sigma).max(1e-12);
-      let (mut acc, mut wsum) = ([0f32; 4], 0f32);
-      for dy in -r..=r {
-        for dx in -r..=r {
-          let (nx, ny) = (x + dx, y + dy);
-          if nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize {
-            continue;
-          }
-          let j = (ny * w as isize + nx) as usize;
-          if !raster.covered(j) {
-            continue;
-          }
-          let d2 = (at(j) - pi).norm_squared();
-          let align = ni.dot(&nv(j)).max(0.);
-          let e = d2 * inv2s2;
-          if e > BLUR_CUTOFF || align <= 0. {
-            continue;
-          }
-          let wt = fm::exp(-e) * align * align * align * align;
-          for (c, plane) in src.iter().enumerate() {
-            acc[c] += plane[j] * wt;
-          }
-          wsum += wt;
+  let (pts, nrms) = (&pts[..], &nrms[..]);
+  let src: Vec<&[f32]> = src.iter().map(|p| &p[..]).collect();
+  let scale = fr.length_scale();
+  let (wi, hi) = (w as isize, h as isize);
+  // Each texel reads (2r+1)² neighbours, so chunks are small.
+  par_fill_planes(&mut planes, 256, |i| {
+    if !raster.covered(i) {
+      return None;
+    }
+    let (x, y) = ((i % w) as isize, (i / w) as isize);
+    let (pi, ni) = (pts[i], nrms[i]);
+    // Gaussian over WORLD distance (σ = radius texels of this face's texel size), gated by
+    // normal agreement: neighbours across a UV seam are far away in 3D, neighbours across a
+    // crease face the other way, so neither leaks in.
+    let sigma = radius * raster.texel_size(i) * scale;
+    let inv2s2 = 1. / (2. * sigma * sigma).max(1e-12);
+    let (mut acc, mut wsum) = ([0f32; 4], 0f32);
+    for dy in -r..=r {
+      for dx in -r..=r {
+        let (nx, ny) = (x + dx, y + dy);
+        if nx < 0 || ny < 0 || nx >= wi || ny >= hi {
+          continue;
         }
-      }
-      for (c, plane) in planes.iter_mut().enumerate() {
-        plane[i] = if wsum > 0. { acc[c] / wsum } else { src[c][i] };
+        let j = (ny * wi + nx) as usize;
+        if !raster.covered(j) {
+          continue;
+        }
+        let d2 = (pts[j] - pi).norm_squared();
+        let align = ni.dot(&nrms[j]).max(0.);
+        let e = d2 * inv2s2;
+        if e > BLUR_CUTOFF || align <= 0. {
+          continue;
+        }
+        let wt = fm::exp(-e) * align * align * align * align;
+        for (c, plane) in src.iter().enumerate() {
+          acc[c] += plane[j] * wt;
+        }
+        wsum += wt;
       }
     }
-  }
+    Some(std::array::from_fn(|c| match src.get(c) {
+      Some(_) if wsum > 0. => acc[c] / wsum,
+      Some(plane) => plane[i],
+      None => 0.,
+    }))
+  });
   Ok(Value::Texture(Rc::new(TextureHandle {
     storage: TexStorage::from_plane_vecs(planes),
     mips: Default::default(),

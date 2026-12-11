@@ -685,6 +685,23 @@ impl<'a> FieldSrc<'a> {
     Vec2::new(u, v)
   }
 
+  pub(crate) fn at_vertices(
+    &self,
+    ctx: &EvalCtx,
+    m: &LinkedMesh<()>,
+  ) -> Result<FxHashMap<VertexKey, f32>, ErrorStack> {
+    let Src::Mesh(bvh) = &self.src else {
+      return (m.vertices.keys())
+        .map(|k| Ok((k, self.at_vertex(ctx, m, k)?)))
+        .collect();
+    };
+    let points: Vec<Vec3> = (m.vertices.values())
+      .map(|v| self.point(v.position))
+      .collect();
+    let dists = bvh.shared().signed_distances(&points);
+    Ok(m.vertices.keys().zip(dists).collect())
+  }
+
   pub(crate) fn at_vertex(
     &self,
     ctx: &EvalCtx,
@@ -807,10 +824,7 @@ pub(crate) fn cut_by_field<'a>(
     transformed,
     chart,
   )?;
-  let mut vals: FxHashMap<VertexKey, f32> = FxHashMap::default();
-  for k in out.vertices.keys() {
-    vals.insert(k, src.at_vertex(ctx, &out, k)?);
-  }
+  let mut vals = src.at_vertices(ctx, &out)?;
   if let Some(r) = &refine {
     let mut lanes: FxHashMap<VertexKey, [f32; 4]> =
       vals.iter().map(|(k, v)| (*k, [*v, 0., 0., 0.])).collect();

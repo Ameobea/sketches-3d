@@ -80,6 +80,7 @@ pub mod mesh_ops;
 pub mod noise;
 pub mod noise_batch;
 pub mod optimizer;
+pub use ::par;
 pub mod path;
 pub mod path_building;
 pub mod preprocess;
@@ -3347,9 +3348,6 @@ pub struct EvalCtx {
   /// `Rc` keeps the keyed mesh alive so its address can't be recycled.
   pub(crate) uv_rasters: Rc<builtins::bake::AtlasCaches>,
 }
-
-unsafe impl Send for EvalCtx {}
-unsafe impl Sync for EvalCtx {}
 
 impl Default for EvalCtx {
   fn default() -> Self {

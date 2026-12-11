@@ -263,6 +263,82 @@ local = box(1) | bake_ao(samples=16, occluders=box(4), max_dist=0.5, into="occ")
 }
 
 #[test]
+fn kernels_are_identical_with_and_without_helpers() {
+  let run = || {
+    let ctx = parse_and_eval_program(
+      r#"
+floor = box(40, 0.5, 40) | tessellate(1.5)
+lid = box(4) | trans(17, 2.25, 0)
+ao = floor | bake_ao(samples=64, occluders=lid, refine=0.06, min_edge=0.3)
+moved = box(40, 0.5, 40) | tessellate(0.9) | transfer_attrs(ao)
+cut = (grid(20, 40) | split_by_field(cylinder(4, 4, 64)))[0]
+g = grid(40, 1) | set_attr("uv", |p| vec2(p.x + 20, p.z + 20) / 40) | set_attr("w", |p| p.x)
+mask = box(6) | trans(3, 0, 1)
+ao_tex = g | bake_ao_texture(128, 128, samples=16, occluders=lid, max_dist=4)
+sdf_tex = g | bake_sdf(128, 128, mask, max_dist=3)
+tri = g | bake_triplanar(128, 128, texture(512, 512, |uv| vec3(uv.x, uv.y, 0.5)), scale=0.5)
+stamp = texture(8, 8, |uv| vec3(uv.x, 0.5, 0.25))
+dec = g | bake_decal(128, 128, stamp, transform=mat4() | trans(2, 0, -1) | rot(-pi / 2, 0, 0) | scale(24))
+att = g | bake_attr(128, 128, "w")
+noise = spectral_noise(bands=0..8 -> |i| [-1 - i, -2 - i, -1.5 - i, -2.5 - i], width=128, height=128, distribution="uniform")
+soft = blur(3, tri)
+soft_atlas = blur_atlas(2, g, tri)
+bumps = height_to_normal(2, noise)
+"#,
+    )
+    .unwrap();
+    let mesh = |name: &str| {
+      let m = ctx
+        .get_global(name)
+        .unwrap()
+        .as_mesh()
+        .unwrap()
+        .mesh
+        .clone();
+      let mut verts: Vec<_> = (m.vertices.iter())
+        .map(|(k, v)| {
+          let attrs: Vec<_> = (m.vertex_channels.iter())
+            .map(|(name, ch)| (name.clone(), ch.get(k).map(|v| v.map(f32::to_bits))))
+            .collect();
+          (v.position.map(f32::to_bits), attrs)
+        })
+        .collect();
+      verts.iter_mut().for_each(|(_, attrs)| attrs.sort());
+      (
+        verts,
+        m.faces.values().map(|f| f.vertices).collect::<Vec<_>>(),
+      )
+    };
+    let tex = |name: &str| {
+      let t = ctx.get_global(name).unwrap().as_texture().unwrap().clone();
+      let planes: Vec<Vec<u32>> = (t.as_planes().iter())
+        .map(|p| p.iter().map(|v| v.to_bits()).collect())
+        .collect();
+      planes
+    };
+    (
+      ["ao", "moved", "cut"].map(mesh),
+      [
+        "ao_tex",
+        "sdf_tex",
+        "tri",
+        "dec",
+        "att",
+        "noise",
+        "soft",
+        "soft_atlas",
+        "bumps",
+      ]
+      .map(tex),
+    )
+  };
+  let (meshes, textures) = run();
+  assert!(meshes[0].0.len() > 2000, "{}", meshes[0].0.len());
+  assert!(textures.iter().all(|t| t.iter().flatten().any(|&v| v != 0)));
+  assert!((meshes, textures) == crate::par::serially(run));
+}
+
+#[test]
 fn bake_ao_refine_splits_near_occluder_only() {
   let ctx = parse_and_eval_program(
     r#"

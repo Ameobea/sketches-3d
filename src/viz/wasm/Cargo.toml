@@ -8,6 +8,7 @@ members = [
   "cave",
   "terrain",
   "common",
+  "par",
   "stone",
   "tessellation",
   "tessellation_sandbox",

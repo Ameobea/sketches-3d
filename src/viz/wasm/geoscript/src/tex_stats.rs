@@ -276,12 +276,11 @@ pub struct TexStats {
 
 impl TexStats {
   pub(crate) fn compute(t: &TextureHandle) -> Self {
+    let planes = t.as_planes();
+    let planes: Vec<&[f32]> = planes.iter().map(|p| &p[..]).collect();
+    let (w, h) = (t.width, t.height);
     TexStats {
-      channels: t
-        .as_planes()
-        .iter()
-        .map(|p| ChannelStats::compute(p, t.width, t.height))
-        .collect(),
+      channels: crate::par::par_map(planes.len(), 1, |c| ChannelStats::compute(planes[c], w, h)),
     }
   }
 

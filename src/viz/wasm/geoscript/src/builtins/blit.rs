@@ -11,8 +11,10 @@ use std::rc::Rc;
 use fxhash::FxHashMap;
 
 use crate::{
-  builtins::texture::take_planes_for_write, ArgRef, ErrorStack, EvalCtx, MipLevel, Plane, Sym,
-  TextureHandle, TextureWrap, Value, EMPTY_KWARGS,
+  builtins::texture::take_planes_for_write,
+  par::{par_fill_planes, TEXEL_GRAIN},
+  ArgRef, ErrorStack, EvalCtx, MipLevel, Plane, Sym, TextureHandle, TextureWrap, Value,
+  EMPTY_KWARGS,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -163,36 +165,37 @@ pub(crate) fn get_or_build_mips(tex: &TextureHandle) -> Rc<Vec<MipLevel>> {
       None => base.iter().map(|p| p.as_slice()).collect(),
     };
     let mut planes = vec![vec![0f32; nw * nh]; ch];
-    for y in 0..nh {
+    par_fill_planes(&mut planes, TEXEL_GRAIN, |o| {
+      let (x, y) = (o % nw, o / nw);
       let (y0, y1) = ((y * 2).min(ph - 1), (y * 2 + 1).min(ph - 1));
-      for x in 0..nw {
-        let (x0, x1) = ((x * 2).min(pw - 1), (x * 2 + 1).min(pw - 1));
-        let taps = [y0 * pw + x0, y0 * pw + x1, y1 * pw + x0, y1 * pw + x1];
-        let o = y * nw + x;
-        if premult {
-          let mut acc = [0f32; 4];
-          for t in taps {
-            let a = src[3][t];
-            for c in 0..3 {
-              acc[c] += src[c][t] * a;
-            }
-            acc[3] += a;
+      let (x0, x1) = ((x * 2).min(pw - 1), (x * 2 + 1).min(pw - 1));
+      let taps = [y0 * pw + x0, y0 * pw + x1, y1 * pw + x0, y1 * pw + x1];
+      let mut acc = [0f32; 4];
+      if premult {
+        for t in taps {
+          let a = src[3][t];
+          for c in 0..3 {
+            acc[c] += src[c][t] * a;
           }
-          let avg_a = acc[3] * 0.25;
-          if avg_a > 1e-8 {
-            for c in 0..3 {
-              planes[c][o] = acc[c] * 0.25 / avg_a;
-            }
-          }
-          planes[3][o] = avg_a;
-        } else {
-          for c in 0..ch {
-            planes[c][o] =
-              (src[c][taps[0]] + src[c][taps[1]] + src[c][taps[2]] + src[c][taps[3]]) * 0.25;
-          }
+          acc[3] += a;
         }
+        let avg_a = acc[3] * 0.25;
+        return Some(if avg_a > 1e-8 {
+          [
+            acc[0] * 0.25 / avg_a,
+            acc[1] * 0.25 / avg_a,
+            acc[2] * 0.25 / avg_a,
+            avg_a,
+          ]
+        } else {
+          [0., 0., 0., avg_a]
+        });
       }
-    }
+      for c in 0..ch {
+        acc[c] = (src[c][taps[0]] + src[c][taps[1]] + src[c][taps[2]] + src[c][taps[3]]) * 0.25;
+      }
+      Some(acc)
+    });
     levels.push(MipLevel {
       _charge: crate::tex_mem::Charge::new("mip level", ch * nw * nh * size_of::<f32>()),
       planes,

@@ -619,6 +619,7 @@ dependencies = [
  "mesh",
  "nalgebra",
  "nanoserde",
+ "par",
  "paste",
  "pest",
  "pest_derive",
@@ -898,6 +899,7 @@ dependencies = [
  "log",
  "lyon_tessellation",
  "nalgebra",
+ "par",
  "slotmap",
  "smallvec",
  "wide",
@@ -1140,6 +1142,13 @@ name = "opensimplex_noise_rs"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba77c545f2291bb66897afe90c8583c4fdc427fae9cb552db032e74d7526e8b5"
+
+[[package]]
+name = "par"
+version = "0.1.0"
+dependencies = [
+ "wasm-bindgen",
+]
 
 [[package]]
 name = "paste"

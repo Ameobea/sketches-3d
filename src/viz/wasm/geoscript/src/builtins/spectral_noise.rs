@@ -15,7 +15,9 @@ use std::rc::Rc;
 
 use fxhash::FxHashMap;
 
-use crate::{ArgRef, ErrorStack, EvalCtx, Mat4, Sym, TextureHandle, TextureWrap, Value};
+use crate::{
+  par::par_chunks_mut, ArgRef, ErrorStack, EvalCtx, Mat4, Sym, TextureHandle, TextureWrap, Value,
+};
 
 const N_FIT: usize = 256;
 const KR: usize = 8;
@@ -750,24 +752,27 @@ pub(crate) fn spectral_noise_impl(
       [c, s]
     })
     .collect();
-  let mut z = vec![[0f32; 2]; half];
   let mut pixels = crate::tex_mem::try_vec(w * h, 0f32)?;
-  for (y, out) in pixels.chunks_exact_mut(w).enumerate() {
-    c2r_row(
-      &rows[y * hw..(y + 1) * hw],
-      out,
-      &mut z,
-      &tw_half,
-      &unpack,
-      scale,
-    );
-  }
-
-  if uniform {
-    for p in &mut pixels {
-      *p = 0.5 * (1. + erf(*p * FRAC_1_SQRT_2));
+  const BAND: usize = 8;
+  par_chunks_mut(&mut pixels, w * BAND, |band, out| {
+    let mut z = vec![[0f32; 2]; half];
+    for (y, out) in out.chunks_exact_mut(w).enumerate() {
+      let y = band * BAND + y;
+      c2r_row(
+        &rows[y * hw..(y + 1) * hw],
+        out,
+        &mut z,
+        &tw_half,
+        &unpack,
+        scale,
+      );
+      if uniform {
+        for p in out {
+          *p = 0.5 * (1. + erf(*p * FRAC_1_SQRT_2));
+        }
+      }
     }
-  }
+  });
 
   Ok(Value::Texture(Rc::new(TextureHandle {
     storage: crate::TexStorage::from_plane_vecs(vec![pixels]),

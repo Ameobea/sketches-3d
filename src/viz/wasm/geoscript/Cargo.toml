@@ -29,6 +29,7 @@ wide = "1"
 bytemuck = "1"
 
 mesh = { path = "../mesh" }
+par = { path = "../par" }
 point_distribute = { path = "../point_distribute" }
 tessellation = { path = "../tessellation" }
 svgtypes = "0.16.1"

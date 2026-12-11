@@ -24,6 +24,7 @@ import { textToSvg } from './text_to_path';
 import { initMeshopt } from './meshopt';
 import type { GeoscriptWorkerWasmURLs } from 'src/viz/wasmComp/wasmAssetURLs';
 import { acquireCore, releaseCores, type CoreTokens } from './coreTokens';
+import { setKernelHost, type HelperCtl } from './kernelHost';
 
 // Wasm asset URLs are passed in by the main thread via `init()` (not imported
 // with `?url` here) so Vite emits each wasm only into the main bundle's asset
@@ -33,6 +34,7 @@ let geoscriptReplWasmURL: string | null = null;
 
 let geoscriptModule: WebAssembly.Module | null = null;
 let cores: { tokens: CoreTokens; owner: number } | null = null;
+const wasmMemory = Promise.withResolvers<WebAssembly.Memory>();
 
 const initGeoscript = async (module?: WebAssembly.Module) => {
   if (!geoscriptReplWasmURL) {
@@ -40,7 +42,7 @@ const initGeoscript = async (module?: WebAssembly.Module) => {
   }
   // With the `<link rel="preload">` from the scene route, the fetch is a cache hit.
   geoscriptModule = module ?? (await WebAssembly.compileStreaming(fetch(geoscriptReplWasmURL)));
-  await Geoscript.default({ module_or_path: geoscriptModule });
+  wasmMemory.resolve((await Geoscript.default({ module_or_path: geoscriptModule })).memory);
   return Geoscript;
 };
 
@@ -595,6 +597,15 @@ const methods = {
     (initPromise ??= init(urls, eagerDeps, module)),
   setCoreTokens: (tokens: CoreTokens, owner: number) => {
     cores = { tokens, owner };
+  },
+  /** What kernel helpers need to attach to this instance; null for a single-threaded build. */
+  kernelMemory: async (ctl: HelperCtl, slot: number) => {
+    const memory = await wasmMemory.promise;
+    if (!(memory.buffer instanceof SharedArrayBuffer)) {
+      return null;
+    }
+    setKernelHost(ctl, slot);
+    return { module: geoscriptModule!, memory };
   },
   /** The compiled geoscript module, for instantiating further workers without recompiling. */
   getModule: async () => {

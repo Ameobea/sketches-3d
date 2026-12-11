@@ -8,6 +8,7 @@ backend_flags="--cfg tokio_unstable --cfg foundations_unstable"
 case $1 in
   deps)
     yarn install --frozen-lockfile --non-interactive
+    rustup component add rust-src
     v=$(grep -A1 '^name = "wasm-bindgen"$' src/viz/wasm/Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')
     if [[ "$(wasm-bindgen --version 2>/dev/null)" != "wasm-bindgen $v" ]]; then
       cargo install wasm-bindgen-cli --version "$v" --locked --force

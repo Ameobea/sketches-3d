@@ -6,6 +6,7 @@ use fxhash::FxHashMap;
 use super::tex_kernels as kern;
 use crate::materials::Sampler;
 use crate::{
+  par::{par_fill_planes, par_rows, TEXEL_GRAIN},
   ArgRef, Callable, ErrorStack, EvalCtx, Mat4, Plane, RenderedTexture, Sym, TexKind, TexStorage,
   TextureHandle, TextureUsage, TextureWrap, Value, Vec2, Vec3, Vec4, EMPTY_KWARGS,
 };
@@ -30,14 +31,13 @@ impl TextureWrap {
   }
 }
 
+#[cfg(test)]
 impl TextureHandle {
-  pub(crate) fn wrap_coord(&self, c: i64, n: usize) -> usize {
-    self.wrap.coord(c, n)
-  }
-
   pub(crate) fn texel(&self, x: i64, y: i64, chan: usize) -> f32 {
-    let x = self.wrap_coord(x, self.width);
-    let y = self.wrap_coord(y, self.height);
+    let (x, y) = (
+      self.wrap.coord(x, self.width),
+      self.wrap.coord(y, self.height),
+    );
     self.texel_raw(x, y, chan)
   }
 }
@@ -1183,29 +1183,30 @@ pub(crate) fn blur_tex(sigma: f32, tex: &TextureHandle) -> Result<TextureHandle,
   // Taps run tap-major (one weight across a whole run) rather than pixel-major so the
   // inner loop is a flat stride-1 accumulate. Each output still accumulates its taps in
   // ascending `i`, so results are bit-identical to the pixel-major form.
+  let weights = &weights[..];
   let pass = |src: &[f32], dx: i64, dy: i64| -> Result<Vec<f32>, ErrorStack> {
     let horiz = dx == 1;
     let tap = |x: i64, y: i64| src[wrap.coord(y, h) * w + wrap.coord(x, w)];
-    let edge = |out: &mut [f32], x: i64, y: i64| {
+    let edge = |x: usize, y: usize| {
+      let (x, y) = (x as i64, y as i64);
       let mut acc = weights[0] * tap(x, y);
       for i in 1..=half {
         acc += weights[i as usize] * (tap(x - i * dx, y - i * dy) + tap(x + i * dx, y + i * dy));
       }
-      out[y as usize * w + x as usize] = acc;
+      acc
     };
-
-    let mut out = crate::tex_mem::try_vec(w * h, 0f32)?;
     // Interior = positions whose full kernel is in bounds; empty when the axis is shorter
     // than the kernel, which then leaves every position on the wrapped path.
     let interior = |n: usize| {
       let lo = (half as usize).min(n);
       (lo, (n as i64 - half).max(lo as i64) as usize)
     };
+    let ((x0, x1), (y0, y1)) = (interior(w), interior(h));
 
-    if horiz {
-      let (x0, x1) = interior(w);
-      for y in 0..h {
-        let (s, o) = (&src[y * w..(y + 1) * w], &mut out[y * w..(y + 1) * w]);
+    let mut out = crate::tex_mem::try_vec(w * h, 0f32)?;
+    par_rows(&mut out, w, |y, o| {
+      if horiz {
+        let s = &src[y * w..(y + 1) * w];
         for (x, slot) in o[x0..x1].iter_mut().enumerate() {
           *slot = weights[0] * s[x0 + x];
         }
@@ -1216,13 +1217,9 @@ pub(crate) fn blur_tex(sigma: f32, tex: &TextureHandle) -> Result<TextureHandle,
           }
         }
         for x in (0..x0).chain(x1..w) {
-          edge(&mut out, x as i64, y as i64);
+          o[x] = edge(x, y);
         }
-      }
-    } else {
-      let (y0, y1) = interior(h);
-      for y in y0..y1 {
-        let o = &mut out[y * w..(y + 1) * w];
+      } else if (y0..y1).contains(&y) {
         for (x, slot) in o.iter_mut().enumerate() {
           *slot = weights[0] * src[y * w + x];
         }
@@ -1233,13 +1230,12 @@ pub(crate) fn blur_tex(sigma: f32, tex: &TextureHandle) -> Result<TextureHandle,
             *slot += wt * (up[x] + dn[x]);
           }
         }
-      }
-      for y in (0..y0).chain(y1..h) {
-        for x in 0..w {
-          edge(&mut out, x as i64, y as i64);
+      } else {
+        for (x, slot) in o.iter_mut().enumerate() {
+          *slot = edge(x, y);
         }
       }
-    }
+    });
     Ok(out)
   };
 
@@ -1287,36 +1283,24 @@ pub(crate) fn height_to_normal_impl(
   let (w, h) = (tex.width, tex.height);
   let src: &[f32] = &tex.planes().expect("dense_clone yields planar storage")[0];
   let mut planes: Vec<Vec<f32>> = crate::tex_mem::try_planes(3, w * h)?;
-  let put = |o: usize, n: [f32; 3], planes: &mut [Vec<f32>]| {
-    for (p, v) in planes.iter_mut().zip(n) {
-      p[o] = v;
-    }
-  };
-
-  // Interior taps can't leave the texture, so they index the plane directly instead of
-  // paying the wrap funnel's rem_euclid on all four neighbors.
-  if w >= 3 && h >= 3 {
-    for y in 1..h - 1 {
-      for x in 1..w - 1 {
-        let o = y * w + x;
-        let dx = (src[o + 1] - src[o - 1]) * 0.5 * strength;
-        let dy = (src[o + w] - src[o - w]) * 0.5 * strength;
-        put(o, encode_normal(dx, dy), &mut planes);
-      }
-    }
-  }
-  let interior = |x: usize, y: usize| w >= 3 && h >= 3 && x > 0 && y > 0 && x < w - 1 && y < h - 1;
-  for y in 0..h {
-    for x in 0..w {
-      if interior(x, y) {
-        continue;
-      }
+  let wrap = tex.wrap;
+  par_fill_planes(&mut planes, TEXEL_GRAIN, |o| {
+    let (x, y) = (o % w, o / w);
+    // Interior taps can't leave the texture, so they index the plane directly instead of
+    // paying the wrap funnel's rem_euclid on all four neighbors.
+    let (dx, dy) = if w >= 3 && h >= 3 && x > 0 && y > 0 && x < w - 1 && y < h - 1 {
+      (src[o + 1] - src[o - 1], src[o + w] - src[o - w])
+    } else {
       let (xi, yi) = (x as i64, y as i64);
-      let dx = (tex.texel(xi + 1, yi, 0) - tex.texel(xi - 1, yi, 0)) * 0.5 * strength;
-      let dy = (tex.texel(xi, yi + 1, 0) - tex.texel(xi, yi - 1, 0)) * 0.5 * strength;
-      put(y * w + x, encode_normal(dx, dy), &mut planes);
-    }
-  }
+      let at = |x: i64, y: i64| src[wrap.coord(y, h) * w + wrap.coord(x, w)];
+      (
+        at(xi + 1, yi) - at(xi - 1, yi),
+        at(xi, yi + 1) - at(xi, yi - 1),
+      )
+    };
+    let [nx, ny, nz] = encode_normal(dx * 0.5 * strength, dy * 0.5 * strength);
+    Some([nx, ny, nz, 0.])
+  });
 
   Ok(Value::Texture(Rc::new(TextureHandle {
     channels: 3,

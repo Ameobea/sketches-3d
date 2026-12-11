@@ -16,6 +16,7 @@ lyon_tessellation = "1.0"
 wide = "1"
 
 common = { path = "../common" }
+par = { path = "../par" }
 
 [features]
 # disables slotmap's checks for invalid keys

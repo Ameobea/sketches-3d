@@ -2,16 +2,19 @@ use std::rc::Rc;
 
 use fxhash::FxHashMap;
 use mesh::{
-  bvh::TriBvh,
+  bvh::{SyncBvh, TriBvh},
   linked_mesh::{Vec3, VertexKey},
   LinkedMesh,
 };
-use smallvec::SmallVec;
 
 use crate::{
-  mesh_ops::refine::{refine_field, Refine},
+  mesh_ops::refine::{refine_region_with, FieldSampler, Lanes, Refine, Site},
+  par::par_map,
   ErrorStack, MeshHandle,
 };
+
+/// Sites per claimed chunk: each is a few hundred rays, so this stays well above the claim cost.
+const AO_GRAIN: usize = 16;
 
 pub struct AoParams {
   pub samples: usize,
@@ -55,20 +58,26 @@ fn hash_rot(i: usize) -> f32 {
   h as f32 / u32::MAX as f32 * std::f32::consts::TAU
 }
 
+pub(crate) fn occluder_bvhs(src: &MeshHandle, occluders: &[Rc<MeshHandle>]) -> Vec<Rc<TriBvh>> {
+  std::iter::once(src)
+    .chain(occluders.iter().map(|o| &**o))
+    .map(|m| m.get_or_create_bvh())
+    .collect()
+}
+
 pub(crate) struct Sampler<'a> {
-  bvhs: Vec<Rc<TriBvh>>,
+  bvhs: Vec<SyncBvh<'a>>,
   set: Vec<[f32; 3]>,
+  all: Vec<usize>,
   params: &'a AoParams,
 }
 
 impl<'a> Sampler<'a> {
-  pub(crate) fn new(src: &MeshHandle, occluders: &[Rc<MeshHandle>], params: &'a AoParams) -> Self {
+  pub(crate) fn new(bvhs: &'a [Rc<TriBvh>], params: &'a AoParams) -> Self {
     Self {
-      bvhs: std::iter::once(src)
-        .chain(occluders.iter().map(|o| &**o))
-        .map(|m| m.get_or_create_bvh())
-        .collect(),
+      bvhs: bvhs.iter().map(|b| b.shared()).collect(),
       set: hemisphere_set(params.samples),
+      all: (0..params.samples).collect(),
       params,
     }
   }
@@ -95,16 +104,14 @@ impl<'a> Sampler<'a> {
     let origin = origin + n * p.bias;
     let (t, b) = tangent_frame(n);
     let (rs, rc) = rot.sin_cos();
-    let dirs: SmallVec<[Vec3; 64]> = idx
-      .iter()
-      .map(|&i| {
-        let [x, y, z] = self.set[i];
-        t * (x * rc - y * rs) + b * (x * rs + y * rc) + n * z
-      })
-      .collect();
-    dirs
+    idx
       .chunks(64)
       .map(|chunk| {
+        let mut dirs = [Vec3::zeros(); 64];
+        for (d, &i) in dirs.iter_mut().zip(chunk) {
+          let [x, y, z] = self.set[i];
+          *d = t * (x * rc - y * rs) + b * (x * rs + y * rc) + n * z;
+        }
         let all = if chunk.len() == 64 {
           u64::MAX
         } else {
@@ -114,7 +121,7 @@ impl<'a> Sampler<'a> {
           .bvhs
           .iter()
           .fold(all, |mask, bvh| {
-            bvh.escaping_mask(&origin, chunk, p.max_dist, mask)
+            bvh.escaping_mask(&origin, &dirs[..chunk.len()], p.max_dist, mask)
           })
           .count_ones()
       })
@@ -126,8 +133,7 @@ impl<'a> Sampler<'a> {
     if self.open_above(origin, n) {
       return 1.;
     }
-    let all: Vec<usize> = (0..self.params.samples).collect();
-    self.shape(self.escaped(rot, origin, n, &all) as f32 / self.params.samples as f32)
+    self.shape(self.escaped(rot, origin, n, &self.all) as f32 / self.params.samples as f32)
   }
 
   pub(crate) fn shape(&self, ao: f32) -> f32 {
@@ -135,6 +141,31 @@ impl<'a> Sampler<'a> {
       1. => ao,
       k => crate::dmath::powf(ao, k),
     }
+  }
+}
+
+/// Probes seeded by position, so a value doesn't depend on when it was asked for.
+struct Probes<'a, F>(&'a Sampler<'a>, F);
+
+impl<F: Fn(&LinkedMesh<()>, Vec3, &Site) -> (usize, Vec3, Vec3)> FieldSampler for Probes<'_, F> {
+  const BATCHED: bool = true;
+
+  fn sample(&mut self, m: &LinkedMesh<()>, p: Vec3, site: Site) -> Result<Lanes, ErrorStack> {
+    let (seed, origin, n) = self.1(m, p, &site);
+    Ok([self.0.ao(seed, origin, n), 0., 0., 0.])
+  }
+
+  fn batch(
+    &mut self,
+    m: &LinkedMesh<()>,
+    probes: &[(Vec3, Site)],
+  ) -> Result<Vec<Lanes>, ErrorStack> {
+    let sites: Vec<_> = probes.iter().map(|(p, site)| self.1(m, *p, site)).collect();
+    let sampler = self.0;
+    Ok(par_map(sites.len(), AO_GRAIN, |i| {
+      let (seed, origin, n) = sites[i];
+      [sampler.ao(seed, origin, n), 0., 0., 0.]
+    }))
   }
 }
 
@@ -148,7 +179,8 @@ pub fn bake_ao(
   params: &AoParams,
   refine: Option<&Refine>,
 ) -> Result<FxHashMap<VertexKey, f32>, ErrorStack> {
-  let sampler = Sampler::new(src, occluders, params);
+  let bvhs = occluder_bvhs(src, occluders);
+  let sampler = Sampler::new(&bvhs, params);
 
   let xf = src.transform;
   let linear = xf.fixed_view::<3, 3>(0, 0).into_owned();
@@ -188,25 +220,27 @@ pub fn bake_ao(
     }
   }
 
-  let ao: FxHashMap<VertexKey, f32> = keys
-    .iter()
-    .enumerate()
-    .map(|(i, &k)| {
-      (
-        k,
-        sampler.ao(i, world(out.vertices[k].position), world_n(normals[i])),
-      )
-    })
+  let sites: Vec<(Vec3, Vec3)> = (keys.iter().zip(&normals))
+    .map(|(&k, &n)| (world(out.vertices[k].position), world_n(n)))
+    .collect();
+  let ao: FxHashMap<VertexKey, f32> = (keys.iter().copied())
+    .zip(par_map(sites.len(), AO_GRAIN, |i| {
+      sampler.ao(i, sites[i].0, sites[i].1)
+    }))
     .collect();
 
   let Some(r) = refine else { return Ok(ao) };
   let mut vals: FxHashMap<VertexKey, [f32; 4]> =
     ao.into_iter().map(|(k, v)| (k, [v, 0., 0., 0.])).collect();
-  let mut seed = keys.len();
-  refine_field(out, &xf, &mut vals, r, None, |m, p, site| {
-    let n = site.normal(m);
-    seed += 1;
-    Ok([sampler.ao(seed, world(p), world_n(n)), 0., 0., 0.])
-  })?;
+  let site = |m: &LinkedMesh<()>, p: Vec3, site: &Site| {
+    let [x, y, z] = [p.x, p.y, p.z].map(f32::to_bits);
+    (
+      (x ^ y.rotate_left(11) ^ z.rotate_left(22)) as usize,
+      world(p),
+      world_n(site.normal(m)),
+    )
+  };
+  let probes = Probes(&sampler, site);
+  refine_region_with(out, &xf, &mut vals, r, None, None, None, probes)?;
   Ok(vals.into_iter().map(|(k, v)| (k, v[0])).collect())
 }

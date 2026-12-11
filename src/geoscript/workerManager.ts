@@ -3,6 +3,7 @@ import GeoscriptWorker from 'src/geoscript/geoscriptWorker.worker?worker';
 import { takePrespawnedGeoscriptWorker } from './prespawnWorker';
 import type { GeoscriptWorkerMethods } from './geoscriptWorker.worker';
 import { getCoreTokens, nextCoreOwner, releaseCores } from './coreTokens';
+import { attachHelpers, getHelperCtl, releaseHelperSlot, takeHelperSlot } from './kernelHelpers';
 
 export class WorkerManager {
   private rawWorker: Worker | null = null;
@@ -10,6 +11,7 @@ export class WorkerManager {
   private terminated = false;
   private pendingRelease: ReturnType<typeof setTimeout> | null = null;
   private coreOwner = 0;
+  private helperSlot = -1;
 
   constructor() {
     this.createWorker();
@@ -21,12 +23,20 @@ export class WorkerManager {
     this.terminated = false;
     this.coreOwner = nextCoreOwner();
     void this.wrappedWorker.setCoreTokens(getCoreTokens(), this.coreOwner);
+    const slot = (this.helperSlot = takeHelperSlot());
+    void this.wrappedWorker.kernelMemory(getHelperCtl(), slot).then(shared => {
+      if (shared && this.helperSlot === slot) {
+        attachHelpers(slot, shared.module, shared.memory);
+      }
+    });
   }
 
   /** A worker killed mid-run can't give its core tokens back itself. */
   private killWorker(): void {
     this.rawWorker!.terminate();
     releaseCores(getCoreTokens(), this.coreOwner);
+    releaseHelperSlot(this.helperSlot);
+    this.helperSlot = -1;
   }
 
   public getWorker(): Comlink.Remote<GeoscriptWorkerMethods> {

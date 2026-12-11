@@ -297,9 +297,11 @@ pub fn transfer_attrs_into(
     .map(|(name, ch)| (name, ch, ch.empty_like().with_capacity(slots)))
     .collect();
 
-  for (key, vtx) in dst.vertices.iter() {
-    let p = (dst_transform * vtx.position.push(1.)).xyz();
-    let (tri, bary, _) = bvh.closest_point(&p).unwrap();
+  let points: Vec<Vec3> = (dst.vertices.values())
+    .map(|vtx| (dst_transform * vtx.position.push(1.)).xyz())
+    .collect();
+  let hits = bvh.shared().closest_points(&points);
+  for (key, (tri, bary, _)) in dst.vertices.keys().zip(hits) {
     let face = &src.mesh.faces[src_faces[tri as usize]];
     let srcs = [
       (face.vertices[0], bary[0]),
@@ -867,13 +869,17 @@ fn mark_cut_curves(src: &MeshHandle, out: &mut LinkedMesh<()>) -> FxHashMap<Face
   let pos = |m: &LinkedMesh<()>, vk: VertexKey| m.vertices[vk].position;
 
   let (mut lo, mut hi) = (Vec3::repeat(f32::INFINITY), Vec3::repeat(f32::NEG_INFINITY));
-  let mut face_src = FxHashMap::default();
-  for (fk, face) in out.faces.iter() {
+  let mut centroids = Vec::with_capacity(out.faces.len());
+  for face in out.faces.values() {
     let [a, b, c] = face.vertices.map(|vk| pos(out, vk));
     (lo, hi) = (lo.inf(&a).inf(&b).inf(&c), hi.sup(&a).sup(&b).sup(&c));
-    let (tri, ..) = bvh.closest_point(&world((a + b + c) / 3.)).unwrap();
-    face_src.insert(fk, src_faces[tri as usize]);
+    centroids.push(world((a + b + c) / 3.));
   }
+  let under = bvh.shared().closest_points(&centroids);
+  let face_src: FxHashMap<FaceKey, FaceKey> = (out.faces.keys())
+    .zip(under)
+    .map(|(fk, (tri, ..))| (fk, src_faces[tri as usize]))
+    .collect();
   // Slack for the snap rounding and pinch separation the union applies to vertices.
   let tol_sq = (5e-5 * (hi - lo).magnitude()).powi(2);
 
