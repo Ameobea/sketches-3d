@@ -78,6 +78,7 @@ impl SyncBvh<'_> {
 
   /// `closest_point` for each of `pts`; the tree must not be empty.
   pub fn closest_points(&self, pts: &[Vec3]) -> Vec<(u32, [f32; 3], f32)> {
+    let _sized = par::sized(pts.len() as f32);
     par::par_map(pts.len(), par::QUERY_GRAIN, |i| {
       self.closest_point(&pts[i]).unwrap()
     })
@@ -86,6 +87,7 @@ impl SyncBvh<'_> {
   /// Signed distance from each of `pts`; the tree must not be empty.
   pub fn signed_distances(&self, pts: &[Vec3]) -> Vec<f32> {
     let mut out = vec![0f32; pts.len()];
+    let _sized = par::sized(pts.len() as f32 * 1.5);
     par::par_chunks_mut(&mut out, par::QUERY_GRAIN, |c, out| {
       let mut anchor = Default::default();
       for (d, p) in out.iter_mut().zip(&pts[c * par::QUERY_GRAIN..]) {
@@ -142,7 +144,6 @@ enum BinNode {
   Inner {
     left: u32,
     right: u32,
-    /// triangles below
     count: u32,
     bmin: Vec3,
     bmax: Vec3,
@@ -309,6 +310,7 @@ type Cell = (u32, u8);
 
 impl TriBvh {
   pub fn build(mut tris: Vec<[Vec3; 3]>) -> Self {
+    let _sized = par::sized(tris.len() as f32 * 0.25);
     let mut prims: Vec<Prim> = par::par_map(tris.len(), FORK_TRIS, |ix| {
       let [a, b, c] = &tris[ix];
       Prim {

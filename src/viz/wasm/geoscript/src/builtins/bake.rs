@@ -224,6 +224,7 @@ fn field_planes(
   normalize: bool,
 ) -> Result<Vec<Vec<f32>>, ErrorStack> {
   let mut planes = crate::tex_mem::try_planes(3, raster.w * raster.h)?;
+  let _sized = crate::par::sized((raster.w * raster.h) as f32 * 0.005);
   par_fill_planes(&mut planes, TEXEL_GRAIN, |i| {
     let v = match (raster.covered(i), normalize) {
       (false, _) => return None,
@@ -532,6 +533,7 @@ pub(crate) fn bake_sdf_impl(
   // Distance fields are 1-Lipschitz: a block whose centre is farther than its half-diagonal
   // plus `max_dist` from the surface is uniformly saturated.
   const B: usize = 8;
+  let _sized = crate::par::sized(out.len() as f32 * 0.03);
   par_chunks_mut(&mut out, B * w, |band, out| {
     let mut anchor = Default::default();
     let mut d_at =
@@ -601,6 +603,7 @@ pub(crate) fn bake_triplanar_impl(
   let n = w * h;
   let mut planes = crate::tex_mem::try_planes(ch, n)?;
   let (pos, nrm) = (&pos[..], &nrm[..]);
+  let _sized = crate::par::sized(n as f32 * 0.025);
   par_fill_planes(&mut planes, TEXEL_GRAIN, |i| {
     if !raster.covered(i) {
       return None;
@@ -685,6 +688,7 @@ pub(crate) fn bake_decal_impl(
   let n = w * h;
   let mut planes = crate::tex_mem::try_planes(out_ch, n)?;
   let (pos, nrm) = (&pos[..], &nrm[..]);
+  let _sized = crate::par::sized(n as f32 * 0.01);
   par_fill_planes(&mut planes, TEXEL_GRAIN, |i| {
     if !raster.covered(i) {
       return None;
@@ -784,6 +788,7 @@ pub(crate) fn bake_ao_texture_impl(
     .min(OPEN as usize - 1);
   let probe: Vec<usize> = (0..k).map(|j| j * samples / k).collect();
   let rest: Vec<usize> = (0..samples).filter(|i| !probe.contains(i)).collect();
+  let _sized = crate::par::sized(n as f32 * samples as f32 * 0.05);
   let hits = par_map(n, AO_TEXEL_GRAIN, |i| {
     if !raster.covered(i) {
       return OPEN;
@@ -869,6 +874,7 @@ pub(crate) fn blur_atlas_impl(
   let scale = fr.length_scale();
   let (wi, hi) = (w as isize, h as isize);
   // Each texel reads (2r+1)² neighbours, so chunks are small.
+  let _sized = crate::par::sized(n as f32 * ((2 * r + 1) * (2 * r + 1)) as f32 * 0.0065);
   par_fill_planes(&mut planes, 256, |i| {
     if !raster.covered(i) {
       return None;

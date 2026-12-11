@@ -6,7 +6,7 @@ use fxhash::FxHashMap;
 use super::tex_kernels as kern;
 use crate::materials::Sampler;
 use crate::{
-  par::{par_fill_planes, par_rows, TEXEL_GRAIN},
+  par::{par_fill_planes, par_rows_into, TEXEL_GRAIN},
   ArgRef, Callable, ErrorStack, EvalCtx, Mat4, Plane, RenderedTexture, Sym, TexKind, TexStorage,
   TextureHandle, TextureUsage, TextureWrap, Value, Vec2, Vec3, Vec4, EMPTY_KWARGS,
 };
@@ -1184,6 +1184,7 @@ pub(crate) fn blur_tex(sigma: f32, tex: &TextureHandle) -> Result<TextureHandle,
   // inner loop is a flat stride-1 accumulate. Each output still accumulates its taps in
   // ascending `i`, so results are bit-identical to the pixel-major form.
   let weights = &weights[..];
+  let _sized = crate::par::sized((w * h) as f32 * (2 * half + 1) as f32 * 0.0004);
   let pass = |src: &[f32], dx: i64, dy: i64| -> Result<Vec<f32>, ErrorStack> {
     let horiz = dx == 1;
     let tap = |x: i64, y: i64| src[wrap.coord(y, h) * w + wrap.coord(x, w)];
@@ -1203,8 +1204,8 @@ pub(crate) fn blur_tex(sigma: f32, tex: &TextureHandle) -> Result<TextureHandle,
     };
     let ((x0, x1), (y0, y1)) = (interior(w), interior(h));
 
-    let mut out = crate::tex_mem::try_vec(w * h, 0f32)?;
-    par_rows(&mut out, w, |y, o| {
+    let mut out = crate::tex_mem::try_reserve(w * h)?;
+    par_rows_into(&mut out, w, h, |y, o| {
       if horiz {
         let s = &src[y * w..(y + 1) * w];
         for (x, slot) in o[x0..x1].iter_mut().enumerate() {
@@ -1239,10 +1240,15 @@ pub(crate) fn blur_tex(sigma: f32, tex: &TextureHandle) -> Result<TextureHandle,
     Ok(out)
   };
 
-  let mut planes = premultiplied_planes(tex)?;
-  for p in &mut planes {
-    let mid = pass(p, 1, 0)?;
-    *p = pass(&mid, 0, 1)?;
+  let (shared, premultiplied) = (
+    tex.as_planes(),
+    (ch == 4).then(|| premultiplied_planes(tex)),
+  );
+  let premultiplied = premultiplied.transpose()?;
+  let mut planes = Vec::with_capacity(ch);
+  for c in 0..ch {
+    let src: &[f32] = premultiplied.as_ref().map_or(&shared[c], |p| &p[c]);
+    planes.push(pass(&pass(src, 1, 0)?, 0, 1)?);
   }
   if ch == 4 {
     unpremultiply_planes(&mut planes);
@@ -1284,6 +1290,7 @@ pub(crate) fn height_to_normal_impl(
   let src: &[f32] = &tex.planes().expect("dense_clone yields planar storage")[0];
   let mut planes: Vec<Vec<f32>> = crate::tex_mem::try_planes(3, w * h)?;
   let wrap = tex.wrap;
+  let _sized = crate::par::sized((w * h) as f32 * 0.004);
   par_fill_planes(&mut planes, TEXEL_GRAIN, |o| {
     let (x, y) = (o % w, o / w);
     // Interior taps can't leave the texture, so they index the plane directly instead of

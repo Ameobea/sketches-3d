@@ -165,6 +165,7 @@ pub(crate) fn get_or_build_mips(tex: &TextureHandle) -> Rc<Vec<MipLevel>> {
       None => base.iter().map(|p| p.as_slice()).collect(),
     };
     let mut planes = vec![vec![0f32; nw * nh]; ch];
+    let _sized = crate::par::sized((nw * nh) as f32 * 0.006);
     par_fill_planes(&mut planes, TEXEL_GRAIN, |o| {
       let (x, y) = (o % nw, o / nw);
       let (y0, y1) = ((y * 2).min(ph - 1), (y * 2 + 1).min(ph - 1));

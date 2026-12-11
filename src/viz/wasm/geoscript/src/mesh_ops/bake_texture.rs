@@ -9,7 +9,10 @@ use mesh::{
   LinkedMesh,
 };
 
-use crate::{par::par_fill_planes, tex_mem, ErrorStack};
+use crate::{
+  par::{par_fill_planes, TEXEL_GRAIN},
+  tex_mem, ErrorStack,
+};
 
 const BACKGROUND: u32 = u32::MAX;
 const EDGE_EPS: f32 = 1e-4;
@@ -199,9 +202,12 @@ impl UvRaster {
     let vals: Vec<[f32; 4]> = self.verts.iter().map(|&k| per_vertex(k)).collect();
     let n = self.w * self.h;
     let mut planes = tex_mem::try_planes(lanes, n)?;
-    par_fill_planes(&mut planes, 4096, |i| {
-      let [a, b, c] = self.faces[*self.face.get(i).filter(|&&f| f != BACKGROUND)? as usize]
-        .map(|v| vals[v as usize]);
+    let _sized = crate::par::sized(n as f32 * 0.005);
+    par_fill_planes(&mut planes, TEXEL_GRAIN, |i| {
+      if !self.covered(i) {
+        return None;
+      }
+      let [a, b, c] = self.faces[self.face[i] as usize].map(|v| vals[v as usize]);
       let [u, v] = self.bary[i];
       Some(std::array::from_fn(|l| {
         u * a[l] + v * b[l] + (1. - u - v) * c[l]

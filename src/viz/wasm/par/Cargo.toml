@@ -3,5 +3,5 @@ name = "par"
 version = "0.1.0"
 edition = "2021"
 
-[target.'cfg(target_arch = "wasm32")'.dependencies]
+[target.'cfg(all(target_arch = "wasm32", target_feature = "atomics"))'.dependencies]
 wasm-bindgen = "=0.2.128"

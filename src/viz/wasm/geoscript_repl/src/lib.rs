@@ -47,7 +47,7 @@ fn maybe_init() {
     "would like to keep this 16 bytes"
   );
   std::panic::set_hook(Box::new(|info| {
-    if !geoscript::par::note_helper_panic(info) {
+    if !geoscript::par::note_panic(info) {
       console_error_panic_hook::hook(info)
     }
   }));

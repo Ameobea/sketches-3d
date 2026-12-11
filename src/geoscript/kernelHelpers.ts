@@ -1,17 +1,26 @@
 import KernelHelper from 'src/geoscript/kernelHelper.worker?worker';
-import { coreTokenCount, getCoreTokens, nextCoreOwner } from './coreTokens';
-import { HELPER_SLOTS, JOB, helperCtlLength, slotBase, type HelperCtl } from './kernelHost';
+import { coreTokenCount, getCoreTokens, nextCoreOwner, releaseCores } from './coreTokens';
+import { HELPER_SLOTS, JOB, REFS, helperCtlLength, slotBase, type HelperCtl } from './kernelHost';
+
+interface Helper {
+  worker: Worker;
+  owner: number;
+}
+
+/** A helper killed mid-chunk only loses work for an instance that's already gone. */
+const REAP_AFTER_MS = 200;
 
 let ctl: HelperCtl | null = null;
-let helpers: Worker[] | null = null;
+let helpers: Helper[] | null = null;
+/** Per helper: 1 + the slot whose region it is inside, else 0. */
+let whereabouts: Int32Array<SharedArrayBuffer>;
 let lastSlot = -1;
 const taken = new Set<number>();
-const memories = new Map<number, WebAssembly.Memory>();
+const attached = new Map<number, { module: WebAssembly.Module; memory: WebAssembly.Memory }>();
 
 export const getHelperCtl = (): HelperCtl =>
   (ctl ??= new Int32Array(new SharedArrayBuffer(helperCtlLength * 4)));
 
-/** Round-robin, so a helper still leaving a dead instance's slot is long gone before its reuse. */
 export const takeHelperSlot = () => {
   do {
     lastSlot = (lastSlot + 1) % HELPER_SLOTS;
@@ -20,35 +29,71 @@ export const takeHelperSlot = () => {
   return lastSlot;
 };
 
-/** One helper per core token beyond the one the region's own thread already holds. */
-const spawn = () =>
-  Array.from({ length: coreTokenCount(getCoreTokens()) - 1 }, () => {
-    const helper = new KernelHelper();
-    helper.postMessage({ ctl: getHelperCtl(), tokens: getCoreTokens(), owner: nextCoreOwner() });
-    return helper;
+const spawnHelper = (index: number): Helper => {
+  const helper = { worker: new KernelHelper(), owner: nextCoreOwner() };
+  helper.worker.postMessage({
+    ctl: getHelperCtl(),
+    tokens: getCoreTokens(),
+    owner: helper.owner,
+    whereabouts,
+    index,
   });
+  for (const [slot, a] of attached) {
+    helper.worker.postMessage({ attach: { slot, ...a } });
+  }
+  return helper;
+};
+
+/** One helper per core token beyond the one the region's own thread already holds. */
+const spawn = () => {
+  const count = coreTokenCount(getCoreTokens()) - 1;
+  whereabouts = new Int32Array(new SharedArrayBuffer(count * 4));
+  return Array.from({ length: count }, (_, i) => spawnHelper(i));
+};
 
 export const attachHelpers = (slot: number, module: WebAssembly.Module, memory: WebAssembly.Memory) => {
-  memories.set(slot, memory);
-  helpers ??= spawn();
-  for (const helper of helpers) {
-    helper.postMessage({ attach: { slot, module, memory } });
+  attached.set(slot, { module, memory });
+  if (!helpers) {
+    helpers = spawn();
+    return;
   }
+  for (const helper of helpers) {
+    helper.worker.postMessage({ attach: { slot, module, memory } });
+  }
+};
+
+/**
+ * The owner may have died holding a lock the helpers share with it (the allocator's is a bare
+ * spin lock), which wedges any helper still in its region for good: replace those.
+ */
+const reap = (slot: number) => {
+  helpers!.forEach((helper, i) => {
+    if (Atomics.load(whereabouts, i) !== slot + 1) {
+      return;
+    }
+    helper.worker.terminate();
+    releaseCores(getCoreTokens(), helper.owner);
+    Atomics.store(whereabouts, i, 0);
+    helpers![i] = spawnHelper(i);
+  });
+  Atomics.store(getHelperCtl(), slotBase(slot) + REFS, 0);
+  taken.delete(slot);
 };
 
 /** For an instance that is going away, possibly mid-region: helpers still in it stop claiming. */
 export const releaseHelperSlot = (slot: number) => {
-  taken.delete(slot);
-  const memory = memories.get(slot);
+  const job = Atomics.exchange(getHelperCtl(), slotBase(slot) + JOB, 0);
+  const memory = attached.get(slot)?.memory;
   if (!memory) {
+    taken.delete(slot);
     return;
   }
-  memories.delete(slot);
-  const job = Atomics.exchange(getHelperCtl(), slotBase(slot) + JOB, 0);
+  attached.delete(slot);
   if (job) {
     Atomics.store(new Int32Array(memory.buffer), job >> 2, 1);
   }
   for (const helper of helpers!) {
-    helper.postMessage({ detach: slot });
+    helper.worker.postMessage({ detach: slot });
   }
+  setTimeout(reap, REAP_AFTER_MS, slot);
 };

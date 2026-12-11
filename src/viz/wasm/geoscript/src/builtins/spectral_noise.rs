@@ -754,6 +754,7 @@ pub(crate) fn spectral_noise_impl(
     .collect();
   let mut pixels = crate::tex_mem::try_vec(w * h, 0f32)?;
   const BAND: usize = 8;
+  let _sized = crate::par::sized(pixels.len() as f32 * 0.003);
   par_chunks_mut(&mut pixels, w * BAND, |band, out| {
     let mut z = vec![[0f32; 2]; half];
     for (y, out) in out.chunks_exact_mut(w).enumerate() {

@@ -162,6 +162,7 @@ impl<F: Fn(&LinkedMesh<()>, Vec3, &Site) -> (usize, Vec3, Vec3)> FieldSampler fo
   ) -> Result<Vec<Lanes>, ErrorStack> {
     let sites: Vec<_> = probes.iter().map(|(p, site)| self.1(m, *p, site)).collect();
     let sampler = self.0;
+    let _sized = crate::par::sized(sites.len() as f32 * sampler.params.samples as f32 * 0.05);
     Ok(par_map(sites.len(), AO_GRAIN, |i| {
       let (seed, origin, n) = sites[i];
       [sampler.ao(seed, origin, n), 0., 0., 0.]
@@ -223,6 +224,7 @@ pub fn bake_ao(
   let sites: Vec<(Vec3, Vec3)> = (keys.iter().zip(&normals))
     .map(|(&k, &n)| (world(out.vertices[k].position), world_n(n)))
     .collect();
+  let _sized = crate::par::sized(sites.len() as f32 * params.samples as f32 * 0.05);
   let ao: FxHashMap<VertexKey, f32> = (keys.iter().copied())
     .zip(par_map(sites.len(), AO_GRAIN, |i| {
       sampler.ao(i, sites[i].0, sites[i].1)

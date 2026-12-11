@@ -9,7 +9,7 @@ export CARGO_PROFILE_RELEASE_DEBUG := "0"
 # emits a non-threaded module. GEOSCRIPT_ATOMICS=0 builds the plain single-threaded module.
 atomics := env_var_or_default("GEOSCRIPT_ATOMICS", "1")
 atomics_rustflags := ",+atomics,+bulk-memory,+mutable-globals -Clink-arg=--shared-memory -Clink-arg=--import-memory -Clink-arg=--max-memory=4294967296 -Clink-arg=--export=__wasm_init_tls -Clink-arg=--export=__tls_size -Clink-arg=--export=__tls_align -Clink-arg=--export=__tls_base"
-repl_rustflags := "-Ctarget-feature=+simd128" + (if atomics == "1" { atomics_rustflags } else { "" }) + " -Z threads=8"
+repl_rustflags := "-C target-feature=+simd128" + (if atomics == "1" { atomics_rustflags } else { "" }) + " -Z threads=8"
 repl_cargo := "--target wasm32-unknown-unknown --package geoscript_repl" + (if atomics == "1" { " -Z build-std=std,panic_abort --target-dir target/atomics" } else { "" })
 repl_out := if atomics == "1" { "./target/atomics/wasm32-unknown-unknown" } else { "./target/wasm32-unknown-unknown" }
 
@@ -59,7 +59,7 @@ build:
   #!/bin/bash
 
   rm -rf ./build/*
-  RUSTFLAGS="-Ctarget-feature=+simd128 -Z threads=8" cargo build --release --target wasm32-unknown-unknown --workspace --exclude geoscript_repl
+  RUSTFLAGS="-C target-feature=+simd128 -Z threads=8" cargo build --release --target wasm32-unknown-unknown --workspace --exclude geoscript_repl
   RUSTFLAGS="{{repl_rustflags}}" cargo build --release {{repl_cargo}}
 
   just bindgen
@@ -106,13 +106,6 @@ ci-build:
   just bindgen dev-opt
   cp -r ./build/* ../wasmComp
 
-debug:
-  cargo build --target wasm32-unknown-unknown --workspace
-
-  just bindgen
-  WASM_OPT_MODE=dev just opt
-  just copy-files
-
 fmt:
   cargo fmt --all
 
@@ -125,12 +118,12 @@ test *ARGS:
 # ---
 
 build-cave:
-  RUSTFLAGS="-Ctarget-feature=+simd128 -Z threads=8" cargo build --release --target wasm32-unknown-unknown --package cave
+  RUSTFLAGS="-C target-feature=+simd128 -Z threads=8" cargo build --release --target wasm32-unknown-unknown --package cave
   wasm-bindgen ./target/wasm32-unknown-unknown/release/cave.wasm --target web --remove-producers-section --out-dir ./build
   cp ./build/cave* ../wasmComp
 
 build-basalt:
-  RUSTFLAGS="-Ctarget-feature=+simd128 -Z threads=8" cargo build --release --target wasm32-unknown-unknown --package basalt
+  RUSTFLAGS="-C target-feature=+simd128 -Z threads=8" cargo build --release --target wasm32-unknown-unknown --package basalt
   wasm-bindgen ./target/wasm32-unknown-unknown/release/basalt.wasm --target web --remove-producers-section --out-dir ./build
   cp ./build/basalt* ../wasmComp
 
@@ -201,13 +194,13 @@ build-uv-solvers-release:
   cp ./build/uv_solvers* ../wasmComp
 
 build-flight-recorder:
-  RUSTFLAGS="-Ctarget-feature=+simd128 -Z threads=8" cargo build --release --target wasm32-unknown-unknown --package flight_recorder
+  RUSTFLAGS="-C target-feature=+simd128 -Z threads=8" cargo build --release --target wasm32-unknown-unknown --package flight_recorder
   cp ./target/wasm32-unknown-unknown/release/flight_recorder.wasm ./build2
   ./optimize-wasm.sh ./build2/flight_recorder.wasm
   cp ./build2/flight_recorder.wasm ../wasmComp
 
 build-sound-engine:
-  RUSTFLAGS="-Ctarget-feature=+simd128 -Z threads=8" cargo build --release --target wasm32-unknown-unknown --package sound_engine
+  RUSTFLAGS="-C target-feature=+simd128 -Z threads=8" cargo build --release --target wasm32-unknown-unknown --package sound_engine
   cp ./target/wasm32-unknown-unknown/release/sound_engine.wasm ./build2
   ./optimize-wasm.sh ./build2/sound_engine.wasm
   cp ./build2/sound_engine.wasm ../wasmComp

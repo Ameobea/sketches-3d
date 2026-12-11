@@ -7,7 +7,12 @@
 //! own stack and TLS, so a body sees fresh `thread_local!`s there and must not touch `Rc`s or
 //! interpreter state: `Sync` captures only. Results must not depend on which thread ran a chunk.
 //! Allocation goes through one global lock, so keep it out of per-item paths. Publishing costs
-//! a table scan and idle threads poll, so fork tasks of ~100 µs and up, not per item.
+//! a table scan and a wake, so fork tasks of tens of µs and up, not per item.
+
+#![cfg_attr(
+  all(target_arch = "wasm32", not(target_feature = "atomics")),
+  allow(dead_code, unused_imports)
+)]
 
 use std::{
   cell::Cell,
@@ -15,7 +20,7 @@ use std::{
   ptr::null_mut,
   sync::{
     atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering::SeqCst},
-    Mutex,
+    Condvar, Mutex,
   },
   time::Duration,
 };
@@ -26,28 +31,42 @@ pub const TEXEL_GRAIN: usize = 4096;
 pub const QUERY_GRAIN: usize = 256;
 
 const SLOTS: usize = 64;
+/// Helpers for a region nobody sized with `work`.
+const UNSIZED_HELPERS: u32 = 7;
+/// What one more helper has to save to be worth waking, holding a core and lingering; measured
+/// curves stop paying at about `sqrt(work / this)` helpers.
+const HELPER_COST_US: f32 = 100.;
 /// Bounds the stack a thread can pile up by helping from inside a job it's already helping.
 const MAX_HELP_DEPTH: u32 = 12;
+/// Polls of the event counter before an idle thread blocks.
+const SPINS: u32 = 2000;
 
 thread_local! {
   static REGION: Cell<*const Region> = const { Cell::new(std::ptr::null()) };
   static INLINE: Cell<bool> = const { Cell::new(false) };
+  static WORK_US: Cell<Option<f32>> = const { Cell::new(None) };
   static HELP_DEPTH: Cell<u32> = const { Cell::new(0) };
   static IS_HELPER: Cell<bool> = const { Cell::new(false) };
 }
 
 static HELPER_PANIC: Mutex<String> = Mutex::new(String::new());
 
-/// A helper has no console to report a panic to, so its message is kept for the owner to raise.
-/// Returns whether this thread is a helper.
-pub fn note_helper_panic(info: &std::panic::PanicHookInfo) -> bool {
+/// For the panic hook. A helper has no console to report to, so its message is kept for the
+/// owner to raise; an owner dying inside a region stops it so its helpers leave. Returns whether
+/// this thread is a helper.
+pub fn note_panic(info: &std::panic::PanicHookInfo) -> bool {
   if IS_HELPER.get() {
     *HELPER_PANIC.lock().unwrap() = info.to_string();
+  } else if let Some(region) = unsafe { REGION.get().as_ref() } {
+    region.stop.store(1, SeqCst);
   }
   IS_HELPER.get()
 }
 
 struct Job<'a> {
+  /// Helpers this job could still use; taken back out of the region's `want` once every chunk
+  /// is claimed.
+  wanted: AtomicU32,
   next: AtomicUsize,
   n: usize,
   grain: usize,
@@ -62,12 +81,24 @@ struct Slot {
   job: AtomicPtr<Job<'static>>,
 }
 
-/// The host stops a region by writing to its first word: 1 when the owner is being torn down,
-/// 2 when a helper trapped.
+/// The host reads the first three words. It stops a region by writing `stop`: 1 when the owner is
+/// being torn down, 2 when a helper trapped. A helper enters only by raising `inside` while it's
+/// below `demand`: the helpers the open jobs could keep busy (`want`), up to what their estimated
+/// work justifies (`cap`).
 #[repr(C)]
 pub struct Region {
   stop: AtomicU32,
+  demand: AtomicU32,
+  inside: AtomicU32,
+  want: AtomicU32,
+  cap: AtomicU32,
   closed: AtomicBool,
+  /// Bumped whenever something an idle thread could be waiting for happens.
+  events: AtomicU32,
+  idle: Mutex<()>,
+  wake: Condvar,
+  #[cfg(not(target_arch = "wasm32"))]
+  panic: Mutex<Option<Box<dyn std::any::Any + Send>>>,
   slots: [Slot; SLOTS],
 }
 
@@ -75,7 +106,16 @@ impl Region {
   fn new() -> Self {
     Region {
       stop: AtomicU32::new(0),
+      demand: AtomicU32::new(0),
+      inside: AtomicU32::new(0),
+      want: AtomicU32::new(0),
+      cap: AtomicU32::new(0),
       closed: AtomicBool::new(false),
+      events: AtomicU32::new(0),
+      idle: Mutex::new(()),
+      wake: Condvar::new(),
+      #[cfg(not(target_arch = "wasm32"))]
+      panic: Mutex::new(None),
       slots: [const {
         Slot {
           busy: AtomicBool::new(false),
@@ -86,6 +126,18 @@ impl Region {
     }
   }
 
+  fn wake(&self) {
+    self.events.fetch_add(1, SeqCst);
+    self.offer();
+    self.wake.notify_all();
+  }
+
+  fn offer(&self) {
+    let _idle = self.idle.lock();
+    let demand = self.want.load(SeqCst).min(self.cap.load(SeqCst));
+    self.demand.store(demand, SeqCst);
+  }
+
   fn stopped(&self) -> bool {
     self.stop.load(SeqCst) != 0
   }
@@ -94,9 +146,21 @@ impl Region {
     while !self.stopped() {
       let start = job.next.fetch_add(job.grain, SeqCst);
       if start >= job.n {
+        self.want.fetch_sub(job.wanted.swap(0, SeqCst), SeqCst);
+        self.offer();
         break;
       }
-      (job.body)(start..(start + job.grain).min(job.n));
+      let chunk = start..(start + job.grain).min(job.n);
+      #[cfg(target_arch = "wasm32")]
+      (job.body)(chunk);
+      // Unwinding out of here would free jobs that other threads are still running.
+      #[cfg(not(target_arch = "wasm32"))]
+      if let Err(payload) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.body)(chunk)))
+      {
+        self.panic.lock().unwrap().get_or_insert(payload);
+        self.stop.store(2, SeqCst);
+      }
     }
   }
 
@@ -114,33 +178,52 @@ impl Region {
         }
       }
       s.refs.fetch_sub(1, SeqCst);
+      if s.job.load(SeqCst).is_null() {
+        self.wake();
+      }
     }
     helped
   }
 
-  /// Runs published jobs until `done`; false if the region was stopped first.
+  /// Whether an event arrived within a short spin.
+  fn spin(&self, seen: u32) -> bool {
+    (0..SPINS).any(|_| {
+      std::hint::spin_loop();
+      self.events.load(SeqCst) != seen
+    })
+  }
+
+  /// Runs published jobs until `done`; false if the region was stopped first. The host can't
+  /// signal the condvar when it stops a region, hence the timeout.
   fn work_until(&self, done: impl Fn() -> bool) -> bool {
     let depth = HELP_DEPTH.get();
-    let mut idle = 0u32;
-    while !done() {
+    loop {
+      let seen = self.events.load(SeqCst);
+      if done() {
+        return true;
+      }
       if self.stopped() {
         return false;
       }
       HELP_DEPTH.set(depth + 1);
       let helped = depth < MAX_HELP_DEPTH && self.help();
       HELP_DEPTH.set(depth);
-      idle = if helped { 0 } else { idle + 1 };
-      match idle {
-        0 => {}
-        1..64 => std::hint::spin_loop(),
-        _ => std::thread::sleep(Duration::from_micros(50)),
+      if helped {
+        continue;
+      }
+      if self.spin(seen) {
+        continue;
+      }
+      let idle = self.idle.lock().unwrap();
+      if self.events.load(SeqCst) == seen {
+        drop(self.wake.wait_timeout(idle, Duration::from_millis(1)));
       }
     }
-    true
   }
 
   /// Returns once every claimed chunk of `job` is done; false if the region was stopped.
-  fn run(&self, job: &Job) -> bool {
+  /// `announce` runs once the job is visible.
+  fn run(&self, job: &Job, announce: impl FnOnce()) -> bool {
     let Some(slot) = self.slots.iter().find(|s| !s.busy.swap(true, SeqCst)) else {
       (job.body)(0..job.n);
       return true;
@@ -148,24 +231,29 @@ impl Region {
     slot
       .job
       .store(job as *const Job as *mut Job<'static>, SeqCst);
+    self.want.fetch_add(job.wanted.load(SeqCst), SeqCst);
+    self.cap.fetch_max(helpers_worth(UNSIZED_HELPERS), SeqCst);
+    self.wake();
+    announce();
     self.drain(job);
     slot.job.store(null_mut(), SeqCst);
+    self.want.fetch_sub(job.wanted.swap(0, SeqCst), SeqCst);
+    self.offer();
     let finished = self.work_until(|| slot.refs.load(SeqCst) == 0);
+    #[cfg(not(target_arch = "wasm32"))]
+    while slot.refs.load(SeqCst) != 0 {
+      std::thread::yield_now();
+    }
     slot.busy.store(false, SeqCst);
     finished
   }
 
-  fn run_root(&self, job: &Job) {
+  fn run_root(&self, job: &Job, announce: impl FnOnce()) {
     REGION.set(self);
-    self.run(job);
+    self.run(job, announce);
     REGION.set(std::ptr::null());
     self.closed.store(true, SeqCst);
-  }
-
-  fn help_until_closed(&self) {
-    REGION.set(self);
-    self.work_until(|| self.closed.load(SeqCst));
-    REGION.set(std::ptr::null());
+    self.wake();
   }
 }
 
@@ -181,26 +269,50 @@ mod host {
     fn geoscript_par_begin(region: *const u8) -> bool;
     /// Withdraws the region and blocks until every helper has left it; true if one trapped.
     fn geoscript_par_end() -> bool;
+    /// Has parked helpers look at the open regions again. Callable from helpers too.
+    fn geoscript_par_wake();
   }
 
   pub fn root(job: &Job) {
     let region = Region::new();
-    if !geoscript_par_begin(&region as *const Region as *const u8) {
-      return (job.body)(0..job.n);
-    }
-    region.run_root(job);
-    if geoscript_par_end() {
-      panic!("kernel helper: {}", HELPER_PANIC.lock().unwrap());
+    let posted = Cell::new(false);
+    region.run_root(job, || {
+      posted.set(geoscript_par_begin(&region as *const Region as *const u8))
+    });
+    if posted.get() && geoscript_par_end() {
+      panic!(
+        "kernel helper: {}",
+        std::mem::take(&mut *HELPER_PANIC.lock().unwrap())
+      );
     }
     if region.stopped() {
       panic!("parallel region aborted");
     }
   }
 
+  pub fn published(region: &Region) {
+    if region.demand.load(SeqCst) > region.inside.load(SeqCst) {
+      geoscript_par_wake();
+    }
+  }
+
+  /// A helper with nothing to do leaves, freeing its core; `published` brings it back.
   #[no_mangle]
   pub unsafe extern "C" fn geoscript_par_helper(region: *const Region) {
     IS_HELPER.set(true);
-    (*region).help_until_closed();
+    let region = &*region;
+    REGION.set(region);
+    loop {
+      let seen = region.events.load(SeqCst);
+      if region.closed.load(SeqCst) || region.stopped() {
+        break;
+      }
+      if !region.help() && !region.spin(seen) {
+        break;
+      }
+    }
+    REGION.set(std::ptr::null());
+    region.inside.fetch_sub(1, SeqCst);
   }
 }
 
@@ -209,6 +321,8 @@ mod host {
   pub fn root(job: &super::Job) {
     (job.body)(0..job.n)
   }
+
+  pub fn published(_: &super::Region) {}
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -220,20 +334,51 @@ mod host {
     let helpers = std::thread::available_parallelism().map_or(1, |n| n.get() - 1);
     std::thread::scope(|s| {
       for _ in 0..helpers {
-        s.spawn(|| region.help_until_closed());
+        s.spawn(|| {
+          REGION.set(&region);
+          region.work_until(|| region.closed.load(SeqCst));
+        });
       }
-      region.run_root(job);
+      region.run_root(job, || {});
     });
+    if let Some(payload) = region.panic.into_inner().unwrap() {
+      std::panic::resume_unwind(payload);
+    }
   }
+
+  pub fn published(_: &Region) {}
+}
+
+/// While alive, regions this thread opens are sized for about `us` microseconds of
+/// single-threaded work each. A rough figure is fine: it only sets how many helpers are worth
+/// involving.
+pub fn sized(us: f32) -> Sized {
+  Sized(WORK_US.replace(Some(us)))
+}
+
+pub struct Sized(Option<f32>);
+
+impl Drop for Sized {
+  fn drop(&mut self) {
+    WORK_US.set(self.0);
+  }
+}
+
+fn helpers_worth(unsized_: u32) -> u32 {
+  WORK_US
+    .get()
+    .map_or(unsized_, |us| (us / HELPER_COST_US).sqrt() as u32)
 }
 
 /// Calls `body` over disjoint subranges of `0..n`, at most `grain` items each, covering it once.
 pub fn par_for(n: usize, grain: usize, body: impl Fn(Range<usize>) + Sync) {
   let grain = grain.max(1);
-  if n <= grain || INLINE.get() {
+  let nested = !REGION.get().is_null();
+  if n <= grain || INLINE.get() || (!nested && helpers_worth(UNSIZED_HELPERS) == 0) {
     return body(0..n);
   }
   let job = Job {
+    wanted: AtomicU32::new((n.div_ceil(grain) - 1) as u32),
     next: AtomicUsize::new(0),
     n,
     grain,
@@ -242,8 +387,9 @@ pub fn par_for(n: usize, grain: usize, body: impl Fn(Range<usize>) + Sync) {
   match unsafe { REGION.get().as_ref() } {
     None => host::root(&job),
     Some(region) => {
-      if !region.run(&job) {
-        panic!("parallel region aborted");
+      if !region.run(&job, || host::published(region)) {
+        let why = HELPER_PANIC.lock().unwrap().clone();
+        panic!("parallel region aborted: {why}");
       }
     }
   }
@@ -299,15 +445,22 @@ pub fn par_chunks_mut<T: Send>(out: &mut [T], len: usize, f: impl Fn(usize, &mut
   });
 }
 
-/// `f(y, row)` for each `w`-wide row of `out`, claimed in bands big enough that a small
-/// texture is one band and runs inline.
-pub fn par_rows<T: Send>(out: &mut [T], w: usize, f: impl Fn(usize, &mut [T]) + Sync) {
-  let band = TEXEL_GRAIN.div_ceil(w);
-  par_chunks_mut(out, band * w, |b, rows| {
-    for (y, row) in rows.chunks_mut(w).enumerate() {
-      f(b * band + y, row)
+/// Fills the empty `out` (capacity for `w * h` already reserved) with `h` rows, each handed to
+/// `f(y, row)` zeroed. Zeroing band by band keeps that pass parallel and its rows in cache.
+pub fn par_rows_into(out: &mut Vec<f32>, w: usize, h: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
+  assert!(out.is_empty() && out.capacity() >= w * h);
+  let (slots, band) = (Out(out.as_mut_ptr()), TEXEL_GRAIN.div_ceil(w));
+  par_for(h.div_ceil(band), 1, |r| {
+    let slots = &slots;
+    for y in r.start * band..(r.end * band).min(h) {
+      let row = unsafe {
+        slots.0.add(y * w).write_bytes(0, w);
+        std::slice::from_raw_parts_mut(slots.0.add(y * w), w)
+      };
+      f(y, row)
     }
   });
+  unsafe { out.set_len(w * h) };
 }
 
 /// `planes[c][i] = f(i)?[c]` over equal-length planes; `None` leaves texel `i` as it was.
@@ -366,6 +519,19 @@ mod tests {
     let mid = (lo + hi) / 2;
     let (a, b) = par_join(|| sum_tree(lo, mid), || sum_tree(mid, hi));
     a + b
+  }
+
+  #[test]
+  fn body_panic_reaches_the_caller() {
+    let caught = std::panic::catch_unwind(|| {
+      par_for(1 << 16, 64, |r| {
+        par_for(r.len(), 4, |inner| {
+          assert!(!inner.contains(&7) || r.start != 40_000, "boom")
+        })
+      })
+    });
+    assert_eq!(*caught.unwrap_err().downcast::<&str>().unwrap(), "boom");
+    assert_eq!(par_map(100, 3, |i| i), (0..100).collect::<Vec<_>>());
   }
 
   #[test]

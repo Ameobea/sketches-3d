@@ -6,7 +6,7 @@
 //! going through an interleaved staging copy — the interleave was costing more than the
 //! packing it fed.
 
-use crate::{par::par_chunks_mut, TextureFormat};
+use crate::TextureFormat;
 
 const ONES: [f32; 4] = [1.; 4];
 const ZEROS: [f32; 4] = [0.; 4];
@@ -170,30 +170,6 @@ impl<'a> RgbaLanes<'a> {
 /// unorm8-encode one slice's planes into `dst`, which must be exactly `n * bpp` bytes for
 /// the format. Only u8 formats; float formats upload the raw f32s and never reach here.
 pub fn encode_unorm8(planes: &[&[f32]], format: TextureFormat, dst: &mut [u8]) {
-  in_runs(planes, dst, |planes, dst| encode_run(planes, format, dst))
-}
-
-/// Texels per run: a multiple of every SIMD block here, so a run boundary never changes which
-/// texels take the scalar tail. These loops are memory-bound, hence the large runs.
-const RUN: usize = 1 << 16;
-
-fn in_runs<T: Send>(planes: &[&[f32]], dst: &mut [T], f: impl Fn(&[&[f32]], &mut [T]) + Sync) {
-  let n = planes[0].len();
-  if n == 0 {
-    return;
-  }
-  let per = dst.len() / n;
-  par_chunks_mut(dst, RUN * per, |run, dst| {
-    let at = run * RUN;
-    let mut sub = [&planes[0][..0]; 4];
-    for (s, p) in sub.iter_mut().zip(planes) {
-      *s = &p[at..at + dst.len() / per];
-    }
-    f(&sub[..planes.len()], dst)
-  });
-}
-
-fn encode_run(planes: &[&[f32]], format: TextureFormat, dst: &mut [u8]) {
   let n = planes[0].len();
   match format {
     TextureFormat::R8 => {
@@ -283,10 +259,6 @@ fn interleave4x4(r: &[f32], g: &[f32], b: &[f32], a: &[f32], dst: &mut [f32]) {
 /// RGBA f32 expansion with the same channel semantics as `Rgba8` encoding. `dst` must be
 /// exactly `4 * n`. Only needed for 3ch: other counts upload GPU-direct as R/RG/RGBA32F.
 pub fn expand_rgba_f32(planes: &[&[f32]], dst: &mut [f32]) {
-  in_runs(planes, dst, expand_run)
-}
-
-fn expand_run(planes: &[&[f32]], dst: &mut [f32]) {
   let l = RgbaLanes::new(planes);
   let n = planes[0].len();
   let mut i = 0;
@@ -311,10 +283,6 @@ fn expand_run(planes: &[&[f32]], dst: &mut [f32]) {
 /// boundary format, never used internally. Specialized per channel count so the inner loop
 /// has a fixed stride.
 pub fn interleave(planes: &[&[f32]], dst: &mut [f32]) {
-  in_runs(planes, dst, interleave_run)
-}
-
-fn interleave_run(planes: &[&[f32]], dst: &mut [f32]) {
   match planes {
     [p] => dst.copy_from_slice(p),
     [p0, p1] => {

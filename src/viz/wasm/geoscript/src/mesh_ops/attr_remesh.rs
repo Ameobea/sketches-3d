@@ -286,26 +286,25 @@ pub(crate) fn transfer_corner_attrs(
   let mut copies: FxHashMap<VertexKey, SmallVec<[u32; 2]>> = FxHashMap::default();
   let mut indices = Vec::with_capacity(out.faces.len() * 3);
   let mut split = false;
-  // Per face corner: the corner, and a point nudged toward its face's centroid.
   let corners: Vec<[Vec3; 2]> = (out.faces.values())
     .flat_map(|face| {
-      let ps = face.vertices.map(|vk| world(out.vertices[vk].position));
-      let centroid = (ps[0] + ps[1] + ps[2]) / 3.;
-      ps.map(|p| [p, p + (centroid - p) * 0.1])
+      let local = face.vertices.map(|vk| out.vertices[vk].position);
+      let centroid = world((local[0] + local[1] + local[2]) / 3.);
+      local.map(world).map(|p| [p, p + (centroid - p) * 0.1])
     })
     .collect();
   let shared = bvh.shared();
+  let _sized = crate::par::sized(corners.len() as f32 * 2.);
   let hits = par_map(corners.len(), QUERY_GRAIN, |i| {
     corners[i].map(|p| shared.closest_point(&p).unwrap())
   });
   let mut hits = corners.iter().zip(hits);
   for face in out.faces.values() {
     for vk in face.vertices {
-      let (&[p, _], [(tri, bary, _), (near_tri, clamped, _)]) = hits.next().unwrap();
-      let mut value = sample(tri, bary);
+      let (&[p, _], [(direct, bary, _), (tri, clamped, _)]) = hits.next().unwrap();
+      let mut value = sample(direct, bary);
       // The source triangle under this face, extrapolated back to the corner: differs from the
       // direct sample only when the corner is on a seam and the direct hit was the far side.
-      let tri = near_tri;
       let tri_pos = src_faces[tri as usize].map(|k| world(src.mesh.vertices[k].position));
       let bary = plane_bary(&p, &tri_pos);
       let inside = sample(
