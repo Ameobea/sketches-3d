@@ -1,3 +1,4 @@
+import type { PreloadableAsyncDep } from './asyncDepBits';
 import type { MaterialDescriptor, MaterialDefinitions, MaterialDef } from './materials';
 import type { MaterialTabSnapshot } from 'src/geotoy/modules/materialBundle';
 
@@ -148,6 +149,7 @@ export type TabMetadata =
   | {
       kind: 'mesh';
       preludeEjected: boolean;
+      asyncDeps?: PreloadableAsyncDep[];
       view?: MeshTabView;
       environment?: EnvironmentConfig;
       emissiveBloom?: EmissiveBloomSettings;
@@ -155,6 +157,7 @@ export type TabMetadata =
   | {
       kind: 'texture';
       preludeEjected: boolean;
+      asyncDeps?: PreloadableAsyncDep[];
       view?: TextureTabView;
       textureOutputs?: TextureOutputMeta[];
       /** Keyed by output name. Unlike `textureOutputs` (a derived index), these are user

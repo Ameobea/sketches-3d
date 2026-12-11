@@ -1,4 +1,4 @@
-export { runGeoscript, isWasmTrap } from './geoscriptRunner';
+export { runGeoscript, buildWorkerJob, finishRun, mergeRunPayloads, isWasmTrap } from './geoscriptRunner';
 export type {
   RunGeoscriptOptions,
   GeoscriptRunResult as RunResult,

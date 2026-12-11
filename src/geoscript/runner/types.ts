@@ -233,6 +233,10 @@ export interface RunGeoscriptOptions {
   renderMode?: boolean;
   /** Accept derived / code-defined materials in the result; otherwise they fail the run. */
   allowRunMaterials?: boolean;
+  /** Deps to load before the first attempt; see `WorkerRunJob.asyncDeps`. */
+  asyncDeps?: WorkerRunJob['asyncDeps'];
+  /** Palette names registered on the ctx before the run; omitted = ctx left as is. */
+  ctxMaterials?: WorkerRunJob['materials'];
   /** Overrides the attrs derived from `materials`; see `WorkerRunJob.materialAttrs`. */
   materialAttrs?: WorkerRunJob['materialAttrs'];
   /** Defaults to `'full'`; level loading passes `'gpu'`. */

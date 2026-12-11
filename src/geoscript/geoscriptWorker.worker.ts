@@ -23,6 +23,7 @@ import { initModelData, setModelDataURLs } from './modelData';
 import { textToSvg } from './text_to_path';
 import { initMeshopt } from './meshopt';
 import type { GeoscriptWorkerWasmURLs } from 'src/viz/wasmComp/wasmAssetURLs';
+import { acquireCore, releaseCores, type CoreTokens } from './coreTokens';
 
 // Wasm asset URLs are passed in by the main thread via `init()` (not imported
 // with `?url` here) so Vite emits each wasm only into the main bundle's asset
@@ -30,13 +31,16 @@ import type { GeoscriptWorkerWasmURLs } from 'src/viz/wasmComp/wasmAssetURLs';
 // by `<link rel=preload>` in the scene route's HTML.
 let geoscriptReplWasmURL: string | null = null;
 
-const initGeoscript = async () => {
+let geoscriptModule: WebAssembly.Module | null = null;
+let cores: { tokens: CoreTokens; owner: number } | null = null;
+
+const initGeoscript = async (module?: WebAssembly.Module) => {
   if (!geoscriptReplWasmURL) {
     throw new Error('geoscript_repl wasm URL not set; pass urls to worker init()');
   }
-  // Pass `fetch(url)` directly so wasm-bindgen uses `WebAssembly.instantiateStreaming`.
   // With the `<link rel="preload">` from the scene route, the fetch is a cache hit.
-  await Geoscript.default({ module_or_path: fetch(geoscriptReplWasmURL) });
+  geoscriptModule = module ?? (await WebAssembly.compileStreaming(fetch(geoscriptReplWasmURL)));
+  await Geoscript.default({ module_or_path: geoscriptModule });
   return Geoscript;
 };
 
@@ -513,7 +517,13 @@ const runJobWithRetries = async (ctxPtr: number, job: WorkerRunJob) => {
   }
   const tried = new Set<string>();
   for (let asyncDepRetries = 0; ; asyncDepRetries += 1) {
-    const attempt = runAttempt(ctxPtr, job);
+    if (cores) acquireCore(cores.tokens, cores.owner);
+    let attempt: ReturnType<typeof runAttempt>;
+    try {
+      attempt = runAttempt(ctxPtr, job);
+    } finally {
+      if (cores) releaseCores(cores.tokens, cores.owner, 1);
+    }
     const dep = attempt.payload.error ? parseUninitializedDep(attempt.payload.error) : null;
     // A dep that's still missing after its init is one this worker can't provide; surface the error.
     if (!dep || tried.has(dep.name)) {
@@ -530,7 +540,7 @@ type EagerDeps = Pick<
   'meshopt' | 'cgal' | 'clipper2' | 'geodesics' | 'uv_unwrap' | 'uv_solvers'
 >;
 
-const init = async (urls: GeoscriptWorkerWasmURLs, eagerDeps?: EagerDeps) => {
+const init = async (urls: GeoscriptWorkerWasmURLs, eagerDeps?: EagerDeps, module?: WebAssembly.Module) => {
   geoscriptReplWasmURL = urls.geoscriptRepl;
   setManifoldWasmURL(urls.manifold);
   setCGALWasmURL(urls.cgal);
@@ -564,7 +574,7 @@ const init = async (urls: GeoscriptWorkerWasmURLs, eagerDeps?: EagerDeps) => {
     eagerInits.push(initUVSolvers());
   }
 
-  const [_manifold, repl] = await Promise.all([initManifoldWasm(), initGeoscript(), ...eagerInits]);
+  const [_manifold, repl] = await Promise.all([initManifoldWasm(), initGeoscript(module), ...eagerInits]);
   return repl.geoscript_repl_init();
 };
 
@@ -581,7 +591,16 @@ if (self.name) {
 }
 
 const methods = {
-  init: (urls: GeoscriptWorkerWasmURLs, eagerDeps?: EagerDeps) => (initPromise ??= init(urls, eagerDeps)),
+  init: (urls: GeoscriptWorkerWasmURLs, eagerDeps?: EagerDeps, module?: WebAssembly.Module) =>
+    (initPromise ??= init(urls, eagerDeps, module)),
+  setCoreTokens: (tokens: CoreTokens, owner: number) => {
+    cores = { tokens, owner };
+  },
+  /** The compiled geoscript module, for instantiating further workers without recompiling. */
+  getModule: async () => {
+    await initPromise;
+    return geoscriptModule!;
+  },
   initAsyncDeps: async (
     deps: GeoscriptAsyncDeps,
     argsByKey: Partial<Record<keyof GeoscriptAsyncDeps, string[]>>
@@ -604,26 +623,41 @@ const methods = {
     const { payload, buffers } = await runJobWithRetries(ctxPtr, job);
     return Comlink.transfer(payload, buffers);
   },
-  /** Run `jobs` back to back, streaming each result to `onResult` (a `Comlink.proxy`) without
-   *  waiting for the main thread, so a busy main thread never starves the worker. */
-  runJobs: async (
+  /**
+   * Claims units off the shared `claim` counter until none are left, running each unit's jobs
+   * back to back and streaming results to `onResult` (a `Comlink.proxy`) without waiting for the
+   * main thread. Several workers may be handed the same `units` + `claim`. A wasm trap leaves
+   * this instance unusable: returns the ids left unrun in the claimed unit, else `null`.
+   */
+  runUnits: async (
     ctxPtr: number,
-    jobs: (WorkerRunJob & { id: string })[],
+    units: (WorkerRunJob & { id: string })[][],
+    claim: Int32Array,
     onResult: (id: string, payload: WorkerRunPayload) => void
-  ) => {
-    const warm = new Set(jobs.flatMap(j => j.asyncDeps ?? []));
-    if (warm.size) {
-      void Promise.resolve(initAsyncDeps(depsOf([...warm]), {})).catch(() => {});
-    }
+  ): Promise<string[] | null> => {
     try {
-      for (const job of jobs) {
-        const { payload, buffers } = await runJobWithRetries(ctxPtr, job).catch(err => ({
-          payload: emptyPayload(String(enrichWasmError(err)), isWasmTrap(err)),
-          buffers: [] as Transferable[],
-        }));
-        void Promise.resolve(onResult(job.id, Comlink.transfer(payload, buffers))).catch(err =>
-          console.error('[geoscriptWorker] onResult failed:', err)
-        );
+      for (;;) {
+        const unit = units[Atomics.add(claim, 0, 1)];
+        if (!unit) {
+          return null;
+        }
+        const warm = new Set(unit.flatMap(j => j.asyncDeps ?? []));
+        if (warm.size) {
+          void Promise.resolve(initAsyncDeps(depsOf([...warm]), {})).catch(() => {});
+        }
+        for (const [i, job] of unit.entries()) {
+          const { payload, buffers } = await runJobWithRetries(ctxPtr, job).catch(err => ({
+            payload: emptyPayload(String(enrichWasmError(err)), isWasmTrap(err)),
+            buffers: [] as Transferable[],
+          }));
+          const { wasmTrap } = payload;
+          void Promise.resolve(onResult(job.id, Comlink.transfer(payload, buffers))).catch(err =>
+            console.error('[geoscriptWorker] onResult failed:', err)
+          );
+          if (wasmTrap) {
+            return unit.slice(i + 1).map(j => j.id);
+          }
+        }
       }
     } finally {
       (onResult as unknown as Comlink.Remote<typeof onResult>)[Comlink.releaseProxy]();

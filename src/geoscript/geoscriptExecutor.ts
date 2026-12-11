@@ -14,6 +14,7 @@ import type {
 import type { TreeKind } from './geotoyAPIClient';
 import type { GeoscriptAsyncDeps } from './geoscriptWorker.worker';
 import { WorkerManager } from './workerManager';
+import { maxGeoscriptWorkers } from './coreTokens';
 import { getGeoscriptWorkerWasmURLs } from 'src/viz/wasmComp/wasmAssetURLs';
 
 export interface GeoscriptJob {
@@ -23,8 +24,8 @@ export interface GeoscriptJob {
   includePrelude: boolean;
   /** Async dep names from _meta; empty if unknown / first run. */
   asyncDeps: string[];
-  /** Other job ids this job depends on (topo edges). */
-  deps: string[];
+  /** Expected eval time from `_meta`, for scheduling; omitted if unknown. */
+  runtimeMs?: number;
   /** If true, clear the const-eval cache before running so timing is standalone. */
   collectMetadata: boolean;
   /** Ambient scope sources (e.g. `[prelude, globalsSource]`); for composition-tree jobs. */
@@ -66,9 +67,81 @@ export interface GeoscriptJobResult {
   meta?: { runtimeMs: number; asyncDeps: string[] };
 }
 
+type WorkerJob = WorkerRunJob & { id: string };
+
+interface Batch {
+  units: WorkerJob[][];
+  claim: Int32Array;
+  onResult: (id: string, payload: WorkerRunPayload) => void;
+  pending: Map<string, (r: GeoscriptJobResult) => void>;
+  /** Workers handed this batch that haven't failed outright. */
+  runners: number;
+}
+
+interface PoolWorker {
+  manager: WorkerManager;
+  ctxPtr: Promise<number>;
+}
+
+const UNKNOWN_RUNTIME_MS = 200;
+/** Estimated eval time a batch needs per worker before another one is worth spinning up. */
+const MS_PER_EXTRA_WORKER = 150;
+const IDLE_TRIM_MS = 10_000;
+/** Modules shorter than this don't tie jobs together; shared boilerplate isn't worth serializing for. */
+const MIN_SHARED_MODULE_LEN = 64;
+
+const failed = (error: string): GeoscriptJobResult => ({ objects: [], error, controls: [], gizmos: [] });
+
+/**
+ * Jobs that share a module's source go to one worker, in submission order, so the later ones
+ * hit the const-eval cache the earlier ones filled. Units come back longest first.
+ */
+const buildUnits = (
+  jobs: GeoscriptJob[],
+  workerJobs: WorkerJob[]
+): { units: WorkerJob[][]; estMs: number } => {
+  const parent = jobs.map((_, i) => i);
+  const find = (i: number): number => (parent[i] === i ? i : (parent[i] = find(parent[i])));
+  const bySource = new Map<string, number>();
+  jobs.forEach((job, i) => {
+    for (const src of Object.values(job.modules)) {
+      if (src.length < MIN_SHARED_MODULE_LEN) {
+        continue;
+      }
+      const other = bySource.get(src);
+      if (other === undefined) {
+        bySource.set(src, i);
+      } else {
+        parent[find(i)] = find(other);
+      }
+    }
+  });
+  const byRoot = new Map<number, { jobs: WorkerJob[]; ms: number }>();
+  let estMs = 0;
+  jobs.forEach((job, i) => {
+    const root = find(i);
+    const unit = byRoot.get(root) ?? { jobs: [], ms: 0 };
+    byRoot.set(root, unit);
+    const ms = job.runtimeMs ?? UNKNOWN_RUNTIME_MS;
+    unit.jobs.push(workerJobs[i]);
+    unit.ms += ms;
+    estMs += ms;
+  });
+  const units = [...byRoot.values()].sort((a, b) => b.ms - a.ms).map(u => u.jobs);
+  return { units, estMs };
+};
+
+/**
+ * A pool of geoscript workers, each with its own wasm instance. The first worker lives as long
+ * as the executor; the rest are spun up when a batch has enough work for them and dropped again
+ * after the pool has sat idle.
+ */
 export class GeoscriptExecutor {
-  private workerManager: WorkerManager;
-  private ctxPtrPromise: Promise<number>;
+  private workers: PoolWorker[] = [];
+  private module: Promise<WebAssembly.Module>;
+  private batches = new Set<Batch>();
+  private idleTrim: ReturnType<typeof setTimeout> | null = null;
+  private maxWorkers: number;
 
   constructor(eagerDeps?: {
     cgal?: boolean;
@@ -77,24 +150,97 @@ export class GeoscriptExecutor {
     uv_unwrap?: boolean;
     uv_solvers?: boolean;
   }) {
-    this.workerManager = new WorkerManager();
-    const repl = this.workerManager.getWorker();
-    this.ctxPtrPromise = repl.init(getGeoscriptWorkerWasmURLs(), eagerDeps);
+    const manager = new WorkerManager();
+    const repl = manager.getWorker();
+    this.workers.push({ manager, ctxPtr: repl.init(getGeoscriptWorkerWasmURLs(), eagerDeps) });
+    this.module = repl.getModule();
+    this.module.catch(() => {});
+    this.maxWorkers = maxGeoscriptWorkers();
   }
 
-  /** Every job runs inside the worker back to back; results stream in per job, so the main
-   *  thread being busy (placement, physics, uploads) never stalls generation. Concurrent
-   *  `submit`s are safe: each job is atomic on the worker from reset through extraction. */
+  private spawnWorker(): PoolWorker {
+    const manager = new WorkerManager();
+    const repl = manager.getWorker();
+    const ctxPtr = this.module.then(module => repl.init(getGeoscriptWorkerWasmURLs(), undefined, module));
+    ctxPtr.catch(() => {});
+    return { manager, ctxPtr };
+  }
+
+  private runBatchOn(batch: Batch, worker: PoolWorker) {
+    batch.runners += 1;
+    worker.ctxPtr
+      .then(ctxPtr =>
+        worker.manager.getWorker().runUnits(ctxPtr, batch.units, batch.claim, Comlink.proxy(batch.onResult))
+      )
+      .then(unrun => {
+        if (!unrun) {
+          return;
+        }
+        const ix = this.workers.indexOf(worker);
+        if (ix === -1) {
+          return;
+        }
+        worker.manager.terminate();
+        const replacement = this.spawnWorker();
+        this.workers[ix] = replacement;
+        if (ix === 0) {
+          this.module = replacement.manager.getWorker().getModule();
+        }
+        for (const other of this.batches) {
+          if (other !== batch) {
+            this.runBatchOn(other, replacement);
+          }
+        }
+        const rest = new Set(unrun);
+        const restUnit = batch.units.flat().filter(j => rest.has(j.id));
+        if (restUnit.length) {
+          batch.units = [...batch.units, restUnit];
+          // Workers still running the batch hold the old `units` + `claim`, which stay exhausted
+          // once they drain; only the replacement sees the re-queued unit.
+          batch.claim = new Int32Array(new SharedArrayBuffer(4));
+          Atomics.store(batch.claim, 0, batch.units.length - 1);
+        }
+        this.runBatchOn(batch, replacement);
+      })
+      .catch(err => {
+        console.error('[GeoscriptExecutor] worker failed:', err);
+        batch.runners -= 1;
+        if (batch.runners === 0 && batch.pending.size) {
+          for (const res of batch.pending.values()) {
+            res(failed(String(err)));
+          }
+          batch.pending.clear();
+          this.finishBatch(batch);
+        }
+      });
+  }
+
+  private finishBatch(batch: Batch) {
+    this.batches.delete(batch);
+    if (this.batches.size === 0 && this.workers.length > 1) {
+      this.idleTrim = setTimeout(() => {
+        this.idleTrim = null;
+        for (const worker of this.workers.splice(1)) {
+          worker.manager.terminate();
+        }
+      }, IDLE_TRIM_MS);
+    }
+  }
+
+  /** Results stream in per job as workers finish them, so the main thread being busy
+   *  (placement, physics, uploads) never stalls generation. */
   submit(jobs: GeoscriptJob[]): Map<string, Promise<GeoscriptJobResult>> {
     const results = new Map<string, Promise<GeoscriptJobResult>>();
     const pending = new Map<string, (r: GeoscriptJobResult) => void>();
     for (const job of jobs) {
       results.set(job.id, new Promise(res => pending.set(job.id, res)));
     }
-    const failed = (error: string): GeoscriptJobResult => ({ objects: [], error, controls: [], gizmos: [] });
+    if (jobs.length === 0) {
+      return results;
+    }
 
     const byId = new Map(jobs.map(j => [j.id, j]));
-    const workerJobs = jobs.map(job => ({
+    const workerJobs: WorkerJob[] = jobs.map(job => ({
       id: job.id,
       code: job.code,
       modules: job.modules,
@@ -119,6 +265,9 @@ export class GeoscriptExecutor {
         return;
       }
       pending.delete(id);
+      if (pending.size === 0) {
+        this.finishBatch(batch);
+      }
       const error = payload.error ?? runMaterialsError(payload);
       if (error) {
         res(failed(error));
@@ -140,14 +289,30 @@ export class GeoscriptExecutor {
       }
     };
 
-    this.ctxPtrPromise
-      .then(ctxPtr => this.workerManager.getWorker().runJobs(ctxPtr, workerJobs, Comlink.proxy(onResult)))
-      .catch(err => {
-        for (const res of pending.values()) {
-          res(failed(String(err)));
-        }
-        pending.clear();
-      });
+    const { units, estMs } = buildUnits(jobs, workerJobs);
+    const batch: Batch = {
+      units,
+      claim: new Int32Array(new SharedArrayBuffer(4)),
+      onResult,
+      pending,
+      runners: 0,
+    };
+    this.batches.add(batch);
+    if (this.idleTrim !== null) {
+      clearTimeout(this.idleTrim);
+      this.idleTrim = null;
+    }
+    const want = Math.min(
+      this.maxWorkers,
+      units.length,
+      Math.max(1, Math.round(estMs / MS_PER_EXTRA_WORKER))
+    );
+    while (this.workers.length < want) {
+      this.workers.push(this.spawnWorker());
+    }
+    for (const worker of this.workers.slice(0, want)) {
+      this.runBatchOn(batch, worker);
+    }
     return results;
   }
 
@@ -157,18 +322,24 @@ export class GeoscriptExecutor {
    * state with submitted jobs and does not need to wait for jobs in the queue.
    */
   async computeConvexHull(verts: Float32Array): Promise<{ verts: Float32Array; indices: Uint32Array }> {
-    await this.ctxPtrPromise;
-    const repl = this.workerManager.getWorker();
-    return repl.computeConvexHull(Comlink.transfer(verts, [verts.buffer]));
+    const { manager, ctxPtr } = this.workers[0];
+    await ctxPtr;
+    return manager.getWorker().computeConvexHull(Comlink.transfer(verts, [verts.buffer]));
   }
 
   /** The standard geoscript prelude source — for building a composition run's ambient scope. */
   async getPrelude(kind: string): Promise<string> {
-    await this.ctxPtrPromise;
-    return this.workerManager.getWorker().getPrelude(kind);
+    const { manager, ctxPtr } = this.workers[0];
+    await ctxPtr;
+    return manager.getWorker().getPrelude(kind);
   }
 
   terminate(): void {
-    this.workerManager.terminate();
+    if (this.idleTrim !== null) {
+      clearTimeout(this.idleTrim);
+    }
+    for (const worker of this.workers) {
+      worker.manager.terminate();
+    }
   }
 }

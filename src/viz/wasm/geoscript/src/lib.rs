@@ -138,28 +138,57 @@ pub const DEP_BIT_MODEL_DATA: u32 = 1 << 6;
 pub const DEP_BIT_IMAGE_DATA: u32 = 1 << 7;
 pub const DEP_BIT_MESHOPT: u32 = 1 << 8;
 
-// Single-threaded WASM makes a global mutable u32 safe for dep tracking.
-#[cfg(target_arch = "wasm32")]
-static mut USED_ASYNC_DEPS: u32 = 0;
-
-#[cfg(target_arch = "wasm32")]
-#[inline(always)]
-pub fn or_async_dep_bit(bit: u32) {
-  unsafe {
-    USED_ASYNC_DEPS |= bit;
-  }
+thread_local! {
+  static USED_ASYNC_DEPS: Cell<u32> = const { Cell::new(0) };
+  /// Counts recorded uses; `ASYNC_DEP_LAST_USE[i]` is its value at dep bit `i`'s latest one.
+  static ASYNC_DEP_CLOCK: Cell<u64> = const { Cell::new(0) };
+  static ASYNC_DEP_LAST_USE: Cell<[u64; 32]> = const { Cell::new([0; 32]) };
 }
 
-#[cfg(target_arch = "wasm32")]
+pub fn or_async_dep_bit(bits: u32) {
+  if bits == 0 {
+    return;
+  }
+  USED_ASYNC_DEPS.set(USED_ASYNC_DEPS.get() | bits);
+  let clock = ASYNC_DEP_CLOCK.get() + 1;
+  ASYNC_DEP_CLOCK.set(clock);
+  let mut last_use = ASYNC_DEP_LAST_USE.get();
+  let mut rest = bits;
+  while rest != 0 {
+    last_use[rest.trailing_zeros() as usize] = clock;
+    rest &= rest - 1;
+  }
+  ASYNC_DEP_LAST_USE.set(last_use);
+}
+
 pub fn reset_async_dep_bits() {
-  unsafe {
-    USED_ASYNC_DEPS = 0;
-  }
+  USED_ASYNC_DEPS.set(0);
 }
 
-#[cfg(target_arch = "wasm32")]
 pub fn get_async_dep_bits() -> u32 {
-  unsafe { USED_ASYNC_DEPS }
+  USED_ASYNC_DEPS.get()
+}
+
+pub fn async_dep_clock() -> u64 {
+  ASYNC_DEP_CLOCK.get()
+}
+
+/// Deps used since `clock` was read, whether or not an earlier computation had already used
+/// them: what a cached result must replay so a hit still reports what a miss would need.
+pub fn async_deps_since(clock: u64) -> u32 {
+  let last_use = ASYNC_DEP_LAST_USE.get();
+  (0..32).fold(0, |bits, i| bits | (((last_use[i] > clock) as u32) << i))
+}
+
+#[test]
+fn async_deps_since_sees_repeat_uses() {
+  or_async_dep_bit(DEP_BIT_CGAL);
+  let clock = async_dep_clock();
+  assert_eq!(async_deps_since(clock), 0);
+  or_async_dep_bit(DEP_BIT_CGAL | DEP_BIT_MESHOPT);
+  assert_eq!(async_deps_since(clock), DEP_BIT_CGAL | DEP_BIT_MESHOPT);
+  reset_async_dep_bits();
+  assert_eq!(async_deps_since(clock), DEP_BIT_CGAL | DEP_BIT_MESHOPT);
 }
 
 #[derive(Parser)]
@@ -1729,6 +1758,7 @@ pub(crate) struct ConstEvalCacheHit {
   pub value: Value,
   pub rng_end_state: Option<Pcg32>,
   pub prints: Vec<String>,
+  pub async_deps: u32,
 }
 
 pub struct ConstEvalCacheEntry {
@@ -1745,6 +1775,8 @@ pub struct ConstEvalCacheEntry {
   _pins: Vec<Value>,
   /// Diagnostics the computation printed, re-emitted on a hit.
   prints: Vec<String>,
+  /// Async deps the computation used, re-reported on a hit.
+  async_deps: u32,
 }
 
 pub struct ConstEvalCache {
@@ -1885,6 +1917,7 @@ impl ConstEvalCache {
       value: entry.value.clone(),
       rng_end_state: entry.rng_end_state.clone(),
       prints: entry.prints.clone(),
+      async_deps: entry.async_deps,
     })
   }
 
@@ -1895,6 +1928,7 @@ impl ConstEvalCache {
     rng_end_state: Option<Pcg32>,
     pins: Vec<Value>,
     prints: Vec<String>,
+    async_deps: u32,
     cost_ms: f32,
   ) {
     if self.max_entries == 0 {
@@ -1920,6 +1954,7 @@ impl ConstEvalCache {
       retained_ids,
       _pins: pins,
       prints,
+      async_deps,
     };
     for addr in Self::pin_addrs(&entry) {
       *self.pinned.entry(addr).or_default() += 1;
@@ -5119,9 +5154,11 @@ impl EvalCtx {
     let key = hasher.finish128().as_u128();
 
     if let Some(hit) = self.const_eval_cache.borrow_mut().get(key) {
+      or_async_dep_bit(hit.async_deps);
       return Ok(hit.value);
     }
     let start = self.cache_cost_clock();
+    let deps_clock = async_dep_clock();
     let value = compute()?;
     // An input the cache doesn't already hold is rebuilt from scratch next run, at a new
     // address — the entry could never hit, and would only push out ones that can.
@@ -5132,6 +5169,7 @@ impl EvalCtx {
         None,
         vec![input.clone()],
         Vec::new(),
+        async_deps_since(deps_clock),
         self.cache_cost_since(start),
       );
     }
@@ -5663,7 +5701,6 @@ impl EvalCtx {
         self
           .default_material
           .replace(entry.default_material_at_end.clone());
-        #[cfg(target_arch = "wasm32")]
         or_async_dep_bit(entry.own_async_deps_bitmask);
 
         self
@@ -5778,8 +5815,7 @@ impl EvalCtx {
     let textures_before = self.rendered_textures.len();
     let gizmos_before = self.rendered_gizmos.len();
     let controls_before = self.rendered_controls.len();
-    #[cfg(target_arch = "wasm32")]
-    let async_before = get_async_dep_bits();
+    let async_deps_clock = async_dep_clock();
 
     // Module sources do not include the prelude; suppress any inherited offset around the parse.
     let prev_offset = self.source_map.borrow().prelude_line_count;
@@ -5915,10 +5951,7 @@ impl EvalCtx {
       .take()
       .unwrap_or_default();
     let rng_at_end = self.rng_state();
-    #[cfg(target_arch = "wasm32")]
-    let own_async_deps_bitmask = get_async_dep_bits() & !async_before;
-    #[cfg(not(target_arch = "wasm32"))]
-    let own_async_deps_bitmask: u32 = 0;
+    let own_async_deps_bitmask = async_deps_since(async_deps_clock);
 
     let direct_imports = self
       .current_module_imports

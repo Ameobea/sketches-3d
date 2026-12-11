@@ -50,6 +50,7 @@ pub(crate) struct ConstEvalCacheLookup {
   key: u128,
   uses: Uses,
   prints_start: usize,
+  async_deps_clock: u64,
   /// Set by a miss: the cost clock the value's computation starts from.
   started: Cell<Option<(f64, f64)>>,
 }
@@ -84,6 +85,7 @@ fn const_eval_cache_lookup_with(
     key,
     uses,
     prints_start: ctx.prints.borrow().len(),
+    async_deps_clock: crate::async_dep_clock(),
     started: Cell::new(None),
   })
 }
@@ -109,6 +111,7 @@ pub(crate) fn const_eval_cache_get(ctx: &EvalCtx, lookup: &ConstEvalCacheLookup)
   for msg in hit.prints {
     ctx.push_print(msg);
   }
+  crate::or_async_dep_bit(hit.async_deps);
   Some(hit.value)
 }
 
@@ -130,6 +133,7 @@ pub(crate) fn const_eval_cache_store(ctx: &EvalCtx, lookup: ConstEvalCacheLookup
     rng_end_state,
     lookup.uses.pins,
     prints,
+    crate::async_deps_since(lookup.async_deps_clock),
     lookup.started.get().map_or(0., |s| ctx.cache_cost_since(s)),
   );
 }
@@ -5597,7 +5601,7 @@ fn test_const_eval_cache_evicts_cheapest_per_byte_and_spares_inputs() {
   let val = |name| ctx.get_global(name).unwrap();
   let mut cache = crate::ConstEvalCache::default();
   let insert = |cache: &mut crate::ConstEvalCache, key, name, pins: Vec<Value>, cost| {
-    cache.insert(key, val(name), None, pins, Vec::new(), cost)
+    cache.insert(key, val(name), None, pins, Vec::new(), 0, cost)
   };
   insert(&mut cache, 1, "big_a", vec![], 500.);
   insert(&mut cache, 2, "big_b", vec![], 1.);

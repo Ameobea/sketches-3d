@@ -347,7 +347,7 @@
   updateCanvasSize();
 
   onMount(() => {
-    execution.init().then(() => {
+    execution.init([...tabs.active.asyncDeps]).then(() => {
       // If the tab was closed while the last run was in progress, don't eagerly re-run
       // it — it may have been an infinite loop.
       if (persistence.initial.lastRunWasSuccessful) {
@@ -546,23 +546,6 @@
   const materialNames = $derived(
     Object.values(persistence.materialDefinitions.materials).map(mat => mat.name)
   );
-  let pushedMaterialsKey: string | null = null;
-  // Push ctx-scoped material state on change and on ctx recreation. Keyed on
-  // `execution.ctxEpoch`, not `ctxPtr` — a recreated wasm instance usually allocates
-  // the ctx at the same address.
-  $effect(() => {
-    if (execution.ctxPtr === null) {
-      return;
-    }
-    const defaultMaterialID = persistence.materialDefinitions.defaultMaterialID;
-    const key = `${execution.ctxEpoch}|${defaultMaterialID ?? ''}|${materialNames.join('\u0000')}`;
-    if (key === pushedMaterialsKey) {
-      return;
-    }
-    pushedMaterialsKey = key;
-    untrack(() => void execution.repl.setMaterials(execution.ctxPtr!, defaultMaterialID, materialNames));
-  });
-
   /**
    * Hash of every wasm input except per-node transforms; the fast path uses it
    * to decide whether a re-eval is needed. Material defs are serialized whole
@@ -790,16 +773,66 @@
         }
       }
 
+      // Tabs joined by an import (or the preview) share values and so one evaluation; every
+      // other group only feeds the scene its rendered outputs and runs on its own.
+      const group = new Map(runSet.map(id => [id, id]));
+      const groupOf = (id: string): string => {
+        const parent = group.get(id)!;
+        return parent === id ? id : groupOf(parent);
+      };
+      const join = (a: string, b: string) => group.set(groupOf(a), groupOf(b));
+      for (const id of runSet) {
+        for (const ref of referencedTabIds(treeFor(id))) {
+          if (group.has(ref)) join(id, ref);
+        }
+      }
+      if (preview) join(tabId, preview.target.tabId);
+      const inEntryGroup = (id: string) => groupOf(id) === groupOf(tabId);
+      const tabOrder = new Map(tabs.tabs.map((t, i) => [t.id, i]));
+      const firstTab = (ids: string[]) => ids.reduce((a, b) => (tabOrder.get(a)! < tabOrder.get(b)! ? a : b));
+      const recordedDeps = (ids: string[]) => [...new Set(ids.flatMap(id => tabById.get(id)!.asyncDeps))];
+      const ambientFor = (id: string) => {
+        const t = tabById.get(id)!;
+        return {
+          tabId: id,
+          preludeKind: t.preludeEjected ? ('' as const) : t.kind,
+          globalsSource: treeFor(id).globalsSource,
+        };
+      };
+
       const compiled = compileTree(tree, tabId);
       const modules = compiled.modules;
       const moduleNameToNodeId = buildModuleNameToNodeId(tree, tabId);
       const gizmoValues = buildInjectedValues(tree, tabId);
+      const sideTabs = new Map<string, string[]>();
       for (const depId of runSet.slice(1)) {
         const depTree = treeFor(depId);
-        Object.assign(modules, compileTreeModules(depTree, depId));
         Object.assign(moduleNameToNodeId, buildModuleNameToNodeId(depTree, depId));
         Object.assign(gizmoValues, buildInjectedValues(depTree, depId));
+        if (inEntryGroup(depId)) {
+          Object.assign(modules, compileTreeModules(depTree, depId));
+        } else {
+          const ids = sideTabs.get(groupOf(depId)) ?? [];
+          sideTabs.set(groupOf(depId), [...ids, depId]);
+        }
       }
+      const sideJobs = [...sideTabs.values()].map(ids => {
+        const workerKey = firstTab(ids);
+        return {
+          workerKey,
+          idBase: (tabOrder.get(workerKey)! + 1) * 2 ** 20,
+          job: {
+            code: renderDeps
+              .filter(id => ids.includes(id))
+              .map(id => `import { } from "${qualifyModuleName(ROOT_NODE_NAME, id)}"\n`)
+              .join(''),
+            modules: Object.assign({}, ...ids.map(id => compileTreeModules(treeFor(id), id))),
+            asyncDeps: recordedDeps(ids),
+            tabAmbients: ids.map(ambientFor),
+            rootModuleName: qualifyModuleName('_entry', workerKey),
+          },
+        };
+      });
       let modulePreludes: Record<string, TreeKind> | undefined;
       if (preview) {
         const previewModule = qualifyModuleName(PREVIEW_MODULE_NAME, tabId);
@@ -822,7 +855,7 @@
           modulePreludes = { ...modulePreludes, [rootModule]: tabs.active.kind };
       }
       const sideEffectImports = [
-        ...renderDeps.map(id => qualifyModuleName(ROOT_NODE_NAME, id)),
+        ...renderDeps.filter(inEntryGroup).map(id => qualifyModuleName(ROOT_NODE_NAME, id)),
         ...(preview ? [qualifyModuleName(PREVIEW_MODULE_NAME, tabId)] : []),
         ...(rootAsModule ? [rootModule] : []),
       ];
@@ -839,14 +872,7 @@
       }
 
       // Active tab last: its ambient construction ends the RNG stream the entry continues.
-      const tabAmbients = [...runSet.slice(1), tabId].map(id => {
-        const t = tabById.get(id)!;
-        return {
-          tabId: id,
-          preludeKind: t.preludeEjected ? ('' as const) : t.kind,
-          globalsSource: treeFor(id).globalsSource,
-        };
-      });
+      const tabAmbients = [...runSet.slice(1).filter(inEntryGroup), tabId].map(ambientFor);
 
       const mainTab = tabs.tabs.find(t => t.kind === 'mesh') ?? tabs.tabs[0];
       const mainTree = treeFor(mainTab.id);
@@ -862,6 +888,13 @@
         },
         preludeKind: tabs.active.preludeEjected || rootAsModule ? undefined : tabs.active.kind,
         materials: matsByName,
+        ctxMaterials: {
+          defaultName: persistence.materialDefinitions.defaultMaterialID,
+          available: materialNames,
+        },
+        workerKey: firstTab(runSet.filter(inEntryGroup)),
+        asyncDeps: recordedDeps(runSet.filter(inEntryGroup)),
+        sideJobs,
         materialOverride: meshScene.materialOverride,
         renderMode: userData?.renderMode ?? false,
         gizmoValues,
@@ -915,6 +948,7 @@
       };
       mode.consume(result, tree, moduleNameToNodeId, preview);
     },
+    recordAsyncDeps: (tabId, deps) => tabs.setAsyncDeps(tabId, deps),
     onCancelCleanup: () => {
       mode.clearScene();
       clearTimeout(controlRunTimer);

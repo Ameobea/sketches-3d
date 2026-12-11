@@ -46,12 +46,15 @@ const stableJson = (v: unknown): string =>
   );
 
 /** Sorted-key stringify of the per-tab record minus camera poses and the run-derived
- *  texture-output index: orbiting or completing a run must not dirty the composition, but
+ *  texture-output and async-dep indexes: orbiting or completing a run must not dirty the composition, but
  *  ejecting the prelude or editing the environment must. */
 const tabMetaKey = (meta: Record<string, TabMetadata>): string =>
   stableJson(
     Object.fromEntries(
-      Object.entries(meta).map(([id, m]) => [id, { ...m, view: undefined, textureOutputs: undefined }])
+      Object.entries(meta).map(([id, m]) => [
+        id,
+        { ...m, view: undefined, textureOutputs: undefined, asyncDeps: undefined },
+      ])
     )
   );
 

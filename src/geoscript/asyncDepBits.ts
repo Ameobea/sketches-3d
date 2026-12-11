@@ -8,6 +8,20 @@ export const DEP_BIT_MODEL_DATA = 1 << 6;
 export const DEP_BIT_IMAGE_DATA = 1 << 7;
 export const DEP_BIT_MESHOPT = 1 << 8;
 
+/** Deps that load from a name alone; the rest need arguments only a run can supply. */
+const PRELOADABLE_BITS =
+  DEP_BIT_GEODESICS |
+  DEP_BIT_CGAL |
+  DEP_BIT_CLIPPER2 |
+  DEP_BIT_UV_UNWRAP |
+  DEP_BIT_UV_SOLVERS |
+  DEP_BIT_MESHOPT;
+
+export type PreloadableAsyncDep = 'geodesics' | 'cgal' | 'clipper2' | 'uv_unwrap' | 'uv_solvers' | 'meshopt';
+
+export const preloadableAsyncDeps = (bitmask: number) =>
+  bitmaskToAsyncDepNames(bitmask & PRELOADABLE_BITS) as PreloadableAsyncDep[];
+
 export const bitmaskToAsyncDepNames = (bitmask: number): string[] => {
   const deps: string[] = [];
   if (bitmask & DEP_BIT_GEODESICS) {

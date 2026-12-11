@@ -8,6 +8,7 @@ import type {
   MatEntry,
   RenderedGizmo,
   RenderedControl,
+  WorkerRunJob,
   WorkerRunPayload,
 } from './types';
 import { buildLight, fitAutoShadowFrusta } from 'src/geotoy/modes/mesh/lights';
@@ -237,46 +238,87 @@ export const runMaterialsError = (payload: WorkerRunPayload): string | null => {
   return `Materials created in Geoscript (\`material\`, \`with\`, map shorthand) are only supported in Geotoy; assign palette materials by name here.\n${uses.join('\n')}`;
 };
 
-export const runGeoscript = async (opts: RunGeoscriptOptions): Promise<GeoscriptRunResult> => {
-  const {
-    code,
-    ctxPtr,
-    repl,
-    materials,
-    preludeKind,
-    materialOverride,
-    renderMode,
-    allowRunMaterials = false,
-    textureDetail = 'full',
-    modules,
-    modulePreludes,
-    ambientSources,
-    tabAmbients,
-    thresholdSource,
-    gizmoValues,
-    textureParams,
-    rootModuleName,
-    vectorize = { disabled: false, verify: false, profile: false },
-  } = opts;
-  const payload = await repl.runJob(ctxPtr, {
-    code,
-    preludeKind,
-    rootModuleName,
-    modules,
-    modulePreludes,
-    ambientSources,
-    tabAmbients,
-    thresholdSource,
-    gizmoValues: gizmoValues ?? {},
-    textureParams: textureParams ?? [],
-    vectorize,
-    textureDetail,
-    materialAttrs:
-      opts.materialAttrs ??
-      (materials &&
-        Object.fromEntries(Object.entries(materials).map(([name, m]) => [name, materialAttrInputs(m.def)]))),
-  });
-  const error = payload.error ?? (allowRunMaterials ? null : runMaterialsError(payload));
+type RunOpts = Omit<RunGeoscriptOptions, 'repl' | 'ctxPtr'>;
+
+export const buildWorkerJob = (opts: RunOpts): WorkerRunJob => ({
+  code: opts.code,
+  preludeKind: opts.preludeKind,
+  rootModuleName: opts.rootModuleName,
+  modules: opts.modules,
+  modulePreludes: opts.modulePreludes,
+  ambientSources: opts.ambientSources,
+  tabAmbients: opts.tabAmbients,
+  thresholdSource: opts.thresholdSource,
+  gizmoValues: opts.gizmoValues ?? {},
+  textureParams: opts.textureParams ?? [],
+  vectorize: opts.vectorize ?? { disabled: false, verify: false, profile: false },
+  textureDetail: opts.textureDetail ?? 'full',
+  materials: opts.ctxMaterials,
+  asyncDeps: opts.asyncDeps,
+  materialAttrs:
+    opts.materialAttrs ??
+    (opts.materials &&
+      Object.fromEntries(
+        Object.entries(opts.materials).map(([name, m]) => [name, materialAttrInputs(m.def)])
+      )),
+});
+
+/**
+ * Folds runs of independent tab groups, each evaluated on its own instance, into the payload
+ * one combined run would have produced: `sides` outputs first, as dependency tabs render
+ * before the entry. Render ids restart per instance, so each side's are moved to its `idBase`.
+ */
+export const mergeRunPayloads = (
+  main: WorkerRunPayload,
+  sides: { payload: WorkerRunPayload; idBase: number }[]
+): WorkerRunPayload => {
+  if (sides.length === 0) {
+    return main;
+  }
+  const failed = [main, ...sides.map(s => s.payload)].find(p => p.error);
+  if (failed) {
+    return failed;
+  }
+  for (const { payload, idBase } of sides) {
+    for (const m of payload.meshes) m.meshId += idBase;
+    for (const p of payload.paths) p.pathId += idBase;
+    for (const l of payload.lights) l.lightId += idBase;
+    for (const t of payload.textures) t.textureId += idBase;
+  }
+  const all = [...sides.map(s => s.payload), main];
+  const max = (f: (p: WorkerRunPayload) => number) => Math.max(...all.map(f));
+  const sum = (f: (p: WorkerRunPayload) => number) => all.reduce((acc, p) => acc + f(p), 0);
+  return {
+    error: null,
+    wasmTrap: false,
+    // The groups ran concurrently, so the slowest one is what the run took.
+    asyncDepRetries: max(p => p.asyncDepRetries),
+    durationMs: max(p => p.durationMs),
+    usedDepsBitmask: all.reduce((acc, p) => acc | p.usedDepsBitmask, 0),
+    phases: {
+      setup: max(p => p.phases.setup),
+      ambient: max(p => p.phases.ambient),
+      evalWall: max(p => p.phases.evalWall),
+      extract: max(p => p.phases.extract),
+    },
+    constEvalCache: {
+      entries: sum(p => p.constEvalCache.entries),
+      bytes: sum(p => p.constEvalCache.bytes),
+      maxBytes: sum(p => p.constEvalCache.maxBytes),
+    },
+    vectorizeReports: all.flatMap(p => p.vectorizeReports),
+    meshes: all.flatMap(p => p.meshes),
+    materials: all.flatMap(p => p.materials),
+    paths: all.flatMap(p => p.paths),
+    lights: all.flatMap(p => p.lights),
+    textures: all.flatMap(p => p.textures),
+    gizmos: all.flatMap(p => p.gizmos),
+    controls: all.flatMap(p => p.controls),
+  };
+};
+
+export const finishRun = (opts: RunOpts, payload: WorkerRunPayload): GeoscriptRunResult => {
+  const error = payload.error ?? (opts.allowRunMaterials ? null : runMaterialsError(payload));
   if (error) {
     return {
       objects: [],
@@ -291,9 +333,9 @@ export const runGeoscript = async (opts: RunGeoscriptOptions): Promise<Geoscript
   }
   return {
     ...buildRunResult(payload, {
-      materials,
-      materialOverride,
-      renderMode,
+      materials: opts.materials,
+      materialOverride: opts.materialOverride,
+      renderMode: opts.renderMode,
       shareGeometry: opts.shareGeometry,
     }),
     error: null,
@@ -301,6 +343,9 @@ export const runGeoscript = async (opts: RunGeoscriptOptions): Promise<Geoscript
     vectorizeReports: payload.vectorizeReports,
   };
 };
+
+export const runGeoscript = async (opts: RunGeoscriptOptions): Promise<GeoscriptRunResult> =>
+  finishRun(opts, await opts.repl.runJob(opts.ctxPtr, buildWorkerJob(opts)));
 
 export interface PopulateSceneOpts {
   /** The tree used to look up ancestor transforms for each rendered mesh. */

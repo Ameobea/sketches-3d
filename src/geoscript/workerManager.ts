@@ -2,12 +2,14 @@ import * as Comlink from 'comlink';
 import GeoscriptWorker from 'src/geoscript/geoscriptWorker.worker?worker';
 import { takePrespawnedGeoscriptWorker } from './prespawnWorker';
 import type { GeoscriptWorkerMethods } from './geoscriptWorker.worker';
+import { getCoreTokens, nextCoreOwner, releaseCores } from './coreTokens';
 
 export class WorkerManager {
   private rawWorker: Worker | null = null;
   private wrappedWorker: Comlink.Remote<GeoscriptWorkerMethods> | null = null;
   private terminated = false;
   private pendingRelease: ReturnType<typeof setTimeout> | null = null;
+  private coreOwner = 0;
 
   constructor() {
     this.createWorker();
@@ -17,6 +19,14 @@ export class WorkerManager {
     this.rawWorker = takePrespawnedGeoscriptWorker() ?? new GeoscriptWorker();
     this.wrappedWorker = Comlink.wrap<GeoscriptWorkerMethods>(this.rawWorker);
     this.terminated = false;
+    this.coreOwner = nextCoreOwner();
+    void this.wrappedWorker.setCoreTokens(getCoreTokens(), this.coreOwner);
+  }
+
+  /** A worker killed mid-run can't give its core tokens back itself. */
+  private killWorker(): void {
+    this.rawWorker!.terminate();
+    releaseCores(getCoreTokens(), this.coreOwner);
   }
 
   public getWorker(): Comlink.Remote<GeoscriptWorkerMethods> {
@@ -57,7 +67,7 @@ export class WorkerManager {
   public terminate(): void {
     this.cancelRelease();
     if (this.rawWorker) {
-      this.rawWorker.terminate();
+      this.killWorker();
       this.rawWorker = null;
       this.wrappedWorker = null;
       this.terminated = true;
@@ -67,7 +77,7 @@ export class WorkerManager {
   public async recreate(): Promise<Comlink.Remote<GeoscriptWorkerMethods>> {
     this.cancelRelease();
     if (this.rawWorker) {
-      this.rawWorker.terminate();
+      this.killWorker();
     }
     this.createWorker();
     return this.wrappedWorker!;

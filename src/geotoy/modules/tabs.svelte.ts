@@ -5,6 +5,7 @@
 // "tab" names the UI affordance, "tree" names the stored entity; the wire format keeps
 // `CompositionDoc.trees`.
 
+import type { PreloadableAsyncDep } from 'src/geoscript/asyncDepBits';
 import {
   buildLegacyRootTree,
   defaultTabMetadata,
@@ -54,6 +55,9 @@ export interface GeotoyTab {
    *  than through `patch`: it changes on every switch and nothing renders from it. */
   view: TabView | null;
   readonly preludeEjected: boolean;
+  /** Async deps the tab's last run used (as the first tab of its run group), persisted in tab
+   *  metadata so the next load fetches them up front instead of discovering them by retry. */
+  readonly asyncDeps: readonly PreloadableAsyncDep[];
   readonly environment?: EnvironmentConfig;
   readonly emissiveBloom?: EmissiveBloomSettings;
   /** Texture tabs: `render_texture` outputs from the tab's last run (persisted in tab
@@ -101,6 +105,7 @@ const buildTabs = (
       treeState,
       view: meta.view ?? null,
       preludeEjected: meta.preludeEjected,
+      asyncDeps: meta.asyncDeps ?? [],
       environment: meta.kind === 'mesh' ? meta.environment : undefined,
       emissiveBloom: meta.kind === 'mesh' ? meta.emissiveBloom : undefined,
       textureOutputs: (meta.kind === 'texture' ? meta.textureOutputs : undefined) ?? [],
@@ -135,6 +140,7 @@ export class GeotoyTabs {
           ? {
               kind: 'mesh' as const,
               preludeEjected: t.preludeEjected,
+              asyncDeps: t.asyncDeps.length ? [...t.asyncDeps] : undefined,
               view: (t.view as MeshTabView | null) ?? undefined,
               environment: t.environment,
               emissiveBloom: t.emissiveBloom,
@@ -142,6 +148,7 @@ export class GeotoyTabs {
           : {
               kind: 'texture' as const,
               preludeEjected: t.preludeEjected,
+              asyncDeps: t.asyncDeps.length ? [...t.asyncDeps] : undefined,
               view: (t.view as TextureTabView | null) ?? undefined,
               textureOutputs: t.textureOutputs.length ? [...t.textureOutputs] : undefined,
               textureParams: Object.keys(t.textureParams).length ? { ...t.textureParams } : undefined,
@@ -168,6 +175,11 @@ export class GeotoyTabs {
 
   setPreludeEjected(id: string, ejected: boolean): void {
     this.patch(id, { preludeEjected: ejected });
+  }
+
+  setAsyncDeps(id: string, deps: PreloadableAsyncDep[]): void {
+    const tab = this.tabs.find(t => t.id === id);
+    if (tab && tab.asyncDeps.join() !== deps.join()) this.patch(id, { asyncDeps: deps });
   }
 
   setEnvironment(id: string, environment: EnvironmentConfig | undefined): void {
@@ -231,6 +243,7 @@ export class GeotoyTabs {
         name: id,
         treeState,
         view: null,
+        asyncDeps: [],
         textureOutputs: [],
         textureParams: {},
         ...defaultTabMetadata(kind),
