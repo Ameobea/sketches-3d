@@ -6,6 +6,7 @@ import {
   compute_convex_hull_mesh,
   getManifoldHelperDep,
   initManifoldWasm,
+  manifoldParFault,
   setManifoldWasmURL,
 } from './manifold';
 import type {
@@ -295,7 +296,7 @@ const extractTexture = (
    *  the export for rgb stacks. */
   const rawFloatFormat = format === 'r32f' || format === 'rg32f';
   const pixels =
-    channels === 3 && !rawFloatFormat
+    (channels === 3 && !rawFloatFormat) || (detail === 'gpu' && encoded)
       ? undefined
       : Geoscript.geoscript_get_rendered_texture_pixels(ctxPtr, i);
   buffers.push(
@@ -551,7 +552,13 @@ type EagerDeps = Pick<
   'meshopt' | 'cgal' | 'clipper2' | 'geodesics' | 'uv_unwrap' | 'uv_solvers'
 >;
 
-const init = async (urls: GeoscriptWorkerWasmURLs, eagerDeps?: EagerDeps, module?: WebAssembly.Module) => {
+/** Compiled modules handed from a pool's first worker to the rest. */
+export interface WorkerModules {
+  geoscript: WebAssembly.Module;
+  manifold?: WebAssembly.Module;
+}
+
+const init = async (urls: GeoscriptWorkerWasmURLs, eagerDeps?: EagerDeps, modules?: WorkerModules) => {
   geoscriptReplWasmURL = urls.geoscriptRepl;
   setManifoldWasmURL(urls.manifold);
   setCGALWasmURL(urls.cgal);
@@ -585,7 +592,11 @@ const init = async (urls: GeoscriptWorkerWasmURLs, eagerDeps?: EagerDeps, module
     eagerInits.push(initUVSolvers());
   }
 
-  const [_manifold, repl] = await Promise.all([initManifoldWasm(), initGeoscript(module), ...eagerInits]);
+  const [_manifold, repl] = await Promise.all([
+    initManifoldWasm(modules?.manifold),
+    initGeoscript(modules?.geoscript),
+    ...eagerInits,
+  ]);
   return repl.geoscript_repl_init();
 };
 
@@ -602,8 +613,12 @@ if (self.name) {
 }
 
 const methods = {
-  init: (urls: GeoscriptWorkerWasmURLs, eagerDeps?: EagerDeps, module?: WebAssembly.Module) =>
-    (initPromise ??= init(urls, eagerDeps, module)),
+  /** A prespawned worker's in-flight init only knows the deps the page was served with. */
+  init: async (urls: GeoscriptWorkerWasmURLs, eagerDeps?: EagerDeps, modules?: WorkerModules) => {
+    initPromise ??= init(urls, eagerDeps, modules);
+    const [ctxPtr] = await Promise.all([initPromise, eagerDeps && initAsyncDeps(eagerDeps, {})]);
+    return ctxPtr;
+  },
   setCoreTokens: (tokens: CoreTokens, owner: number) => {
     cores = { tokens, owner };
     setKernelTokens(tokens);
@@ -624,11 +639,18 @@ const methods = {
     return manifold ? [manifold] : [];
   },
   /** Arms a kernel-helper fault for the failure-path tests; see `geoscript_par_fault`. */
-  parFault: async (mode: number) => (await wasm.promise).geoscript_par_fault(mode),
-  /** The compiled geoscript module, for instantiating further workers without recompiling. */
-  getModule: async () => {
+  parFault: async (mode: number, inManifold = false) => {
+    if (inManifold) {
+      await initManifoldWasm();
+      manifoldParFault!(mode);
+    } else {
+      (await wasm.promise).geoscript_par_fault(mode);
+    }
+  },
+  /** The compiled modules, for instantiating further workers without recompiling. */
+  getModules: async (): Promise<WorkerModules> => {
     await initPromise;
-    return geoscriptModule!;
+    return { geoscript: geoscriptModule!, manifold: getManifoldHelperDep()?.module };
   },
   initAsyncDeps: async (
     deps: GeoscriptAsyncDeps,

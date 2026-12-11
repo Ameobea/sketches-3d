@@ -3,10 +3,13 @@ import {
   getComposition,
   getCompositionLatest,
   getCompositionVersion,
+  getMultipleTextures,
   type Composition,
   type CompositionVersion,
+  type TextureDescriptor,
 } from 'src/geoscript/geotoyAPIClient';
 
+import { getReferencedTextureIDs } from 'src/geotoy/modules/materialLoading.svelte';
 import type { PageServerLoad } from './$types';
 import { error } from '@sveltejs/kit';
 
@@ -15,7 +18,7 @@ export const load: PageServerLoad = async ({
   params,
   cookies,
   url,
-}): Promise<{ comp: Composition; version: CompositionVersion }> => {
+}): Promise<{ comp: Composition; version: CompositionVersion; textures: TextureDescriptor[] }> => {
   const id = parseInt(params.id, 10);
   if (isNaN(id)) {
     throw new Error('Invalid composition ID');
@@ -54,5 +57,10 @@ export const load: PageServerLoad = async ({
     }
   }
 
-  return { comp: comp.value, version: version.value };
+  const textureIDs = [...new Set(getReferencedTextureIDs(version.value.metadata.materials?.materials ?? {}))];
+  const textures = textureIDs.length
+    ? await getMultipleTextures(textureIDs, fetch, adminToken).catch(() => [])
+    : [];
+
+  return { comp: comp.value, version: version.value, textures };
 };

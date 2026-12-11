@@ -1,5 +1,7 @@
 import * as THREE from 'three';
 
+import { releaseTextureSource } from 'src/viz/textureLoading';
+
 export interface CreateSignboardArgs {
   width?: number;
   height?: number;
@@ -92,6 +94,7 @@ export const createSignboard = ({
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.needsUpdate = true;
+  tex.onUpdate = releaseTextureSource;
 
   const boxGeometry = new THREE.BoxGeometry(width, height, depth);
   const boxMaterial = new THREE.MeshBasicMaterial({ color: baseColor });

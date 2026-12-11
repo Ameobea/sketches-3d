@@ -78,6 +78,12 @@ export const formatOptionsForChannels = (channels: number): string[] => {
 const clampMinFilterForFloat = (name: string): string =>
   name.includes('mipmap') ? name.split('_')[0] : name;
 
+/** Every run re-uploads fresh pixels, so once the mean color (the one CPU read) is tracked
+ *  the GPU copy is all that's needed. Untracked, a later material build may still want it. */
+const dropUploadedPixels = (tex: THREE.Texture) => {
+  if (tex.userData.meanColor) (tex.image as { data: unknown }).data = null;
+};
+
 /** Stable per-handle texture; starts as a mid-gray placeholder (1×1, or 1×1×2 for stack
  *  handles) until a run uploads. */
 export const getProceduralTexture = (handle: string): THREE.DataTexture | THREE.DataArrayTexture => {
@@ -96,6 +102,7 @@ export const getProceduralTexture = (handle: string): THREE.DataTexture | THREE.
     tex.minFilter = FILTERS[defaultMinFilter()];
     tex.generateMipmaps = true;
     tex.anisotropy = getDefaultAnisotropy();
+    tex.onUpdate = dropUploadedPixels;
     tex.needsUpdate = true;
     registry.set(handle, tex);
   }

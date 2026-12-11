@@ -359,7 +359,7 @@ app.get('/render/:id', async (req: Request, res: Response) => {
 
   try {
     const baseUrl = 'https://3d.ameo.design/geotoy/edit/';
-    const url = `${baseUrl}${sceneId}?render=true&admin_token=${adminToken}&version_id=${versionID}`;
+    const url = `${baseUrl}${sceneId}?render=true&quality=high&admin_token=${adminToken}&version_id=${versionID}`;
     const screenshot = await render(url, abortController);
     res.set('Content-Type', 'image/avif');
     res.send(screenshot as Buffer);
@@ -399,7 +399,7 @@ app.get('/render_material/:id', async (req: Request, res: Response) => {
 
   try {
     const baseUrl = 'https://3d.ameo.design/geotoy/material/preview/';
-    const url = `${baseUrl}${materialId}?render=true&admin_token=${adminToken}`;
+    const url = `${baseUrl}${materialId}?render=true&quality=high&admin_token=${adminToken}`;
     const screenshot = await render(url, abortController);
     res.set('Content-Type', 'image/avif');
     res.send(screenshot as Buffer);
@@ -458,7 +458,12 @@ app.post('/render_transient', jsonBodyParser, async (req: Request, res: Response
   };
   const contentType = format === 'jpeg' ? 'image/jpeg' : `image/${format}`;
 
-  const url = dev ? DEV_TRANSIENT_URL + '?render=true' : PROD_TRANSIENT_URL + '?render=true';
+  const graphicsQuality = options.graphicsQuality;
+  if (graphicsQuality !== undefined && !['low', 'med', 'high'].includes(graphicsQuality)) {
+    return res.status(400).send('graphicsQuality must be low, med or high');
+  }
+  const params = `?render=true${graphicsQuality ? `&quality=${graphicsQuality}` : ''}`;
+  const url = (dev ? DEV_TRANSIENT_URL : PROD_TRANSIENT_URL) + params;
   const abortController = new AbortController();
   // Only abort on premature client disconnect — `req.on('close')` fires for normal completion too
   // once the body parser drains the stream, which would cancel before the render even starts.

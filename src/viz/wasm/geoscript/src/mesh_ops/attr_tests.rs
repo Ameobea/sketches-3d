@@ -1103,3 +1103,32 @@ w = m -> |p| p * v3(1, 2, 1)
     assert!(all_have(m, name), "{name}");
   }
 }
+
+#[test]
+fn refined_tessellation_ignores_vectorization() {
+  let src = r#"
+roof = grid(4, 3) | displace(|p| 0.5 - abs(p.x - 0.3), refine=0.01, min_edge=0.05)
+ring = grid(4, 8) | displace(|p| max(0, 0.3 - abs(len(v2(p.x, p.z)) - 1.1)), refine=0.002, min_edge=0.005)
+nrm = icosphere(radius=1, resolution=2) | displace(|p, n| 0.1 * sin(p.x * 5) * n.y, refine=0.005, min_edge=0.02)
+domed = box(4, 1, 4) | emboss(|p| len(v2(p.x, p.z)) - 1.3, |p, n, d| -d * 0.5, refine=0.01, min_edge=0.02)
+cut = (grid(8, 8) | split_by_field(|p| sin(p.x * 2) * sin(p.z * 2) - 0.3, refine=0.005, min_edge=0.02))[0]
+bent = grid(4, 1) | warp(|p| v3(p.x, sin(p.x * 2), p.z), refine=0.01, min_edge=0.02)
+blob = box(1.5) | trans(0.5, 0, 0.5)
+tinted = grid(4, 4) | set_attr("t", |p| 1 - smoothstep(0, 0.3, sdf(blob, p)), refine=0.01, min_edge=0.02)
+"#;
+  let digest = |no_vectorize: bool| {
+    let ctx = crate::EvalCtx::default();
+    ctx.tex_vectorize.no_vectorize.set(no_vectorize);
+    crate::parse_and_eval_program_with_ctx(src.to_string(), &ctx, false).unwrap();
+    ["roof", "ring", "nrm", "domed", "cut", "bent", "tinted"].map(|name| {
+      let mesh = ctx.get_global(name).unwrap();
+      let mesh = &mesh.as_mesh().unwrap().mesh;
+      let mut positions: Vec<[u32; 3]> = (mesh.vertices.values())
+        .map(|v| v.position.map(f32::to_bits).into())
+        .collect();
+      positions.sort();
+      (mesh.faces.len(), positions)
+    })
+  };
+  assert!(digest(true) == digest(false));
+}

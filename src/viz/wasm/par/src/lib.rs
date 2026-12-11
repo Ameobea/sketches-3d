@@ -237,11 +237,15 @@ impl Region {
       (job.body)(0..job.n);
       return true;
     };
+    // Before the job is visible: whoever exhausts it takes `wanted` back out of `want`.
+    self.want.fetch_add(job.wanted.load(SeqCst), SeqCst);
+    // A helper's estimate is its region's owner's, which it can't see.
+    if !IS_HELPER.get() || WORK_US.get().is_some() {
+      self.cap.fetch_max(helpers_worth(UNSIZED_HELPERS), SeqCst);
+    }
     slot
       .job
       .store(job as *const Job as *mut Job<'static>, SeqCst);
-    self.want.fetch_add(job.wanted.load(SeqCst), SeqCst);
-    self.cap.fetch_max(helpers_worth(UNSIZED_HELPERS), SeqCst);
     self.wake();
     announce();
     self.drain(job);
@@ -332,8 +336,8 @@ mod host {
   }
 
   /// Failure-path test hook (`scripts/par-faults.ts`), read by helpers before each chunk: 1 panic,
-  /// 2 panic in a nested job, 3 stall a nested job's chunk until the region stops, 4 never return.
-  /// All but 3 fire once.
+  /// 2 panic in a nested job, 3 stall a nested job's chunk until the region stops, 4 never return,
+  /// 5 recurse into the stack canary. All but 3 fire once.
   static FAULT: AtomicU32 = AtomicU32::new(0);
 
   #[no_mangle]
@@ -359,14 +363,62 @@ mod host {
       4 if once(4) => loop {
         std::hint::spin_loop();
       },
+      5 if once(5) => dive(CANARY.get() as usize + CANARY_WORDS * 4),
       _ => {}
     }
+  }
+
+  #[inline(never)]
+  fn dive(stop: usize) {
+    let mut pad = [0u8; 1024];
+    if std::hint::black_box(&mut pad).as_ptr() as usize > stop {
+      dive(stop);
+    }
+    std::hint::black_box(&pad);
+  }
+
+  /// Wasm has no guard pages, so a helper overrunning its stack would silently write into its TLS
+  /// and the heap below. Its bottom words hold a canary, checked as the helper leaves a region.
+  const CANARY_WORDS: usize = 512;
+  const CANARY_WORD: u64 = 0x5afe_57ac_c0de_d00d;
+  thread_local! {
+    static CANARY: Cell<*mut u64> = const { Cell::new(null_mut()) };
+  }
+
+  #[cfg(target_os = "emscripten")]
+  fn stack_end() -> usize {
+    extern "C" {
+      fn emscripten_stack_get_end() -> usize;
+    }
+    unsafe { emscripten_stack_get_end() }
+  }
+
+  /// wasm-bindgen allocates this much stack per thread: `kernelHelper.worker.ts` passes it to
+  /// `__wbindgen_start`.
+  #[cfg(not(target_os = "emscripten"))]
+  const HELPER_STACK: usize = 2 << 20;
+
+  /// Called right below the stack's top, so with this much slack the band is inside the stack.
+  #[cfg(not(target_os = "emscripten"))]
+  fn stack_end() -> usize {
+    let probe = 0u8;
+    std::hint::black_box(&probe) as *const u8 as usize - HELPER_STACK + (16 << 10)
+  }
+
+  fn canary() -> &'static mut [u64] {
+    if CANARY.get().is_null() {
+      let band = stack_end().next_multiple_of(8) as *mut u64;
+      unsafe { std::slice::from_raw_parts_mut(band, CANARY_WORDS) }.fill(CANARY_WORD);
+      CANARY.set(band);
+    }
+    unsafe { std::slice::from_raw_parts_mut(CANARY.get(), CANARY_WORDS) }
   }
 
   /// A helper with nothing to do leaves, freeing its core; `published` brings it back.
   #[no_mangle]
   pub unsafe extern "C" fn geoscript_par_helper(region: *const Region) {
     IS_HELPER.set(true);
+    let canary = canary();
     let region = &*region;
     REGION.set(region);
     loop {
@@ -379,6 +431,9 @@ mod host {
       }
     }
     REGION.set(std::ptr::null());
+    if canary.iter().any(|&w| w != CANARY_WORD) {
+      panic!("kernel helper overflowed its stack");
+    }
     region.inside.fetch_sub(1, SeqCst);
   }
 }
@@ -398,6 +453,16 @@ mod c_abi {
     body: extern "C" fn(*mut c_void, usize, usize),
     ctx: *mut c_void,
   ) {
+    // Helpers keep their message for the owner. Emscripten's stderr goes out line by line and the
+    // worker relays the line saying "panicked at", so the owner's is printed as one.
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+      std::panic::set_hook(Box::new(|info| {
+        if !super::note_panic(info) {
+          eprintln!("{}", info.to_string().replace('\n', " "))
+        }
+      }))
+    });
     let ctx = Ctx(ctx);
     super::par_for(n, grain, |r| {
       let ctx = &ctx;
@@ -519,10 +584,14 @@ pub fn par_join<A: Send, B: Send>(
 /// Runs `f` with the regions it opens forced inline: for comparing against the parallel result, or
 /// for work already spread across threads one level up.
 pub fn serially<T>(f: impl FnOnce() -> T) -> T {
-  let was = INLINE.replace(true);
-  let out = f();
-  INLINE.set(was);
-  out
+  struct Restore(bool);
+  impl Drop for Restore {
+    fn drop(&mut self) {
+      INLINE.set(self.0);
+    }
+  }
+  let _restore = Restore(INLINE.replace(true));
+  f()
 }
 
 struct Out<T>(*mut T);

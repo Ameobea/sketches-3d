@@ -13,6 +13,7 @@ import {
   GrayFossilRockTextures,
 } from 'src/viz/materials/GrayFossilRock/GrayFossilRockMaterial';
 import { createSignboard, type CreateSignboardArgs } from 'src/viz/helpers/signboardBuilder';
+import { releaseTextureSource } from 'src/viz/textureLoading';
 import { configureShadowMap } from 'src/viz/helpers/lights';
 import { mix, smoothstep } from 'src/viz/util/util';
 import { rwritable } from 'src/viz/util/TransparentWritable';
@@ -47,6 +48,7 @@ const loadTextures = async () => {
     bgTexture.rotation = Math.PI;
     bgTexture.mapping = THREE.EquirectangularReflectionMapping;
     bgTexture.needsUpdate = true;
+    bgTexture.onUpdate = releaseTextureSource;
     return bgTexture;
   })();
 

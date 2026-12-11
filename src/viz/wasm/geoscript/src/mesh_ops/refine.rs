@@ -81,17 +81,18 @@ pub trait FieldSampler {
   }
 }
 
-/// A closure probed one point at a time, or a wave at a time where it has a batch form.
+/// A closure probed a wave at a time, through its batch form where it has one. The walk order
+/// must not depend on that, or a mesh would change with whether its callback vectorizes.
 #[derive(Clone, Copy)]
 pub struct Waves<F, B>(pub F, pub Option<B>);
 
 impl<F, B> FieldSampler for Waves<F, B>
 where
   F: FnMut(&LinkedMesh<()>, Vec3, Site) -> Result<Lanes, ErrorStack>,
-  B: FnMut(&LinkedMesh<()>, &[(Vec3, Site)]) -> Result<Vec<Lanes>, ErrorStack>,
+  B: FnMut(&LinkedMesh<()>, &[(Vec3, Site)]) -> Option<Result<Vec<Lanes>, ErrorStack>>,
 {
   fn batched(&self) -> bool {
-    self.1.is_some()
+    true
   }
 
   fn sample(&mut self, m: &LinkedMesh<()>, p: Vec3, site: Site) -> Result<Lanes, ErrorStack> {
@@ -103,38 +104,37 @@ where
     m: &LinkedMesh<()>,
     probes: &[(Vec3, Site)],
   ) -> Result<Vec<Lanes>, ErrorStack> {
-    // Below this the vectorizer declines.
-    if probes.len() < MIN_TEXELS {
-      return probes.iter().map(|&(p, site)| self.0(m, p, site)).collect();
+    let (one, all) = (&mut self.0, &mut self.1);
+    let mut out = Vec::with_capacity(probes.len());
+    // The vectorizer declines tiny batches and ones past its register budget.
+    for chunk in probes.chunks(1 << 16) {
+      let all = all.as_mut().filter(|_| chunk.len() >= MIN_TEXELS);
+      match all.and_then(|all| all(m, chunk)) {
+        Some(vals) => out.extend(vals?),
+        None => {
+          for &(p, site) in chunk {
+            out.push(one(m, p, site)?);
+          }
+        }
+      }
     }
-    self.1.as_mut().unwrap()(m, probes)
+    Ok(out)
   }
 }
 
-struct OneByOne<F>(F);
-
-impl<F: FnMut(&LinkedMesh<()>, Vec3, Site) -> Result<Lanes, ErrorStack>> FieldSampler
-  for OneByOne<F>
-{
-  fn sample(&mut self, m: &LinkedMesh<()>, p: Vec3, site: Site) -> Result<Lanes, ErrorStack> {
-    self.0(m, p, site)
-  }
-}
-
-/// `vals` holds every vertex's value on entry and gains the split vertices'. `sample` receives
-/// the mesh, a local-space position on it, and the probe's site; `xf` measures edge lengths in
-/// world units. With
-/// `straddle`, only faces whose corners or probes fall on both sides of that threshold (lane 0)
-/// are refined, so a curved field only gains triangles along its contour.
+/// `vals` holds every vertex's value on entry and gains the split vertices'. `sampler` is given
+/// the mesh, local-space positions on it, and the probes' sites; `xf` measures edge lengths in
+/// world units. With `straddle`, only faces whose corners or probes fall on both sides of that
+/// threshold (lane 0) are refined, so a curved field only gains triangles along its contour.
 pub fn refine_field(
   out: &mut LinkedMesh<()>,
   xf: &Matrix4<f32>,
   vals: &mut FxHashMap<VertexKey, Lanes>,
   r: &Refine,
   straddle: Option<f32>,
-  sample: impl FnMut(&LinkedMesh<()>, Vec3, Site) -> Result<Lanes, ErrorStack>,
+  sampler: impl FieldSampler,
 ) -> Result<(), ErrorStack> {
-  refine_region(out, xf, vals, r, straddle, None, None, sample)
+  refine_region_with(out, xf, vals, r, straddle, None, None, sampler)
 }
 
 /// What a crease hook did with an edge.
@@ -167,19 +167,6 @@ pub type CreaseHook<'a> = &'a mut dyn FnMut(
 /// between. A face found off by more than the tolerance is first offered edge by edge to `crease`:
 /// where the field has a crease through it, a vertex there (the hook's to place, and to give a
 /// value) fixes what no number of midpoints would.
-pub fn refine_region(
-  out: &mut LinkedMesh<()>,
-  xf: &Matrix4<f32>,
-  vals: &mut FxHashMap<VertexKey, Lanes>,
-  r: &Refine,
-  straddle: Option<f32>,
-  region: Option<&mut FxHashSet<FaceKey>>,
-  crease: Option<CreaseHook>,
-  sample: impl FnMut(&LinkedMesh<()>, Vec3, Site) -> Result<Lanes, ErrorStack>,
-) -> Result<(), ErrorStack> {
-  refine_region_with(out, xf, vals, r, straddle, region, crease, OneByOne(sample))
-}
-
 pub fn refine_region_with<S: FieldSampler>(
   out: &mut LinkedMesh<()>,
   xf: &Matrix4<f32>,

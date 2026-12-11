@@ -139,7 +139,6 @@ pub fn csg_sandbox_init(
     identity_transform,
     &[],
     &[],
-    3,
     MeshBooleanOp::Difference as u8,
     false,
   );

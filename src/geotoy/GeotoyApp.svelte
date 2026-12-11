@@ -897,6 +897,8 @@
         sideJobs,
         materialOverride: meshScene.materialOverride,
         renderMode: userData?.renderMode ?? false,
+        // Only the 2D texture preview reads stats and the f32 preview copy.
+        textureDetail: tabs.active.kind === 'texture' ? 'full' : 'gpu',
         gizmoValues,
         textureParams,
         moduleNameToNodeId,
@@ -931,6 +933,8 @@
       );
       retargetProceduralHandles(persistence.materialDefinitions.materials, texOutputs);
       uploadProceduralTextures(texOutputs);
+      // Upload is the encoded copy's only reader; the registry keeps what it took.
+      for (const t of texOutputs) t.encoded = undefined;
       // Sync each evaluated texture tab's output index — including to empty, so a removed
       // `render_texture` call drops out of the material editor's picker.
       const outputsByTab = textureOutputsByTab(texOutputs);
@@ -1019,7 +1023,7 @@
       meshScene,
       textureMode,
       getTree: () => treeState.state.tree,
-      getTabs: () => tabs.tabs.map(t => ({ id: t.id, kind: t.kind, name: t.name })),
+      getTabs: () => tabs.tabs.map(t => ({ id: t.id, kind: t.kind, name: t.name, asyncDeps: t.asyncDeps })),
       getActiveTabKind: () => tabs.active.kind,
     });
   }

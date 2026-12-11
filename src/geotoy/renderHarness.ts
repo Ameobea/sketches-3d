@@ -46,7 +46,7 @@ interface RenderHarnessDeps {
   meshScene: MeshScene;
   textureMode: TextureMode;
   getTree: () => TreeDef;
-  getTabs: () => { id: string; kind: string; name: string }[];
+  getTabs: () => { id: string; kind: string; name: string; asyncDeps: readonly string[] }[];
   getActiveTabKind: () => string;
 }
 
@@ -203,6 +203,8 @@ export const startRenderHarness = ({
         faces: bs.totalFaceCount,
       },
       asyncDeps: bs.asyncDeps,
+      // What a save would record per tab, for backfilling comps saved before deps were recorded.
+      tabAsyncDeps: Object.fromEntries(getTabs().map(t => [t.id, t.asyncDeps])),
       userAgent: navigator.userAgent,
       build: __GIT_HEAD__,
       renderCallers,

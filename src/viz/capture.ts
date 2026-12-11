@@ -10,7 +10,8 @@ export type CapturePose = { pos: Vec3; rot?: Vec3; feet?: boolean } | { pos: Vec
 const params = typeof window === 'undefined' ? null : new URLSearchParams(window.location.search);
 export const isCapture = params?.get('capture') === '1';
 export const isRenderMode = isCapture || params?.get('render') === 'true';
-export const captureQuality = params?.get('quality') ?? 'high';
+/** Pins graphics quality (`low|med|high`) in capture and render modes; capture defaults to high. */
+export const qualityParam = params?.get('quality') ?? (isCapture ? 'high' : null);
 
 let pendingLoads = 0;
 if (isCapture) {

@@ -1,10 +1,9 @@
 import type * as THREE from 'three';
 import { DataTexture } from 'three';
-import { getMultipleTextures, type TextureID } from 'src/geoscript/geotoyAPIClient';
-import { LoadedTextures, type MaterialDef } from 'src/geoscript/materials';
+import { getMultipleTextures, type TextureDescriptor, type TextureID } from 'src/geoscript/geotoyAPIClient';
+import { LoadedTextures, loadLibraryTexture, type MaterialDef } from 'src/geoscript/materials';
 import { Textures } from 'src/geotoy/panels/materialEditor/state.svelte';
 import { TEXTURE_SLOTS } from 'src/viz/materials/schema';
-import { loadTexture } from 'src/viz/textureLoading';
 
 let fallbackTex: THREE.Texture | null = null;
 const getFallbackTexture = (): THREE.Texture => {
@@ -13,6 +12,12 @@ const getFallbackTexture = (): THREE.Texture => {
     fallbackTex.needsUpdate = true;
   }
   return fallbackTex;
+};
+
+/** Descriptors the page's server load already fetched, consumed in place of an API round trip. */
+const primed = new Map<TextureID, TextureDescriptor>();
+export const primeTextureDescriptors = (descs: TextureDescriptor[]) => {
+  for (const d of descs) primed.set(d.id, d);
 };
 
 export const fetchAndSetTextures = async (loader: THREE.ImageBitmapLoader, textureIDs: TextureID[]) => {
@@ -31,14 +36,19 @@ export const fetchAndSetTextures = async (loader: THREE.ImageBitmapLoader, textu
 
   const adminToken = new URLSearchParams(window.location.search).get('admin_token') ?? undefined;
   try {
-    const textures = await getMultipleTextures(missingTextureIDs, undefined, adminToken);
+    const unprimed = missingTextureIDs.filter(id => !primed.has(id));
+    const textures = [
+      ...missingTextureIDs.flatMap(id => primed.get(id) ?? []),
+      ...(unprimed.length ? await getMultipleTextures(unprimed, undefined, adminToken) : []),
+    ];
+    for (const id of missingTextureIDs) primed.delete(id);
     const allTextures = { ...Textures.textures };
     for (const tex of textures) {
       allTextures[tex.id] = tex;
       const resolver = resolvers.get(tex.id);
       if (resolver) {
         resolvers.delete(tex.id);
-        const threeTexP = loadTexture(loader, tex.url);
+        const threeTexP = loadLibraryTexture(loader, tex.url);
         LoadedTextures.set(tex.id, threeTexP);
         threeTexP.then(threeTex => {
           resolver(threeTex);

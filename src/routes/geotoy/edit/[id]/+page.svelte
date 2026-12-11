@@ -12,6 +12,8 @@
   import { LoadOrbitControls } from 'src/viz/preloadCache';
   import { SCENE_REGISTRY } from 'src/viz/scenes/sceneRegistry';
   import { WorkerManager } from 'src/geoscript/workerManager';
+  import { primeTextureDescriptors } from 'src/geotoy/modules/materialLoading.svelte';
+  import { GEOSCRIPT_EAGER_DEPS_META, prespawnGeoscriptWorker } from 'src/geoscript/prespawnWorker';
 
   let { data }: { data: PageData } = $props();
 
@@ -20,17 +22,29 @@
   // pre-load orbit controls because they will be needed later
   LoadOrbitControls.getter = async () => OrbitControls;
 
-  // TODO: we should fetch used textures in the load and include them here
+  let eagerDeps = $derived.by(() => {
+    const m = data.version.metadata;
+    return (m.tabs?.[m.activeTreeId]?.asyncDeps ?? []).join(',');
+  });
+
+  $effect.pre(() => primeTextureDescriptors(data.textures));
+
   let userData: GeoscriptPlaygroundUserData = $derived({
     initialComposition: data,
     renderMode,
     me: data.me,
-    // also kick off fetching the worker script + initializing the worker as soon as possible
-    workerManager: browser ? new WorkerManager() : null,
+    workerManager: browser ? (prespawnGeoscriptWorker(eagerDeps), new WorkerManager()) : null,
   });
 
   const { modulePath: _modulePath, ...geoscriptData } = SCENE_REGISTRY['geoscript'];
   const sceneDef = { ...geoscriptData, sceneLoader: () => processLoadedScene };
 </script>
+
+<svelte:head>
+  <meta name={GEOSCRIPT_EAGER_DEPS_META} content={eagerDeps} />
+  {#each data.textures as { url }}
+    <link rel="preload" as="fetch" crossorigin="anonymous" fetchpriority="low" href={url} />
+  {/each}
+</svelte:head>
 
 <Viz sceneName="geoscript" {userData} {sceneDef} />

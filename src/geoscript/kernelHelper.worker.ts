@@ -1,4 +1,4 @@
-import { releaseCores, tryAcquireCores, type CoreTokens } from './coreTokens';
+import { anyCoreFree, releaseCores, tryAcquireCores, type CoreTokens } from './coreTokens';
 import {
   JOB,
   JOB_DEP_MASK,
@@ -61,10 +61,11 @@ const instantiate = ({ module, memory }: HelperInstance): Run => {
               };
   }
   const exports = new WebAssembly.Instance(module, imports).exports as {
-    __wbindgen_start: () => void;
+    __wbindgen_start: (stackSize: number) => void;
     geoscript_par_helper: (job: number) => void;
   };
-  exports.__wbindgen_start();
+  // `HELPER_STACK` in the `par` crate, which keeps a canary at its bottom.
+  exports.__wbindgen_start(2 << 20);
   return exports.geoscript_par_helper;
 };
 
@@ -127,6 +128,8 @@ const instantiateDep = (dep: Dep): Run | undefined => {
  *  helper keeps its core and spins this long for the next. */
 const LINGER_MS = 0.2;
 let held = false;
+let lingerUntil = 0;
+let starved = false;
 
 const takeSeat = (region: Int32Array) => {
   for (;;) {
@@ -142,15 +145,18 @@ const takeSeat = (region: Int32Array) => {
 
 const scan = () => {
   let ran = false;
+  starved = false;
   for (const [slot, a] of attached) {
     const base = slotBase(slot);
     Atomics.add(ctl, base + REFS, 1);
     const job = Atomics.load(ctl, base + JOB);
     const dep = job & JOB_DEP_MASK ? a.deps[(job & JOB_DEP_MASK) - 1] : undefined;
     const target: Attached | Dep | undefined = job & JOB_DEP_MASK ? dep : a;
-    const at = job & ~JOB_DEP_MASK;
-    const region = new Int32Array((target ?? a).memory.buffer, at, 3);
-    if (job && target && takeSeat(region)) {
+    const at = (job & ~JOB_DEP_MASK) >>> 0;
+    // A dep's regions can open before this helper has been told about the dep.
+    const region = job && target ? new Int32Array(target.memory.buffer, at, 3) : undefined;
+    // An owner that died in its region never withdraws it.
+    if (region && target && !Atomics.load(region, REGION_STOP) && takeSeat(region)) {
       if ((held ||= tryAcquireCores(tokens, owner, 1) > 0)) {
         Atomics.store(whereabouts, index, slot + 1);
         try {
@@ -167,13 +173,18 @@ const scan = () => {
           Atomics.store(ctl, base + TRAPPED, 1);
           Atomics.store(region, REGION_STOP, 2);
         }
-        Atomics.store(whereabouts, index, 0);
+        if (Atomics.compareExchange(whereabouts, index, slot + 1, 0) !== slot + 1) {
+          // Condemned by `reap`: touching another slot now would strand its owner.
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+        }
       } else {
         Atomics.sub(region, REGION_INSIDE, 1);
+        starved = true;
       }
     }
-    Atomics.sub(ctl, base + REFS, 1);
-    Atomics.notify(ctl, base + REFS);
+    if (Atomics.sub(ctl, base + REFS, 1) === 1) {
+      Atomics.notify(ctl, base + REFS);
+    }
   }
   return ran;
 };
@@ -183,16 +194,21 @@ const park = () => {
   for (;;) {
     const seq = Atomics.load(ctl, 0);
     if (scan()) {
-      for (const until = performance.now() + LINGER_MS; Atomics.load(ctl, 0) === seq;) {
-        if (performance.now() > until) {
-          break;
-        }
-      }
+      lingerUntil = performance.now() + LINGER_MS;
+    }
+    if (performance.now() < lingerUntil) {
+      while (Atomics.load(ctl, 0) === seq && performance.now() < lingerUntil);
       continue;
     }
+    // A seat another helper held only while failing to get a core can have hidden a region
+    // from the scan, so look once more with the core already given up.
     if (held) {
       releaseCores(tokens, owner, 1);
       held = false;
+      continue;
+    }
+    if (starved && anyCoreFree(tokens)) {
+      continue;
     }
     const wait = Atomics.waitAsync(ctl, 0, seq);
     if (wait.async) {
@@ -208,11 +224,13 @@ self.onmessage = ({ data }: MessageEvent<Msg>) => {
     park();
   } else if ('attach' in data) {
     attached.set(data.attach.slot, data.attach.instance);
+    wakeHelpers(ctl);
   } else if ('deps' in data) {
     const instance = attached.get(data.deps.slot);
     if (instance) {
       instance.deps = data.deps.deps;
     }
+    wakeHelpers(ctl);
   } else {
     attached.delete(data.detach);
   }

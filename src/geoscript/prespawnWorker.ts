@@ -9,17 +9,17 @@ let prespawned: Worker | null = null;
 /**
  * Spawns the scene's geoscript worker from the client `init` hook, well before the scene page
  * component mounts, so the worker's wasm fetch + compile overlap the app bundle's evaluation.
- * The worker self-inits from its `name` (see the worker's startup code).
+ * The worker self-inits from its `name` (see the worker's startup code). Pages reached by
+ * client-side navigation call this directly with their deps; a worker already waiting is kept.
  */
-export const prespawnGeoscriptWorker = () => {
-  const content = document.querySelector<HTMLMetaElement>(
-    `meta[name="${GEOSCRIPT_EAGER_DEPS_META}"]`
-  )?.content;
-  if (content === undefined) {
+export const prespawnGeoscriptWorker = (
+  depNames = document.querySelector<HTMLMetaElement>(`meta[name="${GEOSCRIPT_EAGER_DEPS_META}"]`)?.content
+) => {
+  if (depNames === undefined || prespawned) {
     return;
   }
   const eagerDeps = Object.fromEntries(
-    content
+    depNames
       .split(',')
       .filter(Boolean)
       .map(d => [d, true])

@@ -30,7 +30,7 @@ use crate::{
   },
   take_mesh_data,
   tex_vectorize::MIN_TEXELS,
-  vertex_cb::VertexCb,
+  vertex_cb::{lanes_value, VertexCb},
   ArgRef, Callable, ErrorStack, EvalCtx, MeshHandle, MeshShell, Sym, Value,
 };
 
@@ -127,6 +127,13 @@ impl<'a> Height<'a> {
 }
 
 impl Height<'_> {
+  fn vectorizes(&self, ctx: &EvalCtx, dist: bool) -> bool {
+    let Self::Cb(cb) = self else { return false };
+    let arities: &[u8] = if dist { &[3, 3, 1] } else { &[3, 3] };
+    let trial = cb.eval_points(ctx, MIN_TEXELS, arities, |_, _| Vec3::y());
+    matches!(trial, Some(Ok(planes)) if planes.len() == 1)
+  }
+
   /// `at` over many `(pos, normal)` points (and their `dist`s) in one vectorized pass, where the
   /// callback allows it.
   fn at_all(
@@ -197,14 +204,27 @@ impl Dist<'_> {
     m: &LinkedMesh<()>,
     probes: &[(Vec3, Site)],
   ) -> Result<Vec<f32>, ErrorStack> {
-    if let Self::Field(src, thr) = self {
-      if let Some(vals) = src.at_all(ctx, m, probes) {
-        return Ok(vals?.into_iter().map(|v| v - thr).collect());
+    match self {
+      Self::Field(src, thr) => {
+        if let Some(vals) = src.at_all(ctx, m, probes) {
+          return Ok(vals?.into_iter().map(|v| v - thr).collect());
+        }
+      }
+      Self::Mask(bvh) => {
+        let pts: Vec<_> = probes.iter().map(|(p, _)| *p).collect();
+        return Ok(bvh.shared().signed_distances(&pts, true));
       }
     }
     (probes.iter())
       .map(|(p, site)| self.at(ctx, m, *p, site))
       .collect()
+  }
+
+  fn batches(&self, ctx: &EvalCtx) -> bool {
+    match self {
+      Self::Field(src, _) => src.batches(ctx),
+      Self::Mask(_) => true,
+    }
   }
 
   fn at_vertex(&self, ctx: &EvalCtx, m: &LinkedMesh<()>, k: VertexKey) -> Result<f32, ErrorStack> {
@@ -287,26 +307,28 @@ fn refine_height(
     let h = height.at(ctx, p, site_normal(m, &site), d);
     Ok([h.map_err(wrap_err)?, 0., 0., 0.])
   };
-  let wave = |m: &LinkedMesh<()>, probes: &[(Vec3, Site)]| -> Result<Vec<Lanes>, ErrorStack> {
+  let vectorized = height.vectorizes(ctx, dist.is_some());
+  let wave = |m: &LinkedMesh<()>, probes: &[(Vec3, Site)]| {
     let pts: Vec<_> = (probes.iter())
       .map(|(p, site)| (*p, site_normal(m, site)))
       .collect();
-    let ds = dist.map(|d| d.at_all(ctx, m, probes)).transpose()?;
-    let hs = height.at_all(ctx, &pts, ds.as_deref()).unwrap();
-    Ok(
-      hs.map_err(wrap_err)?
-        .into_iter()
-        .map(|h| [h, 0., 0., 0.])
+    let ds = match dist.map(|d| d.at_all(ctx, m, probes)).transpose() {
+      Ok(ds) => ds,
+      Err(err) => return Some(Err(err)),
+    };
+    let hs = match vectorized {
+      true => height.at_all(ctx, &pts, ds.as_deref())?,
+      false => (pts.iter().enumerate())
+        .map(|(i, &(p, n))| height.at(ctx, p, n, ds.as_ref().map(|ds| ds[i])))
         .collect(),
+    };
+    Some(
+      hs.map(|hs| hs.into_iter().map(|h| [h, 0., 0., 0.]).collect())
+        .map_err(wrap_err),
     )
   };
-  let trial = [(Vec3::zeros(), Vec3::y()); MIN_TEXELS];
-  let trial_dist = dist.map(|_| [0.; MIN_TEXELS]);
-  let vectorized = matches!(
-    height.at_all(ctx, &trial, trial_dist.as_ref().map(|d| &d[..])),
-    Some(Ok(_))
-  );
-  let probes = Waves(sample, vectorized.then_some(wave));
+  let batched = vectorized || dist.is_some_and(|d| d.batches(ctx));
+  let probes = Waves(sample, batched.then_some(wave));
 
   let creases = RefCell::new(Creases::default());
   let closure = match callback {
@@ -1268,18 +1290,29 @@ pub(crate) fn warp_impl(
     return Ok(src.wrap(ctx, out));
   };
   let mut vals: FxHashMap<VertexKey, Lanes> = keys.into_iter().zip(warped).collect();
+  let one = |m: &LinkedMesh<()>, p: Vec3, site: Site| {
+    pos(
+      cb.invoke_fixed(ctx, &[Value::Vec3(p), Value::Vec3(site.normal(m))])
+        .map_err(wrap_err)?,
+    )
+  };
+  let wave = |m: &LinkedMesh<()>, probes: &[(Vec3, Site)]| {
+    Some(
+      cb.eval_probes(ctx, m, probes)?
+        .map_err(wrap_err)
+        .and_then(|(n, vals)| {
+          pos(lanes_value(n, vals[0]))?;
+          Ok(vals)
+        }),
+    )
+  };
   refine_field(
     &mut out,
     &src.shell.transform,
     &mut vals,
     r,
     None,
-    |m, p, site| {
-      pos(
-        cb.invoke_fixed(ctx, &[Value::Vec3(p), Value::Vec3(site.normal(m))])
-          .map_err(wrap_err)?,
-      )
-    },
+    Waves(one, Some(wave)),
   )?;
   for (k, v) in out.vertices.iter_mut() {
     let [x, y, z, _] = vals[&k];

@@ -2,6 +2,7 @@ import * as Comlink from 'comlink';
 import * as THREE from 'three';
 
 import { getDefaultAnisotropy, getDefaultMagFilter } from './conf';
+import { getTextureMeanColor } from './shaders/meanTextureColor';
 import { getNormalGenWorkers, getTextureCrossfadeWorkers } from './workerPool';
 
 const defaultMagFilter = () =>
@@ -11,6 +12,23 @@ const defaultMinFilter = () =>
 
 // three >= r170 builds a mip chain whenever `generateMipmaps` is set, even if `minFilter` never samples it.
 const minFilterUsesMips = (f: THREE.TextureFilter) => f !== THREE.NearestFilter && f !== THREE.LinearFilter;
+
+/**
+ * Frees an uploaded texture's CPU-side pixels. It can't be re-uploaded (`needsUpdate`, context
+ * restore) afterwards, so only for static textures that die with the renderer. Fits `onUpdate`.
+ */
+export const releaseTextureSource = (tex: THREE.Texture) => {
+  const img = tex.image as ImageBitmap | HTMLCanvasElement | { data: ArrayBufferView | null };
+  if (img instanceof ImageBitmap) {
+    // <1 ms at 4k; materials built later may still need it
+    getTextureMeanColor(tex);
+    img.close();
+  } else if (img instanceof HTMLCanvasElement) {
+    img.width = img.height = 0;
+  } else if ('data' in img) {
+    img.data = null;
+  }
+};
 
 export interface TextureArgs {
   mapping?: THREE.Mapping | undefined;

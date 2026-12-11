@@ -358,6 +358,17 @@ struct GatherStep {
   rix: u16,
 }
 
+/// `sdf(mesh, pos, signed)` over a captured mesh: one batched BVH query for the whole plane.
+struct SdfStep {
+  /// Uniform-table indices: the mesh and the `signed` flag.
+  mesh: u16,
+  signed: u16,
+  pos: [Src; 3],
+  dst: u16,
+  /// Index into the run's resolved-sdf table.
+  rix: u16,
+}
+
 enum Step {
   Op {
     kind: OpKind,
@@ -369,6 +380,7 @@ enum Step {
   Fbm(FbmStep),
   Dyn(DynStep),
   Gather(GatherStep),
+  Sdf(SdfStep),
 }
 
 enum PlanOut {
@@ -387,6 +399,7 @@ pub(crate) struct Plan {
   unis: Vec<UniStep>,
   n_fbm: u16,
   n_gather: u16,
+  n_sdf: u16,
   /// Step index of the last read per register (`u32::MAX` = output, never freed).
   reg_last: Vec<u32>,
   out: PlanOut,
@@ -423,6 +436,8 @@ struct UniRun {
   fbm: Vec<FbmResolved>,
   /// `None` for steps whose guard is off this run.
   gather: Vec<Option<GatherResolved>>,
+  /// `None` for steps whose guard is off this run.
+  sdf: Vec<Option<(Rc<mesh::bvh::TriBvh>, bool)>>,
   guards: Vec<bool>,
 }
 
@@ -562,6 +577,12 @@ enum CseKey {
     filter: u16,
     wrap: u16,
     chan: u8,
+    guard: Option<u16>,
+  },
+  Sdf {
+    mesh: u16,
+    pos: [SrcKey; 3],
+    signed: u16,
     guard: Option<u16>,
   },
 }
@@ -794,6 +815,7 @@ struct Compiler<'a> {
   n_regs: u16,
   n_fbm: u16,
   n_gather: u16,
+  n_sdf: u16,
   /// Ops answered at emission by `peephole` (exact identities / all-constant folds).
   n_folded: u16,
   /// Value-numbering table for CSE: `(op, operands, guard)` → the register already holding
@@ -1875,6 +1897,7 @@ impl<'a> Compiler<'a> {
       "mul",
       "div",
       "sample",
+      "sdf",
     ];
     if !WHITELIST.contains(name) {
       return bail(format!("builtin `{name}` is not vectorizable"), loc);
@@ -2217,6 +2240,7 @@ impl<'a> Compiler<'a> {
       }
       ("fbm", _) => self.lower_fbm(def_ix, &mut arg, loc),
       ("sample", _) => self.lower_sample(&mut arg, loc),
+      ("sdf", 0) => self.lower_sdf(&mut arg, loc),
       _ => bail(format!("`{name}` def {def_ix} is not vectorizable"), loc),
     }
   }
@@ -2332,6 +2356,50 @@ impl<'a> Compiler<'a> {
       rix,
     }));
     self.cse.insert(key(self.guard), Src::Reg(dst));
+    Ok(VV::num([Src::Reg(dst)].into_iter().collect()))
+  }
+
+  fn lower_sdf(
+    &mut self,
+    arg: &mut dyn FnMut(&mut Self, usize) -> AbsVal,
+    loc: SourceLoc,
+  ) -> Result<AbsVal, CErr> {
+    let uni_of = |v: AbsVal, what: &str| -> Result<u16, CErr> {
+      match v {
+        AbsVal::U(uix) => Ok(uix),
+        AbsVal::V(_) | AbsVal::Seq(_) => bail(format!("varying sdf `{what}` argument"), loc),
+      }
+    };
+    let mesh = uni_of(arg(self, 0), "mesh")?;
+    if !matches!(self.uni_val(mesh), Value::Mesh(_)) {
+      return bail("sdf on a non-mesh", loc);
+    }
+    let p = arg(self, 1);
+    if self.arity(&p)? != 3 {
+      return bail("sdf pos must be a vec3", loc);
+    }
+    let pos = [0, 1, 2].map(|c| self.chan(&p, c));
+    let signed = uni_of(arg(self, 2), "signed")?;
+    let key = |guard| CseKey::Sdf {
+      mesh,
+      pos: pos.map(Into::into),
+      signed,
+      guard,
+    };
+    if let Some(s) = self.cse_lookup(&key) {
+      return Ok(VV::num([s].into_iter().collect()));
+    }
+    let dst = self.alloc_reg();
+    self.cse.insert(key(self.guard), Src::Reg(dst));
+    let rix = self.n_sdf;
+    self.n_sdf += 1;
+    self.push_step(Step::Sdf(SdfStep {
+      mesh,
+      signed,
+      pos,
+      dst,
+      rix,
+    }));
     Ok(VV::num([Src::Reg(dst)].into_iter().collect()))
   }
 
@@ -3756,6 +3824,23 @@ fn validate_uniforms(plan: &Plan, vals: Vec<Value>, guards: Vec<bool>) -> Option
     }));
   }
 
+  let mut sdf = Vec::with_capacity(plan.n_sdf as usize);
+  for (ix, step) in plan.steps.iter().enumerate() {
+    let Step::Sdf(st) = step else { continue };
+    if plan.step_guards[ix].is_some_and(|gd| !guards[gd as usize]) {
+      sdf.push(None);
+      continue;
+    }
+    let Value::Mesh(m) = &vals[st.mesh as usize] else {
+      return None;
+    };
+    let signed = vals[st.signed as usize].as_bool()?;
+    let bvh = m.get_or_create_bvh();
+    // An empty mesh is the scalar path's error to report.
+    bvh.closest_point(&Vec3::zeros())?;
+    sdf.push(Some((bvh, signed)));
+  }
+
   let mut fbm = vec![
     FbmResolved {
       seed: 0,
@@ -3805,6 +3890,7 @@ fn validate_uniforms(plan: &Plan, vals: Vec<Value>, guards: Vec<bool>) -> Option
     chans,
     fbm,
     gather,
+    sdf,
     guards,
   })
 }
@@ -4144,6 +4230,21 @@ fn exec(
         for (d, o) in g.dst.iter().zip(outs) {
           ex.regs[*d as usize] = Some(o);
         }
+        ex.release_dead(plan, step_ix);
+      }
+      Step::Sdf(st) => {
+        let (bvh, signed) = uni.sdf[st.rix as usize]
+          .as_ref()
+          .expect("resolved for every unguarded sdf");
+        let splats = st.pos.map(|c| match ex.resolve(c) {
+          RSrc::K(k) => Some(vec![k; n]),
+          RSrc::S(_) => None,
+        });
+        let pts: Vec<Vec3> = {
+          let [x, y, z] = [0, 1, 2].map(|c| coord_plane(&ex, st.pos[c], &splats[c]));
+          (0..n).map(|i| Vec3::new(x[i], y[i], z[i])).collect()
+        };
+        ex.regs[st.dst as usize] = Some(bvh.shared().signed_distances(&pts, *signed));
         ex.release_dead(plan, step_ix);
       }
       Step::Dyn(d) => {
@@ -4700,6 +4801,7 @@ fn compile(
     n_regs: 0,
     n_fbm: 0,
     n_gather: 0,
+    n_sdf: 0,
     n_folded: 0,
     cse: FxHashMap::default(),
     uni_cse: FxHashMap::default(),
@@ -4861,6 +4963,7 @@ fn compile(
       unis: compiler.unis,
       n_fbm: compiler.n_fbm,
       n_gather: compiler.n_gather,
+      n_sdf: compiler.n_sdf,
       reg_last,
       out,
       peak_regs: peak.max(1),
@@ -4880,6 +4983,7 @@ fn step_dsts(step: &Step) -> &[u16] {
     Step::Fbm(f) => std::slice::from_ref(&f.dst),
     Step::Dyn(d) => &d.dst,
     Step::Gather(g) => &g.dst,
+    Step::Sdf(st) => std::slice::from_ref(&st.dst),
   }
 }
 
@@ -4889,6 +4993,7 @@ fn step_srcs(step: &Step) -> ArrayVec<Src, 16> {
     Step::Op { kind, a, b, c, .. } => out.extend([*a, *b, *c].into_iter().take(op_arity(*kind))),
     Step::Fbm(f) => out.extend(f.pos.iter().copied().take(f.dim as usize)),
     Step::Gather(g) => out.extend([g.u, g.v]),
+    Step::Sdf(st) => out.extend(st.pos),
     Step::Dyn(d) => {
       for chans in &d.args {
         for s in chans {
@@ -5441,6 +5546,18 @@ fn render_plan(
           ),
         )
       }
+      Step::Sdf(st) => {
+        let pos: Vec<String> = st.pos.iter().map(|s| src_name(*s, plan)).collect();
+        (
+          format!("r{}", st.dst),
+          format!(
+            "sdf     ({}) mesh=u{} signed=u{}",
+            pos.join(", "),
+            st.mesh,
+            st.signed
+          ),
+        )
+      }
       Step::Gather(g) => {
         let dst: Vec<String> = g.dst.iter().map(|r| format!("r{r}")).collect();
         let src = match &uni.gather[g.rix as usize] {
@@ -5567,6 +5684,39 @@ mod tests {
     scalar_ctx.tex_vectorize.no_vectorize.set(true);
     crate::parse_and_eval_program_with_ctx(src.to_string(), &scalar_ctx, false).unwrap();
     (vec_ctx, scalar_ctx)
+  }
+
+  /// A captured mesh's `sdf` runs as one batched BVH query, matching the scalar path bit-for-bit
+  /// (closed mask: signs agree however queries are ordered; open mesh: unsigned).
+  #[test]
+  fn sdf_of_a_captured_mesh_vectorizes() {
+    let (vec_ctx, scalar_ctx) = eval_both(
+      r#"
+mask = box(1.2) | trans(0.4, 0, 0)
+open = grid(2, 2)
+a = icosphere(radius=1, resolution=3) | set_attr("t", |p| 1 - smoothstep(0, 0.3, sdf(mask, p)))
+b = icosphere(radius=1, resolution=3) | set_attr("t", |p, n| sdf(open, p + n * 0.1, signed=false))
+"#,
+    );
+    let chan = |ctx: &EvalCtx, name: &str| {
+      let mesh = ctx.get_global(name).unwrap();
+      let mesh = &mesh.as_mesh().unwrap().mesh;
+      let ch = &mesh.vertex_channels["t"];
+      (mesh.vertices.keys())
+        .map(|k| ch.get(k).unwrap()[0].to_bits())
+        .collect::<Vec<_>>()
+    };
+    for name in ["a", "b"] {
+      assert!(chan(&vec_ctx, name) == chan(&scalar_ctx, name), "{name}");
+    }
+    let plans = vec_ctx.tex_vectorize.plans.borrow();
+    let sdfs: usize = (plans.values())
+      .map(|p| match p {
+        PlanEntry::Ok(p) => p.steps.iter().filter(|s| matches!(s, Step::Sdf(_))).count(),
+        PlanEntry::Bail(..) => 0,
+      })
+      .sum();
+    assert_eq!(sdfs, 2);
   }
 
   fn assert_identical_outputs(vec_ctx: &EvalCtx, scalar_ctx: &EvalCtx) {

@@ -47,13 +47,14 @@ for p in "$patches"/*.patch; do git -C "$source_dir" apply "$p"; done
 mkdir -p "$wasm_build"
 emcc -O3 -pthread -c "$par/emscripten/par_host.c" -o "$wasm_build/par_host.o"
 
+# --stack-first: an owner stack overflow runs below address 0 and traps, not into static data.
 # NO_IOSTREAM: manifold.h names std::istream without including it, which emsdk 7's libc++ rejects.
 emcmake cmake -S "$source_dir" -B "$wasm_build" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release -DMANIFOLD_TEST=OFF -DMANIFOLD_PAR=ON -DTBB_DIR="$par/emscripten/cmake" \
   -DMANIFOLD_NO_IOSTREAM=ON \
   -DMANIFOLD_JSBIND=ON -DMANIFOLD_CBIND=OFF -DMANIFOLD_PYBIND=OFF \
   -DCMAKE_CXX_FLAGS='-msimd128 -fwasm-exceptions -pthread' \
-  -DCMAKE_EXE_LINKER_FLAGS="-fwasm-exceptions -pthread -sWASM_WORKERS -sMALLOC=mimalloc -profiling -sINITIAL_MEMORY=67108864 -sSTACK_SIZE=33554432 --js-library $par/emscripten/par_lib.js $PWD/$wasm_build/par_host.o $par_lib"
+  -DCMAKE_EXE_LINKER_FLAGS="-fwasm-exceptions -pthread -sWASM_WORKERS -sMALLOC=mimalloc -profiling -sSTACK_SIZE=1MB -Wl,--stack-first --js-library $par/emscripten/par_lib.js $PWD/$wasm_build/par_host.o $par_lib"
 # ninja tracks only manifold.js, so a missing wasm has to force the link step.
 [[ -f $wasm_build/bindings/wasm/manifold.wasm ]] || rm -f "$wasm_build/bindings/wasm/manifold.js"
 cmake --build "$wasm_build" --target manifoldjs -j"$(nproc)"

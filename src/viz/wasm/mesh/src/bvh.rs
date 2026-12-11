@@ -84,15 +84,15 @@ impl SyncBvh<'_> {
     })
   }
 
-  /// Signed distance from each of `pts`; the tree must not be empty.
-  pub fn signed_distances(&self, pts: &[Vec3]) -> Vec<f32> {
+  /// (Signed) distance from each of `pts`; the tree must not be empty.
+  pub fn signed_distances(&self, pts: &[Vec3], signed: bool) -> Vec<f32> {
     let mut out = vec![0f32; pts.len()];
-    let _sized = par::sized(pts.len() as f32 * 1.5);
+    let _sized = par::sized(pts.len() as f32 * if signed { 1.5 } else { 1. });
     par::par_chunks_mut(&mut out, par::QUERY_GRAIN, |c, out| {
       let mut anchor = Default::default();
       for (d, p) in out.iter_mut().zip(&pts[c * par::QUERY_GRAIN..]) {
         *d = self
-          .signed_distance(p, f32::INFINITY, true, &mut anchor)
+          .signed_distance(p, f32::INFINITY, signed, &mut anchor)
           .unwrap();
       }
     });

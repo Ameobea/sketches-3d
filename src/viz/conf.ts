@@ -2,7 +2,7 @@ import * as DetectGPU from 'detect-gpu';
 
 import { SoftOcclusionEnabled } from './sceneDefaults';
 import { mergeDeep } from './util/util';
-import { captureQuality, isCapture } from './capture';
+import { isCapture, isRenderMode, qualityParam } from './capture';
 import { rwritable, type TransparentWritable } from './util/TransparentWritable';
 
 export const DefaultSceneName = 'bridge';
@@ -69,6 +69,11 @@ const getGraphicsQuality = async (tierRes: DetectGPU.TierResult) => {
       console.warn('Potentially unsupported GPU detected');
       return GraphicsQuality.Medium;
     }
+    // A GPU newer than the benchmark data gets detect-gpu's fallback tier 1; software renderers
+    // (headless thumbnails) land there too and stay Low.
+    if (tierRes.type === 'FALLBACK' && !/swiftshader|llvmpipe/i.test(tierRes.gpu ?? '')) {
+      return GraphicsQuality.Medium;
+    }
 
     if (tierRes.tier === 1) {
       return GraphicsQuality.Low;
@@ -83,6 +88,15 @@ const getGraphicsQuality = async (tierRes: DetectGPU.TierResult) => {
   }
 };
 
+/** Bundled rather than fetched from unpkg (the package default): a cross-origin connection on
+ *  the first-visit critical path, and no response at all would stall scene load. */
+const GPU_BENCHMARKS = import.meta.glob<DetectGPU.ModelEntry[]>(
+  '/node_modules/detect-gpu/dist/benchmarks/*.json',
+  {
+    import: 'default',
+  }
+);
+
 const getGPUPerformanceInfo = async (): Promise<{ graphicsQuality: GraphicsQuality; gpuName: string }> => {
   if (localStorage.getItem('gpuInfo')) {
     const gpuInfo = JSON.parse(localStorage.getItem('gpuInfo') ?? '{}') as {
@@ -92,7 +106,16 @@ const getGPUPerformanceInfo = async (): Promise<{ graphicsQuality: GraphicsQuali
     return gpuInfo;
   }
 
-  const tierRes = await DetectGPU.getGPUTier();
+  const tierRes = await DetectGPU.getGPUTier({
+    override: {
+      loadBenchmarks: async file => {
+        const load = GPU_BENCHMARKS[`/node_modules/detect-gpu/dist/benchmarks/${file}`];
+        if (!load) throw new Error(`no detect-gpu benchmark data for ${file}`);
+        // `getGPUTier` shifts the version header off the array it's given.
+        return [...(await load())];
+      },
+    },
+  });
   const graphicsQuality = await getGraphicsQuality(tierRes);
   const gpuName = tierRes.gpu ?? 'unknown';
 
@@ -133,20 +156,22 @@ export const loadVizConfig = (): VizConfig => {
   const vizConfig = JSON.parse(globalThis.localStorage?.getItem('vizConfig') ?? '{}') as VizConfig;
   const merged = mergeDeep(buildDefaultVizConfig(), vizConfig);
   delete (merged.gameplay as GameplaySettings & { easyModeMovement?: boolean }).easyModeMovement;
-  return isCapture ? mergeDeep(merged, buildCaptureVizConfig()) : merged;
+  if (isCapture) return mergeDeep(merged, buildCaptureVizConfig());
+  return pinnedQuality ? mergeDeep(merged, { graphics: { quality: pinnedQuality } }) : merged;
 };
 
-const buildCaptureVizConfig = () => {
-  const quality = { low: GraphicsQuality.Low, med: GraphicsQuality.Medium, high: GraphicsQuality.High }[
-    captureQuality
-  ];
-  if (!quality) throw new Error(`invalid quality=${captureQuality}; expected low|med|high`);
-  return {
-    graphics: { quality, fov: DEFAULT_FOV, gamma: 1, showFPSStats: false },
-    audio: { globalVolume: 0, musicVolume: 0, sfxVolume: 0 },
-    gameplay: { thirdPersonXray: false },
-  };
+const parseQuality = (q: string) => {
+  const quality = { low: GraphicsQuality.Low, med: GraphicsQuality.Medium, high: GraphicsQuality.High }[q];
+  if (quality === undefined) throw new Error(`invalid quality=${q}; expected low|med|high`);
+  return quality;
 };
+const pinnedQuality = isRenderMode && qualityParam ? parseQuality(qualityParam) : null;
+
+const buildCaptureVizConfig = () => ({
+  graphics: { quality: pinnedQuality!, fov: DEFAULT_FOV, gamma: 1, showFPSStats: false },
+  audio: { globalVolume: 0, musicVolume: 0, sfxVolume: 0 },
+  gameplay: { thirdPersonXray: false },
+});
 
 const ANISOTROPY_BY_QUALITY: Record<GraphicsQuality, number> = {
   [GraphicsQuality.Low]: 1,
@@ -165,13 +190,20 @@ export const getDefaultAnisotropy = (): number => ANISOTROPY_BY_QUALITY[loadVizC
 export const getDefaultMagFilter = (): 'linear' | 'nearest' =>
   loadVizConfig().graphics.quality > GraphicsQuality.Low ? 'linear' : 'nearest';
 
+let initialVizConfig: Promise<VizConfig> | undefined;
+
+/** First visit only: starts GPU detection early so scene load doesn't wait on it. */
+export const prefetchInitialVizConfig = () => {
+  if (!pinnedQuality && !localStorage.getItem('vizConfig')) initialVizConfig ??= buildInitialVizConfig();
+};
+
 export const getVizConfig = async (): Promise<TransparentWritable<VizConfig>> => {
-  if (isCapture || localStorage.getItem('vizConfig')) {
+  if (pinnedQuality || localStorage.getItem('vizConfig')) {
     const vizConfig = loadVizConfig();
     return rwritable(vizConfig);
   }
 
-  const config = await buildInitialVizConfig();
+  const config = await (initialVizConfig ??= buildInitialVizConfig());
   localStorage.setItem('vizConfig', JSON.stringify(config));
   return rwritable(config);
 };

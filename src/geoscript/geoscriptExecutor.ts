@@ -12,7 +12,7 @@ import type {
   WorkerRunPayload,
 } from './runner/types';
 import type { TreeKind } from './geotoyAPIClient';
-import type { GeoscriptAsyncDeps } from './geoscriptWorker.worker';
+import type { GeoscriptAsyncDeps, GeoscriptWorkerMethods, WorkerModules } from './geoscriptWorker.worker';
 import { WorkerManager } from './workerManager';
 import { maxGeoscriptWorkers } from './coreTokens';
 import { getGeoscriptWorkerWasmURLs } from 'src/viz/wasmComp/wasmAssetURLs';
@@ -132,15 +132,17 @@ const buildUnits = (
 };
 
 /**
- * A pool of geoscript workers, each with its own wasm instance. The first worker lives as long
- * as the executor; the rest are spun up when a batch has enough work for them and dropped again
- * after the pool has sat idle.
+ * A pool of geoscript workers, each with its own wasm instance, spun up when a batch has enough
+ * work for them and dropped again after the pool has sat idle — the first one too outside dev
+ * (where hot reloads want its warm cache), since a wasm heap never shrinks. A dropped pool
+ * respawns from the compiled modules it keeps.
  */
 export class GeoscriptExecutor {
   private workers: PoolWorker[] = [];
-  private module: Promise<WebAssembly.Module>;
+  private modules: Promise<WorkerModules>;
   private batches = new Set<Batch>();
   private idleTrim: ReturnType<typeof setTimeout> | null = null;
+  private calls = 0;
   private maxWorkers: number;
 
   constructor(eagerDeps?: {
@@ -153,15 +155,15 @@ export class GeoscriptExecutor {
     const manager = new WorkerManager();
     const repl = manager.getWorker();
     this.workers.push({ manager, ctxPtr: repl.init(getGeoscriptWorkerWasmURLs(), eagerDeps) });
-    this.module = repl.getModule();
-    this.module.catch(() => {});
+    this.modules = repl.getModules();
+    this.modules.catch(() => {});
     this.maxWorkers = maxGeoscriptWorkers();
   }
 
   private spawnWorker(): PoolWorker {
     const manager = new WorkerManager();
     const repl = manager.getWorker();
-    const ctxPtr = this.module.then(module => repl.init(getGeoscriptWorkerWasmURLs(), undefined, module));
+    const ctxPtr = this.modules.then(modules => repl.init(getGeoscriptWorkerWasmURLs(), undefined, modules));
     ctxPtr.catch(() => {});
     return { manager, ctxPtr };
   }
@@ -184,7 +186,7 @@ export class GeoscriptExecutor {
         const replacement = this.spawnWorker();
         this.workers[ix] = replacement;
         if (ix === 0) {
-          this.module = replacement.manager.getWorker().getModule();
+          this.modules = replacement.manager.getWorker().getModules();
         }
         for (const other of this.batches) {
           if (other !== batch) {
@@ -217,13 +219,41 @@ export class GeoscriptExecutor {
 
   private finishBatch(batch: Batch) {
     this.batches.delete(batch);
-    if (this.batches.size === 0 && this.workers.length > 1) {
-      this.idleTrim = setTimeout(() => {
-        this.idleTrim = null;
-        for (const worker of this.workers.splice(1)) {
-          worker.manager.terminate();
-        }
-      }, IDLE_TRIM_MS);
+    this.trimWhenIdle();
+  }
+
+  private trimWhenIdle() {
+    const keep = import.meta.env.DEV ? 1 : 0;
+    if (this.batches.size || this.calls || this.workers.length <= keep) {
+      return;
+    }
+    this.idleTrim ??= setTimeout(() => {
+      this.idleTrim = null;
+      for (const worker of this.workers.splice(keep)) {
+        worker.manager.terminate();
+      }
+    }, IDLE_TRIM_MS);
+  }
+
+  private busy() {
+    if (this.idleTrim !== null) {
+      clearTimeout(this.idleTrim);
+      this.idleTrim = null;
+    }
+  }
+
+  /** For one-off calls outside batches. */
+  private async withFirst<R>(
+    f: (repl: Comlink.Remote<GeoscriptWorkerMethods>, ctxPtr: number) => Promise<R>
+  ) {
+    this.busy();
+    this.calls += 1;
+    try {
+      const { manager, ctxPtr } = (this.workers[0] ??= this.spawnWorker());
+      return await f(manager.getWorker(), await ctxPtr);
+    } finally {
+      this.calls -= 1;
+      this.trimWhenIdle();
     }
   }
 
@@ -298,10 +328,7 @@ export class GeoscriptExecutor {
       runners: 0,
     };
     this.batches.add(batch);
-    if (this.idleTrim !== null) {
-      clearTimeout(this.idleTrim);
-      this.idleTrim = null;
-    }
+    this.busy();
     const want = Math.min(
       this.maxWorkers,
       units.length,
@@ -321,17 +348,13 @@ export class GeoscriptExecutor {
    * Manifold inside the worker.  Independent of the geoscript ctx — does not share any
    * state with submitted jobs and does not need to wait for jobs in the queue.
    */
-  async computeConvexHull(verts: Float32Array): Promise<{ verts: Float32Array; indices: Uint32Array }> {
-    const { manager, ctxPtr } = this.workers[0];
-    await ctxPtr;
-    return manager.getWorker().computeConvexHull(Comlink.transfer(verts, [verts.buffer]));
+  computeConvexHull(verts: Float32Array): Promise<{ verts: Float32Array; indices: Uint32Array }> {
+    return this.withFirst(repl => repl.computeConvexHull(Comlink.transfer(verts, [verts.buffer])));
   }
 
   /** The standard geoscript prelude source — for building a composition run's ambient scope. */
-  async getPrelude(kind: string): Promise<string> {
-    const { manager, ctxPtr } = this.workers[0];
-    await ctxPtr;
-    return manager.getWorker().getPrelude(kind);
+  getPrelude(kind: string): Promise<string> {
+    return this.withFirst(repl => repl.getPrelude(kind));
   }
 
   terminate(): void {

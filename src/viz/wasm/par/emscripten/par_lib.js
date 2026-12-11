@@ -22,12 +22,18 @@ addToLibrary({
     _par_note_helper(id, lo, size, thread);
     return true;
   },
-  // What a helper instance calls, for the instantiator to find their (minified) export names.
+  // What a helper instance calls, and the imports it can serve, for the instantiator to find
+  // their (minified) names by identity: a bundler may rename the functions themselves.
   $parHelperExports__deps: [
     '_emscripten_wasm_worker_initialize',
     '__set_thread_state',
     'par_helper_pool',
     'geoscript_par_helper',
+    'emscripten_resize_heap',
+    'emscripten_get_now',
+    'emscripten_date_now',
+    'geoscript_par_wake',
+    'geoscript_par_fault',
   ],
   $parHelperExports__postset: 'Module["parHelperExports"] = parHelperExports;',
   $parHelperExports: () => ({
@@ -35,5 +41,12 @@ addToLibrary({
     thread: ___set_thread_state,
     enter: _geoscript_par_helper,
     pool: _par_helper_pool(0),
+    fault: _geoscript_par_fault,
+    imports: {
+      emscripten_resize_heap: _emscripten_resize_heap,
+      emscripten_get_now: _emscripten_get_now,
+      emscripten_date_now: _emscripten_date_now,
+      geoscript_par_wake: _geoscript_par_wake,
+    },
   }),
 });

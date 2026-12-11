@@ -60,7 +60,7 @@ if (ENVIRONMENT_IS_NODE) {
 
 // --pre-jses are emitted after the Module integration code, so that they can
 // refer to Module (if they choose; they can also define Module)
-// include: /home/casey/dream/src/viz/wasm/manifold-build/source/bindings/wasm/bindings.js
+// include: /home/casey/dream-stackguard/src/viz/wasm/manifold-build/source/bindings/wasm/bindings.js
 // Copyright 2022 The Manifold Authors.
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -769,7 +769,7 @@ Module.setup = function() {
   };
 };
 
-// end include: /home/casey/dream/src/viz/wasm/manifold-build/source/bindings/wasm/bindings.js
+// end include: /home/casey/dream-stackguard/src/viz/wasm/manifold-build/source/bindings/wasm/bindings.js
 var programArgs = [];
 
 var thisProgram = "./this.program";
@@ -1060,7 +1060,7 @@ function initMemory() {
     return;
   }
   {
-    var INITIAL_MEMORY = 33554432;
+    var INITIAL_MEMORY = 16777216;
     /** @suppress {checkTypes} */ wasmMemory = new WebAssembly.Memory({
       "initial": INITIAL_MEMORY / 65536,
       // In theory we should not need to emit the maximum if we want "unlimited"
@@ -1223,7 +1223,7 @@ async function createWasm() {
   function receiveInstance(instance, module) {
     wasmExports = instance.exports;
     wasmExports = applySignatureConversions(wasmExports);
-    registerTLSInit(wasmExports["ta"]);
+    registerTLSInit(wasmExports["ua"]);
     assignWasmExports(wasmExports);
     // We now have the Wasm module loaded up, keep a reference to the compiled module so we can post it to the workers.
     wasmModule = module;
@@ -4654,7 +4654,7 @@ var AsciiToString_cache = {};
 var AsciiToString = ptr => {
   ptr >>>= 0;
   var origPtr = ptr;
-  var useCache = ptr >= 1024 && ptr < 41873;
+  var useCache = ptr >= 1048576 && ptr < 1091025;
   if (useCache) {
     var rtn = AsciiToString_cache[origPtr];
     if (rtn != null) {
@@ -6462,7 +6462,7 @@ var UTF8ToString_cache = {};
   ptr >>>= 0;
   // Only cache full string reads (when maxBytesToRead is omitted).
   // We use `== null` here since its shorter than `=== undefined`
-  var useCache = maxBytesToRead == null && ptr >= 1024 && ptr < 41873;
+  var useCache = maxBytesToRead == null && ptr >= 1048576 && ptr < 1091025;
   if (useCache) {
     var rtn = UTF8ToString_cache[ptr];
     if (rtn != null) {
@@ -6744,7 +6744,7 @@ function __emscripten_init_main_thread_js(tb) {
   // Pass the thread address to the native code where they are stored in wasm
   // globals which act as a form of TLS. Global constructors trying
   // to access this value will read the wrong value, but that is UB anyway.
-  __emscripten_thread_init(tb, /*is_main=*/ !ENVIRONMENT_IS_WORKER, /*is_runtime=*/ 1, can_block, /*default_stacksize=*/ 31457280, /*start_profiling=*/ false);
+  __emscripten_thread_init(tb, /*is_main=*/ !ENVIRONMENT_IS_WORKER, /*is_runtime=*/ 1, can_block, /*default_stacksize=*/ 1048576, /*start_profiling=*/ false);
   PThread.threadInitTLS();
 }
 
@@ -7293,11 +7293,20 @@ function _fd_write(fd, iov, iovcnt, pnum) {
   }
 }
 
+var _geoscript_par_wake = () => Module["parHost"]?.wake();
+
 var parHelperExports = () => (({
   init: __emscripten_wasm_worker_initialize,
   thread: ___set_thread_state,
   enter: _geoscript_par_helper,
-  pool: _par_helper_pool(0)
+  pool: _par_helper_pool(0),
+  fault: _geoscript_par_fault,
+  imports: {
+    emscripten_resize_heap: _emscripten_resize_heap,
+    emscripten_get_now: _emscripten_get_now,
+    emscripten_date_now: _emscripten_date_now,
+    geoscript_par_wake: _geoscript_par_wake
+  }
 }));
 
 var _geoscript_par_begin = region => {
@@ -7313,8 +7322,6 @@ var _geoscript_par_end = () => {
   if ((growMemViews(), HEAP8).buffer != wasmMemory.buffer) updateMemoryViews();
   return trapped;
 };
-
-var _geoscript_par_wake = () => Module["parHost"]?.wake();
 
 function _random_get(buffer, size) {
   buffer >>>= 0;
@@ -7565,54 +7572,55 @@ Module["removeFunction"] = removeFunction;
 var proxiedFunctionTable = [ exitOnMainThread, _proc_exit, ___syscall_getcwd, _environ_get, _environ_sizes_get, _fd_close, _fd_seek, _fd_write ];
 
 // Imports from the Wasm binary.
-var _par_note_helper, _par_helper_pool, _geoscript_par_helper, ___getTypeName, __embind_initialize_bindings, _pthread_self, __ZdlPvm, __Znwm, _malloc, _free, __Znam, __ZdaPv, __ZdlPv, _emscripten_builtin_free, __emscripten_tls_init, __emscripten_thread_init, ___set_thread_state, __emscripten_thread_crashed, _emscripten_builtin_malloc, __emscripten_run_js_on_main_thread_done, __emscripten_run_js_on_main_thread, __emscripten_thread_free_data, __emscripten_thread_exit, _strndup, __emscripten_check_mailbox, __ZdaPvm, __ZnamSt11align_val_t, __ZnwmSt11align_val_t, ___libc_calloc, ___libc_free, ___libc_malloc, ___libc_realloc, _emscripten_builtin_calloc, _emscripten_builtin_realloc, _free_aligned_sized, _free_sized, _malloc_size, _malloc_usable_size, _reallocf, ___trap, _emscripten_stack_set_limits, __emscripten_stack_restore, __emscripten_stack_alloc, _emscripten_stack_get_current, __emscripten_wasm_worker_initialize, __indirect_function_table, wasmTable;
+var _par_note_helper, _par_helper_pool, _geoscript_par_fault, _geoscript_par_helper, ___getTypeName, __embind_initialize_bindings, _pthread_self, __ZdlPvm, __Znwm, _malloc, _free, __Znam, __ZdaPv, __ZdlPv, _emscripten_builtin_free, __emscripten_tls_init, __emscripten_thread_init, ___set_thread_state, __emscripten_thread_crashed, _emscripten_builtin_malloc, __emscripten_run_js_on_main_thread_done, __emscripten_run_js_on_main_thread, __emscripten_thread_free_data, __emscripten_thread_exit, _strndup, __emscripten_check_mailbox, __ZdaPvm, __ZnamSt11align_val_t, __ZnwmSt11align_val_t, ___libc_calloc, ___libc_free, ___libc_malloc, ___libc_realloc, _emscripten_builtin_calloc, _emscripten_builtin_realloc, _free_aligned_sized, _free_sized, _malloc_size, _malloc_usable_size, _reallocf, ___trap, _emscripten_stack_set_limits, __emscripten_stack_restore, __emscripten_stack_alloc, _emscripten_stack_get_current, __emscripten_wasm_worker_initialize, __indirect_function_table, wasmTable;
 
 function assignWasmExports(wasmExports) {
   _par_note_helper = wasmExports["ea"];
   _par_helper_pool = wasmExports["fa"];
-  _geoscript_par_helper = wasmExports["ha"];
-  ___getTypeName = wasmExports["ia"];
-  __embind_initialize_bindings = wasmExports["ja"];
-  _pthread_self = wasmExports["ka"];
-  __ZdlPvm = Module["__ZdlPvm"] = wasmExports["la"];
-  __Znwm = Module["__Znwm"] = wasmExports["ma"];
-  _malloc = wasmExports["na"];
-  _free = wasmExports["oa"];
-  __Znam = Module["__Znam"] = wasmExports["pa"];
-  __ZdaPv = Module["__ZdaPv"] = wasmExports["qa"];
-  __ZdlPv = Module["__ZdlPv"] = wasmExports["ra"];
-  _emscripten_builtin_free = Module["_emscripten_builtin_free"] = wasmExports["sa"];
-  __emscripten_tls_init = wasmExports["ta"];
-  __emscripten_thread_init = wasmExports["ua"];
-  ___set_thread_state = wasmExports["va"];
-  __emscripten_thread_crashed = wasmExports["wa"];
-  _emscripten_builtin_malloc = Module["_emscripten_builtin_malloc"] = wasmExports["xa"];
-  __emscripten_run_js_on_main_thread_done = wasmExports["ya"];
-  __emscripten_run_js_on_main_thread = wasmExports["za"];
-  __emscripten_thread_free_data = wasmExports["Aa"];
-  __emscripten_thread_exit = wasmExports["Ba"];
-  _strndup = Module["_strndup"] = wasmExports["Ca"];
-  __emscripten_check_mailbox = wasmExports["Da"];
-  __ZdaPvm = Module["__ZdaPvm"] = wasmExports["Ea"];
-  __ZnamSt11align_val_t = Module["__ZnamSt11align_val_t"] = wasmExports["Fa"];
-  __ZnwmSt11align_val_t = Module["__ZnwmSt11align_val_t"] = wasmExports["Ga"];
-  ___libc_calloc = Module["___libc_calloc"] = wasmExports["Ha"];
-  ___libc_free = Module["___libc_free"] = wasmExports["Ia"];
-  ___libc_malloc = Module["___libc_malloc"] = wasmExports["Ja"];
-  ___libc_realloc = Module["___libc_realloc"] = wasmExports["Ka"];
-  _emscripten_builtin_calloc = Module["_emscripten_builtin_calloc"] = wasmExports["La"];
-  _emscripten_builtin_realloc = Module["_emscripten_builtin_realloc"] = wasmExports["Ma"];
-  _free_aligned_sized = Module["_free_aligned_sized"] = wasmExports["Na"];
-  _free_sized = Module["_free_sized"] = wasmExports["Oa"];
-  _malloc_size = Module["_malloc_size"] = wasmExports["Pa"];
-  _malloc_usable_size = Module["_malloc_usable_size"] = wasmExports["Qa"];
-  _reallocf = Module["_reallocf"] = wasmExports["Ra"];
-  ___trap = wasmExports["Sa"];
-  _emscripten_stack_set_limits = wasmExports["Ta"];
-  __emscripten_stack_restore = wasmExports["Ua"];
-  __emscripten_stack_alloc = wasmExports["Va"];
-  _emscripten_stack_get_current = wasmExports["Wa"];
-  __emscripten_wasm_worker_initialize = wasmExports["Xa"];
+  _geoscript_par_fault = wasmExports["ha"];
+  _geoscript_par_helper = wasmExports["ia"];
+  ___getTypeName = wasmExports["ja"];
+  __embind_initialize_bindings = wasmExports["ka"];
+  _pthread_self = wasmExports["la"];
+  __ZdlPvm = Module["__ZdlPvm"] = wasmExports["ma"];
+  __Znwm = Module["__Znwm"] = wasmExports["na"];
+  _malloc = wasmExports["oa"];
+  _free = wasmExports["pa"];
+  __Znam = Module["__Znam"] = wasmExports["qa"];
+  __ZdaPv = Module["__ZdaPv"] = wasmExports["ra"];
+  __ZdlPv = Module["__ZdlPv"] = wasmExports["sa"];
+  _emscripten_builtin_free = Module["_emscripten_builtin_free"] = wasmExports["ta"];
+  __emscripten_tls_init = wasmExports["ua"];
+  __emscripten_thread_init = wasmExports["va"];
+  ___set_thread_state = wasmExports["wa"];
+  __emscripten_thread_crashed = wasmExports["xa"];
+  _emscripten_builtin_malloc = Module["_emscripten_builtin_malloc"] = wasmExports["ya"];
+  __emscripten_run_js_on_main_thread_done = wasmExports["za"];
+  __emscripten_run_js_on_main_thread = wasmExports["Aa"];
+  __emscripten_thread_free_data = wasmExports["Ba"];
+  __emscripten_thread_exit = wasmExports["Ca"];
+  _strndup = Module["_strndup"] = wasmExports["Da"];
+  __emscripten_check_mailbox = wasmExports["Ea"];
+  __ZdaPvm = Module["__ZdaPvm"] = wasmExports["Fa"];
+  __ZnamSt11align_val_t = Module["__ZnamSt11align_val_t"] = wasmExports["Ga"];
+  __ZnwmSt11align_val_t = Module["__ZnwmSt11align_val_t"] = wasmExports["Ha"];
+  ___libc_calloc = Module["___libc_calloc"] = wasmExports["Ia"];
+  ___libc_free = Module["___libc_free"] = wasmExports["Ja"];
+  ___libc_malloc = Module["___libc_malloc"] = wasmExports["Ka"];
+  ___libc_realloc = Module["___libc_realloc"] = wasmExports["La"];
+  _emscripten_builtin_calloc = Module["_emscripten_builtin_calloc"] = wasmExports["Ma"];
+  _emscripten_builtin_realloc = Module["_emscripten_builtin_realloc"] = wasmExports["Na"];
+  _free_aligned_sized = Module["_free_aligned_sized"] = wasmExports["Oa"];
+  _free_sized = Module["_free_sized"] = wasmExports["Pa"];
+  _malloc_size = Module["_malloc_size"] = wasmExports["Qa"];
+  _malloc_usable_size = Module["_malloc_usable_size"] = wasmExports["Ra"];
+  _reallocf = Module["_reallocf"] = wasmExports["Sa"];
+  ___trap = wasmExports["Ta"];
+  _emscripten_stack_set_limits = wasmExports["Ua"];
+  __emscripten_stack_restore = wasmExports["Va"];
+  __emscripten_stack_alloc = wasmExports["Wa"];
+  _emscripten_stack_get_current = wasmExports["Xa"];
+  __emscripten_wasm_worker_initialize = wasmExports["Ya"];
   __indirect_function_table = wasmTable = wasmExports["ga"];
 }
 
@@ -7689,22 +7697,22 @@ function applySignatureConversions(wasmExports) {
   var makeWrapper_ppp = f => (a0, a1) => f(a0, a1) >>> 0;
   var origExports = wasmExports;
   wasmExports = {};
-  wasmExports["ia"] = makeWrapper_pp(origExports["ia"]);
-  wasmExports["ka"] = makeWrapper_p(origExports["ka"]);
-  wasmExports["na"] = makeWrapper_pp(origExports["na"]);
+  wasmExports["ja"] = makeWrapper_pp(origExports["ja"]);
+  wasmExports["la"] = makeWrapper_p(origExports["la"]);
+  wasmExports["oa"] = makeWrapper_pp(origExports["oa"]);
   wasmExports["realloc"] = makeWrapper_ppp(origExports["realloc"]);
-  wasmExports["ta"] = makeWrapper_p(origExports["ta"]);
-  wasmExports["xa"] = makeWrapper_pp(origExports["xa"]);
-  wasmExports["Ca"] = makeWrapper_ppp(origExports["Ca"]);
-  wasmExports["Ha"] = makeWrapper_ppp(origExports["Ha"]);
-  wasmExports["Ja"] = makeWrapper_pp(origExports["Ja"]);
-  wasmExports["Ka"] = makeWrapper_ppp(origExports["Ka"]);
-  wasmExports["calloc"] = makeWrapper_ppp(origExports["calloc"]);
+  wasmExports["ua"] = makeWrapper_p(origExports["ua"]);
+  wasmExports["ya"] = makeWrapper_pp(origExports["ya"]);
+  wasmExports["Da"] = makeWrapper_ppp(origExports["Da"]);
+  wasmExports["Ia"] = makeWrapper_ppp(origExports["Ia"]);
+  wasmExports["Ka"] = makeWrapper_pp(origExports["Ka"]);
   wasmExports["La"] = makeWrapper_ppp(origExports["La"]);
+  wasmExports["calloc"] = makeWrapper_ppp(origExports["calloc"]);
   wasmExports["Ma"] = makeWrapper_ppp(origExports["Ma"]);
-  wasmExports["Qa"] = makeWrapper_pp(origExports["Qa"]);
-  wasmExports["Va"] = makeWrapper_pp(origExports["Va"]);
-  wasmExports["Wa"] = makeWrapper_p(origExports["Wa"]);
+  wasmExports["Na"] = makeWrapper_ppp(origExports["Na"]);
+  wasmExports["Ra"] = makeWrapper_pp(origExports["Ra"]);
+  wasmExports["Wa"] = makeWrapper_pp(origExports["Wa"]);
+  wasmExports["Xa"] = makeWrapper_p(origExports["Xa"]);
   Object.setPrototypeOf(wasmExports, origExports);
   return wasmExports;
 }

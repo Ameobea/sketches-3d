@@ -1752,6 +1752,21 @@ const CONST_EVAL_CACHE_MAX_ENTRIES: usize = 4096;
 /// hundreds of MB for a big stack).
 const CONST_EVAL_CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
 
+/// The cache stays under a quarter of the address space the rest of the heap hasn't claimed, so
+/// a big run near the 4 GiB wasm32 ceiling isn't the one to OOM. `memory.size` is a high-water
+/// mark, which only errs towards a smaller cache.
+#[cfg(target_arch = "wasm32")]
+fn const_eval_headroom(retained: usize) -> usize {
+  let mem = core::arch::wasm32::memory_size(0) as u64 * 65536;
+  let other = mem.saturating_sub(retained as u64);
+  ((1u64 << 32).saturating_sub(other) / 4) as usize
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn const_eval_headroom(_retained: usize) -> usize {
+  usize::MAX
+}
+
 const RUNTIME_MEMO_MIN_MS: f64 = 1.;
 const RUNTIME_MEMO_MAX_PER_RUN: u32 = 64;
 
@@ -1943,7 +1958,8 @@ impl ConstEvalCache {
     }
     // Making room for a value bigger than the whole cache would evict everything else,
     // including the entries its own key is built from, so it could never be hit anyway.
-    if self.retained_bytes - before > self.max_bytes {
+    let max_bytes = self.max_bytes.min(const_eval_headroom(before));
+    if self.retained_bytes - before > max_bytes {
       self.release(&retained_ids);
       return;
     }
@@ -1966,7 +1982,7 @@ impl ConstEvalCache {
     }
 
     while self.entries.len() > 1
-      && (self.entries.len() > self.max_entries || self.retained_bytes > self.max_bytes)
+      && (self.entries.len() > self.max_entries || self.retained_bytes > max_bytes)
     {
       let Some(victim) = self.victim(Some(key)) else {
         break;

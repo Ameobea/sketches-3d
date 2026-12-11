@@ -5,6 +5,7 @@ import type { RuneGenCtx } from './RuneGenCtx';
 import { WASM_ASSET_URLS } from 'src/viz/wasmComp/wasmAssetURLs';
 
 let RuneGenWorker: Promise<Comlink.Remote<RuneGenCtx>> | null = null;
+let rawWorker: Worker | null = null;
 
 class RuneGenerator {
   public worker: Comlink.Remote<RuneGenCtx>;
@@ -54,7 +55,7 @@ export const getRuneGenerator = async () => {
   if (!RuneGenWorker) {
     RuneGenWorker = (async () => {
       const workerMod = await import('./runeGenWorker.worker.js?worker');
-      const worker = new workerMod.default();
+      const worker = (rawWorker = new workerMod.default());
       const ctx = Comlink.wrap<RuneGenCtx>(worker);
       await ctx.init(WASM_ASSET_URLS.geodesics);
       return ctx;
@@ -62,4 +63,10 @@ export const getRuneGenerator = async () => {
   }
 
   return new RuneGenerator(await RuneGenWorker);
+};
+
+/** Its geodesics instance holds ~70 MB once idle; the next `getRuneGenerator` respawns it. */
+export const releaseRuneGenerator = () => {
+  rawWorker?.terminate();
+  rawWorker = RuneGenWorker = null;
 };

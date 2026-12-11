@@ -5,7 +5,7 @@ import type { GeoscriptWorkerMethods } from 'src/geoscript/geoscriptWorker.worke
 import { WorkerManager } from 'src/geoscript/workerManager';
 import { maxGeoscriptWorkers } from 'src/geoscript/coreTokens';
 import { preloadableAsyncDeps, type PreloadableAsyncDep } from 'src/geoscript/asyncDepBits';
-import type { WorkerRunJob, WorkerRunPayload } from 'src/geoscript/runner/types';
+import type { TextureDetail, WorkerRunJob, WorkerRunPayload } from 'src/geoscript/runner/types';
 import { getGeoscriptWorkerWasmURLs } from 'src/viz/wasmComp/wasmAssetURLs';
 import {
   buildWorkerJob,
@@ -40,6 +40,7 @@ export interface RunInput {
   }[];
   materialOverride: RunGeoscriptOptions['materialOverride'];
   renderMode: boolean;
+  textureDetail: TextureDetail;
   gizmoValues: RunGeoscriptOptions['gizmoValues'];
   textureParams: RunGeoscriptOptions['textureParams'];
   rootModuleName: RunGeoscriptOptions['rootModuleName'];
@@ -152,7 +153,7 @@ export class GeoscriptExecution<T extends RunInput = RunInput> {
     w.ctxPtr =
       w === this.workers[0]
         ? w.repl.init(urls, Object.fromEntries(eagerDeps.map(d => [d, true])))
-        : this.workers[0].repl.getModule().then(module => w.repl.init(urls, undefined, module));
+        : this.workers[0].repl.getModules().then(modules => w.repl.init(urls, undefined, modules));
     w.ctxPtr.catch(() => {});
     return w.ctxPtr;
   }
@@ -314,6 +315,7 @@ export class GeoscriptExecution<T extends RunInput = RunInput> {
         preludeKind: input.preludeKind,
         materialOverride: input.materialOverride,
         renderMode: input.renderMode,
+        textureDetail: input.textureDetail,
         allowRunMaterials: true,
         shareGeometry: true,
         gizmoValues: input.gizmoValues,

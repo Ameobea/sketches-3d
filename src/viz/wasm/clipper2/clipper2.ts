@@ -1,4 +1,5 @@
 import { AsyncOnce } from 'src/viz/util/AsyncOnce';
+import { compileForEmscripten } from 'src/viz/util/emscriptenWasm';
 
 // The wasm URL is configured by the caller via `setClipper2WasmURL` rather
 // than imported with `?url` here, so this module can be safely included in a
@@ -13,10 +14,9 @@ const Clipper2Wasm = new AsyncOnce(async () => {
   if (!WasmURL) {
     throw new Error('clipper2 wasm URL not configured; call setClipper2WasmURL() first');
   }
-  const wasmBinaryP = fetch(WasmURL).then(r => r.arrayBuffer());
+  const wasmP = compileForEmscripten(WasmURL);
   const mod = await import('./clipper2z.js');
-  const wasmBinary = await wasmBinaryP;
-  return mod.default({ wasmBinary, locateFile: (_path: string) => WasmURL! } as any);
+  return mod.default({ ...(await wasmP), locateFile: (_path: string) => WasmURL! } as any);
 });
 
 export const initClipper2 = (): Promise<void> | true => {

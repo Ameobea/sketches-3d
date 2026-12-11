@@ -91,19 +91,27 @@ export const attachHelperDeps = (slot: number, deps: HelperDep[]) => {
  */
 const reap = (slot: number, owner: number) => {
   helpers?.forEach((helper, i) => {
-    if (Atomics.load(whereabouts, i) !== slot + 1) {
+    if (Atomics.compareExchange(whereabouts, i, slot + 1, -1) !== slot + 1) {
       return;
     }
     helper.worker.terminate();
     releaseCores(getCoreTokens(), helper.owner);
+    Atomics.sub(getHelperCtl(), slotBase(slot) + REFS, 1);
     Atomics.store(whereabouts, i, 0);
     helpers![i] = spawnHelper(i);
   });
   releaseCores(getCoreTokens(), owner);
   wakeHelpers(getHelperCtl());
   Atomics.store(getHelperCtl(), slotBase(slot) + JOB, 0);
-  Atomics.store(getHelperCtl(), slotBase(slot) + REFS, 0);
   taken.delete(slot);
+  // Idle helpers cost ~5 MB apiece; the next attach respawns them.
+  if (!taken.size && helpers) {
+    for (const helper of helpers) {
+      helper.worker.terminate();
+      releaseCores(getCoreTokens(), helper.owner);
+    }
+    helpers = null;
+  }
 };
 
 /** For a terminated instance, possibly mid-region: helpers still in it stop claiming. */
@@ -116,8 +124,10 @@ export const releaseHelperSlot = (slot: number, owner: number) => {
     attached.delete(slot);
     if (job) {
       const dep = job & JOB_DEP_MASK;
-      const { memory } = dep ? instance.deps[dep - 1] : instance;
-      Atomics.store(new Int32Array(memory.buffer), job >> 2, 1);
+      const memory = (dep ? instance.deps[dep - 1] : instance)?.memory;
+      if (memory) {
+        Atomics.store(new Int32Array(memory.buffer), job >>> 2, 1);
+      }
     }
     for (const helper of helpers!) {
       helper.worker.postMessage({ detach: slot });

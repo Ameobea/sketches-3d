@@ -294,10 +294,12 @@ pub(crate) fn transfer_corner_attrs(
     })
     .collect();
   let shared = bvh.shared();
-  let _sized = crate::par::sized(corners.len() as f32 * 2.);
-  let hits = par_map(corners.len(), QUERY_GRAIN, |i| {
-    corners[i].map(|p| shared.closest_point(&p).unwrap())
-  });
+  let hits = {
+    let _sized = crate::par::sized(corners.len() as f32 * 2.);
+    par_map(corners.len(), QUERY_GRAIN, |i| {
+      corners[i].map(|p| shared.closest_point(&p).unwrap())
+    })
+  };
   let mut hits = corners.iter().zip(hits);
   for face in out.faces.values() {
     for vk in face.vertices {

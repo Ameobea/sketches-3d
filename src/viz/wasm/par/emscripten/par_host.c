@@ -8,8 +8,9 @@
 #include <stdint.h>
 
 #define MAX_HELPERS 64
-// Unchecked: an overflow corrupts the helper's own thread state.
-#define HELPER_STACK (4 << 20)
+// Manifold bodies peak around 11 KB; the `par` crate keeps a canary at the bottom. Keep well under
+// mimalloc's 4 MiB chunk limit, past which every helper reserves its own arena.
+#define HELPER_STACK (256 << 10)
 
 // Layout read by `kernelHelper.worker.ts`.
 static struct {

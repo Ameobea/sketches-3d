@@ -226,12 +226,13 @@ pub fn bake_ao(
   let sites: Vec<(Vec3, Vec3)> = (keys.iter().zip(&normals))
     .map(|(&k, &n)| (world(out.vertices[k].position), world_n(n)))
     .collect();
-  let _sized = crate::par::sized(sites.len() as f32 * params.samples as f32 * 0.05);
-  let ao: FxHashMap<VertexKey, f32> = (keys.iter().copied())
-    .zip(par_map(sites.len(), AO_GRAIN, |i| {
+  let ao = {
+    let _sized = crate::par::sized(sites.len() as f32 * params.samples as f32 * 0.05);
+    par_map(sites.len(), AO_GRAIN, |i| {
       sampler.ao(i, sites[i].0, sites[i].1)
-    }))
-    .collect();
+    })
+  };
+  let ao: FxHashMap<VertexKey, f32> = keys.iter().copied().zip(ao).collect();
 
   let Some(r) = refine else { return Ok(ao) };
   let mut vals: FxHashMap<VertexKey, [f32; 4]> =

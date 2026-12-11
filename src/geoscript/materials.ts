@@ -7,7 +7,7 @@ import {
   type CustomShaderMatDef,
   type CustomBasicShaderMatDef,
 } from 'src/viz/materials/schema';
-import { loadTexture } from 'src/viz/textureLoading';
+import { loadTexture, releaseTextureSource } from 'src/viz/textureLoading';
 import { Textures } from 'src/geotoy/panels/materialEditor/state.svelte';
 import {
   getProceduralTexture,
@@ -52,12 +52,28 @@ export type { PhysicalMaterialTextureField } from 'src/viz/materials/ui/host';
 
 export const LoadedTextures: Map<TextureID, Promise<THREE.Texture> | THREE.Texture> = new Map();
 
+/** Library textures never change after upload, so only the GPU copy is kept (a decoded 4K
+ *  bitmap is 64 MB). */
+export const loadLibraryTexture = (...args: Parameters<typeof loadTexture>) =>
+  loadTexture(...args).then(tex => {
+    tex.onUpdate = releaseTextureSource;
+    return tex;
+  });
+
+/** A released texture can't be re-uploaded, which flipping its color space would force. */
+const needsSrgbReload = (tex: Promise<THREE.Texture> | THREE.Texture, srgb: boolean) =>
+  srgb &&
+  tex instanceof THREE.Texture &&
+  tex.colorSpace !== THREE.SRGBColorSpace &&
+  !(tex.image as ImageBitmap).width;
+
 /* Separate cache: POM heightmaps use RedFormat + mipmaps-off */
 const LoadedPomHeightTextures: Map<string, Promise<THREE.Texture> | THREE.Texture> = new Map();
 
 const maybeLoadTexture = (
   loader: THREE.ImageBitmapLoader,
-  handle?: string
+  handle: string | undefined,
+  srgb: boolean
 ): Promise<THREE.Texture> | THREE.Texture | undefined => {
   if (handle == null) {
     return undefined;
@@ -67,14 +83,14 @@ const maybeLoadTexture = (
   }
   const id = Number(handle);
   const cached = LoadedTextures.get(id);
-  if (cached) {
+  if (cached && !needsSrgbReload(cached, srgb)) {
     return cached;
   }
   const mapDef = Textures.textures[handle];
   if (!mapDef) {
-    return undefined;
+    return cached;
   }
-  const texP = loadTexture(loader, mapDef.url);
+  const texP = loadLibraryTexture(loader, mapDef.url);
   texP.then(tex => LoadedTextures.set(id, tex));
   LoadedTextures.set(id, texP);
   return texP;
@@ -98,7 +114,7 @@ const maybeLoadPomHeightTexture = (
   if (!mapDef) {
     return undefined;
   }
-  const texP = loadTexture(loader, mapDef.url, {
+  const texP = loadLibraryTexture(loader, mapDef.url, {
     format: THREE.RedFormat,
     magFilter: THREE.LinearFilter,
     minFilter: THREE.LinearFilter,
@@ -125,7 +141,7 @@ const loadUrlTexture = (
   if (cached) {
     return cached;
   }
-  const texP = loadTexture(loader, url, {
+  const texP = loadLibraryTexture(loader, url, {
     magFilter: THREE.LinearFilter,
     minFilter: THREE.LinearMipmapLinearFilter,
   });
@@ -155,7 +171,7 @@ export const buildMaterial = (
     if (h != null && !('stacks' in meta) && isStackHandle(h)) {
       throw new Error(`Texture stacks are not supported for the ${slot} slot`);
     }
-    return 'red' in meta ? maybeLoadPomHeightTexture(loader, h) : maybeLoadTexture(loader, h);
+    return 'red' in meta ? maybeLoadPomHeightTexture(loader, h) : maybeLoadTexture(loader, h, 'srgb' in meta);
   });
 
   const uniformTexUrls = Object.values(def.shaders?.customUniforms ?? {}).flatMap(u =>

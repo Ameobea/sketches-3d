@@ -12,14 +12,14 @@ use nalgebra::{Matrix3, Matrix4};
 use crate::{
   mesh_ops::{
     bake_ao::{bake_ao, AoParams},
-    refine::{refine_field, refine_region_with, Lanes, Refine, Site, Waves},
+    refine::{refine_field, refine_region_with, Refine, Site, Waves},
     split_field::cut_contour,
     surface_chart::PathIndex,
   },
   seq::EagerSeq,
   take_mesh_data,
   tex_vectorize::MIN_TEXELS,
-  vertex_cb::{attr_value, VertexCb, IX_KEY},
+  vertex_cb::{attr_value, lanes_value, VertexCb, IX_KEY},
   ArgRef, ErrorStack, EvalCtx, ManifoldHandle, MeshHandle, MeshShell, Sym, Value, Vec2,
 };
 
@@ -240,13 +240,31 @@ pub(crate) fn set_attr_impl(
       if let Some(r) = &refine {
         let mut by_key: FxHashMap<VertexKey, [f32; 4]> =
           keys.iter().copied().zip(vals.iter().copied()).collect();
-        refine_field(&mut out, &transform, &mut by_key, r, None, |m, p, site| {
-          let n = site.normal(m);
-          let v = cb
-            .invoke_fixed(ctx, &[Value::Vec3(p), Value::Vec3(n)])
-            .map_err(|err| err.wrap("error calling `set_attr` callback"))?;
-          check(v)
-        })?;
+        let wrap_err = |err: ErrorStack| err.wrap("error calling `set_attr` callback");
+        let one = |m: &LinkedMesh<()>, p: Vec3, site: Site| {
+          check(
+            cb.invoke_fixed(ctx, &[Value::Vec3(p), Value::Vec3(site.normal(m))])
+              .map_err(wrap_err)?,
+          )
+        };
+        let wave = |m: &LinkedMesh<()>, probes: &[(Vec3, Site)]| {
+          Some(
+            cb.eval_probes(ctx, m, probes)?
+              .map_err(wrap_err)
+              .and_then(|(n, vals)| {
+                check(lanes_value(n, vals[0]))?;
+                Ok(vals)
+              }),
+          )
+        };
+        refine_field(
+          &mut out,
+          &transform,
+          &mut by_key,
+          r,
+          None,
+          Waves(one, Some(wave)),
+        )?;
         keys = out.vertices.keys().collect();
         vals = keys.iter().map(|k| by_key[k]).collect();
       }
@@ -699,7 +717,7 @@ impl<'a> FieldSrc<'a> {
     let points: Vec<Vec3> = (m.vertices.values())
       .map(|v| self.point(v.position))
       .collect();
-    let dists = bvh.shared().signed_distances(&points);
+    let dists = bvh.shared().signed_distances(&points, true);
     Ok(m.vertices.keys().zip(dists).collect())
   }
 
@@ -745,14 +763,21 @@ impl<'a> FieldSrc<'a> {
     }
   }
 
-  /// `at` for many probes in one vectorized pass, where the source is a callback that allows it.
+  /// `at` for many probes in one pass, where the source is a mesh or a callback that vectorizes.
   pub(crate) fn at_all(
     &self,
     ctx: &EvalCtx,
     m: &LinkedMesh<()>,
     probes: &[(Vec3, Site)],
   ) -> Option<Result<Vec<f32>, ErrorStack>> {
-    let Src::Cb(cb) = &self.src else { return None };
+    let cb = match &self.src {
+      Src::Cb(cb) => cb,
+      Src::Mesh(bvh) => {
+        let pts: Vec<_> = probes.iter().map(|(p, _)| self.point(*p)).collect();
+        return Some(Ok(bvh.shared().signed_distances(&pts, true)));
+      }
+      Src::Path(_) => return None,
+    };
     let pts: Vec<_> = (probes.iter())
       .map(|(p, site)| [self.point(*p), self.normal(site.normal(m))])
       .collect();
@@ -763,9 +788,15 @@ impl<'a> FieldSrc<'a> {
     }))
   }
 
-  fn vectorizes(&self, ctx: &EvalCtx) -> bool {
-    let trial = |cb: &VertexCb| cb.eval_points(ctx, MIN_TEXELS, &[3, 3], |_, _| Vec3::y());
-    matches!(&self.src, Src::Cb(cb) if matches!(trial(cb), Some(Ok(_))))
+  pub(crate) fn batches(&self, ctx: &EvalCtx) -> bool {
+    match &self.src {
+      Src::Mesh(_) => true,
+      Src::Cb(cb) => matches!(
+        cb.eval_points(ctx, MIN_TEXELS, &[3, 3], |_, _| Vec3::y()),
+        Some(Ok(planes)) if planes.len() == 1
+      ),
+      Src::Path(_) => false,
+    }
   }
 
   /// The chart is linear over each face, so a point reads it barycentrically.
@@ -853,11 +884,11 @@ pub(crate) fn cut_by_field<'a>(
     let mut lanes: FxHashMap<VertexKey, [f32; 4]> =
       vals.iter().map(|(k, v)| (*k, [*v, 0., 0., 0.])).collect();
     let one = |m: &LinkedMesh<()>, p: Vec3, site: Site| Ok([src.at(ctx, m, p, &site)?, 0., 0., 0.]);
-    let wave = |m: &LinkedMesh<()>, probes: &[(Vec3, Site)]| -> Result<Vec<Lanes>, ErrorStack> {
-      let vals = src.at_all(ctx, m, probes).unwrap()?;
-      Ok(vals.into_iter().map(|v| [v, 0., 0., 0.]).collect())
+    let wave = |m: &LinkedMesh<()>, probes: &[(Vec3, Site)]| {
+      let vals = src.at_all(ctx, m, probes)?;
+      Some(vals.map(|vals| vals.into_iter().map(|v| [v, 0., 0., 0.]).collect()))
     };
-    let probes = Waves(one, src.vectorizes(ctx).then_some(wave));
+    let probes = Waves(one, src.batches(ctx).then_some(wave));
     let xf = &mesh.transform;
     refine_region_with(&mut out, xf, &mut lanes, r, Some(thr), None, None, probes)?;
     vals = lanes.into_iter().map(|(k, v)| (k, v[0])).collect();

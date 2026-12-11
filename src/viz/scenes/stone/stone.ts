@@ -11,12 +11,12 @@ import { buildCustomShader } from 'src/viz/shaders/customShader';
 import { VolumetricPass } from 'src/viz/shaders/volumetric/volumetric';
 import { LODTerrain } from 'src/viz/terrain/LODTerrain';
 import type { TerrainGenParams } from 'src/viz/terrain/TerrainGenWorker/TerrainGenWorker.worker';
-import { loadNamedTextures } from 'src/viz/textureLoading';
+import { loadNamedTextures, releaseTextureSource } from 'src/viz/textureLoading';
 import { clearPhysicsBinding } from 'src/viz/util/physics';
 import { smoothstepScale } from 'src/viz/util/util';
 import { getTerrainGenWorker } from 'src/viz/workerPool';
 import type { SceneConfig, SceneLocations } from '..';
-import { getRuneGenerator } from './runeGen/runeGen';
+import { getRuneGenerator, releaseRuneGenerator } from './runeGen/runeGen';
 import BeamVertexShader from './shaders/beam.vert?raw';
 import MonolithLightBeamColorShader from './shaders/monolithLightBeam/color.frag?raw';
 import TotemBeamColorShader from './shaders/totemBeam/color.frag?raw';
@@ -186,6 +186,9 @@ export const processLoadedScene = async (
     totemAlbedo: ['https://i.ameo.link/bl9.jpg', { colorSpace: THREE.SRGBColorSpace }],
     totemNormal: 'https://i.ameo.link/bla.jpg',
     totemRoughness: 'https://i.ameo.link/blb.jpg',
+  }).then(texs => {
+    for (const tex of Object.values(texs)) tex.onUpdate = releaseTextureSource;
+    return texs;
   });
 
   const terrainPromise = initTerrain(
@@ -220,6 +223,7 @@ export const processLoadedScene = async (
   );
   getRuneGenerator().then(async runeGen => {
     const mesh = await runeGen.generateMesh(monolithBase, runeMatPromise);
+    releaseRuneGenerator();
     mesh.castShadow = true;
     mesh.receiveShadow = true;
     viz.scene.add(mesh);

@@ -5,6 +5,7 @@ import ManifoldModule, {
   type Mesh,
   type Vec3,
 } from 'manifold-3d';
+import { isWasmTrap } from './wasmTrap';
 import { geoscript_par_begin, geoscript_par_end, geoscript_par_wake, type HelperDep } from './kernelHost';
 
 // The wasm URL is configured by the caller via `setManifoldWasmURL` rather than
@@ -18,11 +19,15 @@ export const setManifoldWasmURL = (url: string) => {
 };
 
 let ManifoldWasm: ManifoldToplevel | null = null;
+let manifoldInit: Promise<ManifoldToplevel> | null = null;
 
-export const initManifoldWasm = async () => {
-  if (ManifoldWasm) {
-    return ManifoldWasm;
-  }
+export const initManifoldWasm = (compiled?: WebAssembly.Module) =>
+  (manifoldInit ??= loadManifoldWasm(compiled).catch(err => {
+    manifoldInit = null;
+    throw err;
+  }));
+
+const loadManifoldWasm = async (compiled?: WebAssembly.Module) => {
   if (!manifoldWasmURL) {
     throw new Error('manifold wasm URL not configured; call setManifoldWasmURL() first');
   }
@@ -40,27 +45,32 @@ export const initManifoldWasm = async () => {
       wake: geoscript_par_wake,
       helpers: navigator.hardwareConcurrency - 1,
     };
+    // Emscripten never settles the module promise if `done` isn't called.
+    let failed!: (err: unknown) => void;
+    const failure = new Promise<never>((_, reject) => (failed = reject));
     const instantiateWasm = (
       wasmImports: WebAssembly.Imports,
       done: (instance: WebAssembly.Instance, module: WebAssembly.Module) => void
     ) => {
-      void WebAssembly.compileStreaming(fetch(manifoldWasmURL!)).then(compiled => {
-        [module, imports, instance] = [
-          compiled,
-          wasmImports,
-          new WebAssembly.Instance(compiled, wasmImports),
-        ];
-        done(instance, module);
-      });
+      (compiled ? Promise.resolve(compiled) : WebAssembly.compileStreaming(fetch(manifoldWasmURL!)))
+        .then(m => {
+          [module, imports, instance] = [m, wasmImports, new WebAssembly.Instance(m, wasmImports)];
+          done(instance, module);
+        })
+        .catch(failed);
       return {};
     };
-    const wasm = await ManifoldModule({ instantiateWasm, parHost } as unknown as Parameters<
-      typeof ManifoldModule
-    >[0]);
+    const wasm = await Promise.race([
+      ManifoldModule({ instantiateWasm, parHost } as unknown as Parameters<typeof ManifoldModule>[0]),
+      failure,
+    ]);
     ManifoldWasm = wasm;
     const entries = (
-      wasm as unknown as { parHelperExports: () => Record<string, unknown> }
+      wasm as unknown as {
+        parHelperExports: () => Record<string, unknown> & { imports: Record<string, unknown> };
+      }
     ).parHelperExports();
+    const glueNames = new Map(Object.entries(entries.imports).map(([name, fn]) => [fn, name]));
     const exportName = (fn: unknown) => Object.entries(instance.exports).find(([, v]) => v === fn)![0];
     const importNames: Record<string, string> = {};
     let memory!: WebAssembly.Memory;
@@ -68,8 +78,8 @@ export const initManifoldWasm = async () => {
       for (const [name, value] of Object.entries(group)) {
         if (value instanceof WebAssembly.Memory) {
           memory = value;
-        } else if (typeof value === 'function') {
-          importNames[`${ns}.${name}`] = value.name.replace(/^_+/, '');
+        } else if (glueNames.has(value)) {
+          importNames[`${ns}.${name}`] = glueNames.get(value)!;
         }
       }
     }
@@ -84,6 +94,7 @@ export const initManifoldWasm = async () => {
         imports: importNames,
       },
     };
+    manifoldParFault = entries.fault as (mode: number) => void;
   }
   ManifoldWasm.setup();
   return ManifoldWasm;
@@ -92,6 +103,8 @@ export const initManifoldWasm = async () => {
 let helperDep: HelperDep | null = null;
 /** What kernel helpers need to run Manifold's parallel loops; null outside a worker. */
 export const getManifoldHelperDep = () => helperDep;
+/** Manifold's own copy of `geoscript_par_fault`. */
+export let manifoldParFault: ((mode: number) => void) | undefined;
 
 enum BooleanOperation {
   Union = 0,
@@ -247,6 +260,8 @@ export const create_manifold = (
     MeshHandles.set(handle, manifold);
     return handle;
   } catch (err) {
+    // An aborted module (e.g. a kernel helper trapped) has to take the worker down with it.
+    if (isWasmTrap(err)) throw err;
     if (err instanceof Error) {
       if (err.name === 'ManifoldError') {
         lastErr = `The mesh passed to an operation requiring manifold input was not manifold.\n\nManifold meshes are closed/watertight, have no edges shared by more than two faces, have consistent triangle winding orders, and have no NaN/infinite vertices.\n\nDetails: ${err.message}`;

@@ -258,9 +258,14 @@ impl Edge {
   }
 }
 
+fn cell_key([x, y, z]: [usize; 3], n: usize) -> usize {
+  x.wrapping_add(y.wrapping_mul(n))
+    .wrapping_add(z.wrapping_mul(n * n))
+}
+
 /// The weld grid cell `coords` is in, then its 26 neighbors if it's near a cell wall.
 fn for_each_cell(([x, y, z], near_wall): ([usize; 3], bool), n: usize, mut f: impl FnMut(usize)) {
-  f(x + y * n + z * n * n);
+  f(cell_key([x, y, z], n));
   if !near_wall {
     return;
   }
@@ -1680,21 +1685,32 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
         get_bucket_coords(verts.slots()[ix].position)
       })
     };
-    let cell = |ix: usize| {
-      let [x, y, z] = coords[ix].0;
-      x + y * n + z * n * n
-    };
-    // Cells as flat runs in vertex-key order, so each starts out as the serial push order.
-    let mut start = vec![0u32; n * n * n + 1];
     let live = || (0..slots).filter(|&ix| verts.slot_key(ix).is_some());
+    // NaN-poisoned bounds or coordinates past 2^22 (which swallow the margin) put keys past n³.
+    let wild = {
+      let mut k: Vec<_> = (live().map(|ix| cell_key(coords[ix].0, n)))
+        .filter(|&k| k >= n * n * n)
+        .collect();
+      k.sort_unstable();
+      k.dedup();
+      k
+    };
+    let cells = n * n * n + wild.len();
+    let dense = |k: usize| match k < n * n * n {
+      true => Some(k),
+      false => wild.binary_search(&k).ok().map(|i| n * n * n + i),
+    };
+    let cell = |ix: usize| dense(cell_key(coords[ix].0, n)).unwrap();
+    // Cells as flat runs in vertex-key order, so each starts out as the serial push order.
+    let mut start = vec![0u32; cells + 1];
     for ix in live() {
       start[cell(ix) + 1] += 1;
     }
-    for b in 0..n * n * n {
+    for b in 0..cells {
       start[b + 1] += start[b];
     }
-    let mut len = vec![0u32; n * n * n];
-    let mut items = vec![VertexKey::null(); start[n * n * n] as usize];
+    let mut len = vec![0u32; cells];
+    let mut items = vec![VertexKey::null(); start[cells] as usize];
     let mut pos = vec![0u32; slots];
     for ix in live() {
       let b = cell(ix);
@@ -1705,12 +1721,16 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
     // Each cell's members by `x`, to find a vertex's twins by window instead of a cell scan.
     let mut by_x: Vec<_> = items
       .iter()
-      .map(|&k| (verts.slots()[k.ix() as usize].position.x, k))
+      .map(|&k| match verts.slots()[k.ix() as usize].position.x {
+        // `total_cmp` would sort a negative NaN first, ahead of every window
+        x if x.is_nan() => (f32::INFINITY, k),
+        x => (x, k),
+      })
       .collect();
     let runs = Shared(by_x.as_mut_ptr());
     {
       let _sized = par::sized(slots as f32 * 0.05);
-      par::par_for(n * n * n, 256, |r| {
+      par::par_for(cells, 256, |r| {
         for b in r {
           let (s, e) = (start[b] as usize, start[b + 1] as usize);
           unsafe { runs.slice(s, e - s) }.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
@@ -1729,7 +1749,8 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
         let p = verts.slots()[ix].position;
         // Wide enough that `x` rounding can't hide a vertex `distance` would accept.
         let w = 2. * max_distance + p.x.abs() * 4. * f32::EPSILON;
-        for_each_cell(coords[ix], n, |b| {
+        for_each_cell(coords[ix], n, |k| {
+          let Some(b) = dense(k) else { return };
           let run = &by_x[start[b] as usize..start[b + 1] as usize];
           let lo = run.partition_point(|&(x, _)| x < p.x - w);
           for &(_, o) in run[lo..].iter().take_while(|&&(x, _)| x <= p.x + w) {
@@ -1754,7 +1775,8 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
       let vtx_key = self.vertices.slot_key(ix).unwrap();
       // The scan swap-removes each hit, moving the cell's last vertex into its place, and
       // re-checks that slot: hits come out in order of current position.
-      for_each_cell(coords[ix], n, |b| {
+      for_each_cell(coords[ix], n, |k| {
+        let Some(b) = dense(k) else { return };
         while let Some(o) = twins[ix]
           .iter()
           .map(|o| o.ix() as usize)
@@ -5509,5 +5531,34 @@ mod tests {
     mesh
       .check_is_manifold::<true>()
       .expect("Capsule with cap_segments=1 should be 2-manifold");
+  }
+
+  #[test]
+  fn weld_survives_wild_coordinates() {
+    let tri = |a: Vec3, b: Vec3, c: Vec3| Triangle { a, b, c };
+    let far = Vec3::new(0., 0., 5e6);
+    let (x, up) = (Vec3::new(10., 0., 0.), Vec3::new(0., 10., 4.));
+    let mut huge =
+      LinkedMesh::<()>::from_triangles([tri(far, far + x, far + up), tri(far, far + up, far - x)]);
+    assert_eq!(huge.merge_vertices_by_distance(1e-4), 2);
+
+    let hub = Vec3::new(0.5, 0.5, 0.5);
+    let fan = (0..4).map(|i| {
+      let a = i as f32;
+      let rim = |a: f32| Vec3::new(0.8, a.cos(), a.sin());
+      tri(hub, rim(a), rim(a + 0.5))
+    });
+    let mut nan = LinkedMesh::<()>::from_triangles(fan.clone());
+    nan
+      .vertices
+      .insert(Vertex::new(Vec3::new(-f32::NAN, 0.5, 0.5)));
+    assert_eq!(nan.merge_vertices_by_distance(1e-4), 3);
+
+    let off = Vec3::new(2000., 0., 0.);
+    let mut poisoned =
+      LinkedMesh::<()>::from_triangles(fan.chain([tri(off, off + Vec3::x(), off + Vec3::y())]));
+    let k = poisoned.vertices.keys().nth(3).unwrap();
+    poisoned.vertices[k].position.x = f32::NAN;
+    poisoned.merge_vertices_by_distance(1e-4);
   }
 }

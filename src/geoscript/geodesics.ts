@@ -1,5 +1,6 @@
 import { AsyncOnce } from 'src/viz/util/AsyncOnce';
 import { buildGeodesicPathBuffers } from './geodesicPathBuffers';
+import { compileForEmscripten } from 'src/viz/util/emscriptenWasm';
 
 let LastError = '';
 
@@ -16,10 +17,9 @@ const GeodesicsModule = new AsyncOnce(async () => {
   if (!geodesicsWasmURL) {
     throw new Error('geodesics wasm URL not configured; call setGeodesicsWasmURL() first');
   }
-  const wasmBinaryP = fetch(geodesicsWasmURL).then(r => r.arrayBuffer());
+  const wasmP = compileForEmscripten(geodesicsWasmURL);
   const mod = await import('src/geodesics/geodesics.js');
-  const wasmBinary = await wasmBinaryP;
-  return mod.Geodesics({ wasmBinary, locateFile: (_path: string) => geodesicsWasmURL! } as any);
+  return mod.Geodesics({ ...(await wasmP), locateFile: (_path: string) => geodesicsWasmURL! } as any);
 });
 
 export const initGeodesics = (): Promise<void> => GeodesicsModule.get().then(() => {});

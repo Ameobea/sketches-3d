@@ -1,6 +1,7 @@
 import type { MeshUvAlign } from 'src/viz/materials/schema';
 import { AsyncOnce } from 'src/viz/util/AsyncOnce';
 import { uvAlignWasmArgs } from 'src/viz/wasm/uv_unwrap/uvAlign';
+import { compileForEmscripten } from 'src/viz/util/emscriptenWasm';
 
 // The wasm URL is configured by the caller via `setUVUnwrapWasmURL` rather than imported with
 // `?url` here, so this module can be included in a `?worker` graph without Vite emitting a
@@ -14,10 +15,9 @@ const UVUnwrapWasm = new AsyncOnce(async () => {
   if (!WasmURL) {
     throw new Error('uv_unwrap wasm URL not configured; call setUVUnwrapWasmURL() first');
   }
-  const wasmBinaryP = fetch(WasmURL).then(r => r.arrayBuffer());
+  const wasmP = compileForEmscripten(WasmURL);
   const mod = await import('src/viz/wasm/uv_unwrap/uv-unwrap.js');
-  const wasmBinary = await wasmBinaryP;
-  return (mod.UVUnwrap as any)({ wasmBinary, locateFile: (_path: string) => WasmURL! });
+  return (mod.UVUnwrap as any)({ ...(await wasmP), locateFile: (_path: string) => WasmURL! });
 });
 
 export const initUVUnwrap = (): Promise<void> => UVUnwrapWasm.get().then(() => {});

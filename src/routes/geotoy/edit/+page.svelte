@@ -11,6 +11,7 @@
   import { SCENE_REGISTRY } from 'src/viz/scenes/sceneRegistry';
   import { LoadOrbitControls } from 'src/viz/preloadCache';
   import { WorkerManager } from 'src/geoscript/workerManager';
+  import { GEOSCRIPT_EAGER_DEPS_META, prespawnGeoscriptWorker } from 'src/geoscript/prespawnWorker';
 
   // pre-load orbit controls because they will be needed later
   LoadOrbitControls.getter = async () => OrbitControls;
@@ -21,12 +22,15 @@
     me: data.me,
     renderMode: false,
     initialComposition: null,
-    // also kick off fetching the worker script + initializing the worker as soon as possible
-    workerManager: browser ? new WorkerManager() : null,
+    workerManager: browser ? (prespawnGeoscriptWorker(''), new WorkerManager()) : null,
   });
 
   const { modulePath: _modulePath, ...geoscriptData } = SCENE_REGISTRY['geoscript'];
   const sceneDef = { ...geoscriptData, sceneLoader: () => processLoadedScene };
 </script>
+
+<svelte:head>
+  <meta name={GEOSCRIPT_EAGER_DEPS_META} content="" />
+</svelte:head>
 
 <Viz sceneName="geoscript" {userData} {sceneDef} />

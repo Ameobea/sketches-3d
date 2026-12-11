@@ -71,6 +71,9 @@ const config = defineConfig({
   },
   worker: {
     format: 'es',
+    // Each split chunk is a serial round trip inside a worker (no modulepreload there): the
+    // geoscript worker's startup and every async-dep load would otherwise wait on one.
+    rolldownOptions: { output: { codeSplitting: false } },
   },
 });
 

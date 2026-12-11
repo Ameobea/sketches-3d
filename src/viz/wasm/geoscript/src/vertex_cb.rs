@@ -16,9 +16,19 @@ use nalgebra::{Vector2, Vector4};
 use smallvec::SmallVec;
 
 use crate::{
-  ast::DestructurePattern, tex_vectorize::param_slot_referenced, Callable, ErrorStack, EvalCtx,
-  Plane, Value, EMPTY_KWARGS,
+  ast::DestructurePattern, mesh_ops::refine::Site, tex_vectorize::param_slot_referenced, Callable,
+  ErrorStack, EvalCtx, Plane, Value, EMPTY_KWARGS,
 };
+
+/// The value a vectorized result's lanes stand for, given its plane count.
+pub fn lanes_value(planes: usize, [x, y, z, w]: [f32; 4]) -> Value {
+  match planes {
+    1 => Value::Float(x),
+    2 => Value::Vec2(Vector2::new(x, y)),
+    3 => Value::Vec3(Vec3::new(x, y, z)),
+    _ => Value::Vec4(Rc::new(Vector4::new(x, y, z, w))),
+  }
+}
 
 pub(crate) const IX_KEY: &str = "ix";
 
@@ -197,7 +207,7 @@ impl<'a> VertexCb<'a> {
       });
       Some(planes.collect())
     };
-    crate::tex_vectorize::try_vectorized_vertex(
+    let planes = crate::tex_vectorize::try_vectorized_vertex(
       ctx,
       self.callable,
       &arities[..plan.n_fixed],
@@ -205,7 +215,52 @@ impl<'a> VertexCb<'a> {
       &bag,
       n,
       pack,
-    )
+    )?;
+    Some(planes.and_then(|planes| {
+      if ctx.tex_vectorize.verify.get() {
+        self.verify_points(ctx, n, arities, &fixed, &planes)?;
+      }
+      Ok(planes)
+    }))
+  }
+
+  /// `GEOSCRIPT_VECTORIZE_VERIFY`: every point's scalar result must match the planes bit-for-bit.
+  fn verify_points(
+    &self,
+    ctx: &EvalCtx,
+    n: usize,
+    arities: &[u8],
+    fixed: impl Fn(usize, usize) -> Vec3,
+    planes: &[Rc<Plane>],
+  ) -> Result<(), ErrorStack> {
+    let same = |a: f32, b: f32| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan();
+    for j in 0..n {
+      let args: SmallVec<[Value; 3]> = (arities.iter().enumerate())
+        .map(|(i, &ar)| {
+          let v = fixed(i, j);
+          match ar {
+            1 => Value::Float(v.x),
+            2 => Value::Vec2(Vector2::new(v.x, v.y)),
+            _ => Value::Vec3(v),
+          }
+        })
+        .collect();
+      let lanes: SmallVec<[f32; 4]> = match self.invoke_fixed(ctx, &args)? {
+        Value::Float(x) => [x].into_iter().collect(),
+        Value::Int(x) => [x as f32].into_iter().collect(),
+        Value::Vec2(v) => v.iter().copied().collect(),
+        Value::Vec3(v) => v.iter().copied().collect(),
+        Value::Vec4(v) => v.iter().copied().collect(),
+        _ => SmallVec::new(),
+      };
+      if lanes.len() != planes.len() || !lanes.iter().zip(planes).all(|(&a, p)| same(a, p[j])) {
+        return Err(ErrorStack::new(format!(
+          "VECTORIZE_VERIFY: vectorized callback at point {j} gave {:?}, scalar {lanes:?}",
+          planes.iter().map(|p| p[j]).collect::<Vec<_>>()
+        )));
+      }
+    }
+    Ok(())
   }
 
   /// `fixed` must hold every fixed param's value; bag attrs are read from `attrs_from` at `key`.
@@ -270,13 +325,7 @@ impl<'a> VertexCb<'a> {
     let fast_vals: Vec<[f32; 4]> = (0..keys.len())
       .map(|i| std::array::from_fn(|c| planes.get(c).map_or(0., |p| p[i])))
       .collect();
-    let [x, y, z, w] = fast_vals[0];
-    lanes(match planes.len() {
-      1 => Value::Float(x),
-      2 => Value::Vec2(Vector2::new(x, y)),
-      3 => Value::Vec3(Vec3::new(x, y, z)),
-      _ => Value::Vec4(Rc::new(Vector4::new(x, y, z, w))),
-    })?;
+    lanes(lanes_value(planes.len(), fast_vals[0]))?;
     let same = |(a, b): (&f32, &f32)| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan();
     if !vals.is_empty()
       && !vals
@@ -290,6 +339,21 @@ impl<'a> VertexCb<'a> {
       ));
     }
     Ok(fast_vals)
+  }
+
+  /// `eval_points` at refinement probes as `(pos, normal)`: per-probe lanes and the plane count.
+  pub fn eval_probes(
+    &self,
+    ctx: &EvalCtx,
+    m: &LinkedMesh<()>,
+    probes: &[(Vec3, Site)],
+  ) -> Option<Result<(usize, Vec<[f32; 4]>), ErrorStack>> {
+    let pts: Vec<[Vec3; 2]> = probes.iter().map(|(p, s)| [*p, s.normal(m)]).collect();
+    let planes = self.eval_points(ctx, pts.len(), &[3, 3], |i, j| pts[j][i])?;
+    Some(planes.map(|planes| {
+      let at = |i| std::array::from_fn(|c| planes.get(c).map_or(0., |p: &Rc<Plane>| p[i]));
+      (planes.len(), (0..pts.len()).map(at).collect())
+    }))
   }
 
   fn try_vectorized(

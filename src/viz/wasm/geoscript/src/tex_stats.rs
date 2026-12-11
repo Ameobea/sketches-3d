@@ -279,6 +279,9 @@ impl TexStats {
     let planes = t.as_planes();
     let planes: Vec<&[f32]> = planes.iter().map(|p| &p[..]).collect();
     let (w, h) = (t.width, t.height);
+    let texels = (w * h) as f32;
+    let _sized =
+      crate::par::sized(planes.len() as f32 * (texels * 0.0005 + texels.min(65536.) * 0.005));
     TexStats {
       channels: crate::par::par_map(planes.len(), 1, |c| ChannelStats::compute(planes[c], w, h)),
     }

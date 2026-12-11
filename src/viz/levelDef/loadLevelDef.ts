@@ -69,7 +69,7 @@ import { loadLevelParticles } from 'src/viz/particles/loadParticles';
 export type { LevelObject, LevelGroup, LevelSceneNode, LevelLight } from './levelSceneTypes';
 import { buildMaterial, stampMaterialMetaUserData } from 'src/viz/materials';
 import { CustomShaderMaterial, setSceneEnvironment } from 'src/viz/shaders/customShader';
-import { generateGradientEnvironment, loadEnvironment } from 'src/viz/textureLoading';
+import { generateGradientEnvironment, loadEnvironment, releaseTextureSource } from 'src/viz/textureLoading';
 import { extractHullInputVertices, type CollisionMeshOverride } from '../collisionShapes';
 import { Entity } from '../sceneRuntime/Entity';
 import { TextureFetchPool } from './texturePool';
@@ -1835,6 +1835,8 @@ export const loadLevelDef = (
   };
 
   loadLevelParticles(viz, levelDef.particles ?? [], quality, loadedTextures, completePromise);
+  // All uploaded on arrival, and every level material is built by now; the editor rebuilds from them.
+  if (!dev) void completePromise.then(() => loadedTextures.forEach(releaseTextureSource));
 
   return {
     objects: objectsPromise,
