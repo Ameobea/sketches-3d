@@ -13,6 +13,28 @@ export const slotBase = (slot: number) => 1 + slot * 3;
 export const JOB = 0;
 export const REFS = 1;
 export const TRAPPED = 2;
+/**
+ * A JOB cell's low bits say whose memory the region is in: 0 the instance itself, n its nth
+ * `deps` entry (a C++ module the interpreter calls into, running regions on the same thread).
+ */
+export const JOB_DEP_MASK = 3;
+
+/** Another module sharing an instance's helper slot; see `emscripten/` in the `par` crate. */
+export interface HelperDep {
+  module: WebAssembly.Module;
+  memory: WebAssembly.Memory;
+  /** Address of the pool of helper thread states (`par_host.c`). */
+  pool: number;
+  /** Export names of the helper entry points, and each import's Emscripten name by `ns.name`. */
+  names: { init: string; thread: string; enter: string; imports: Record<string, string> };
+}
+
+export interface HelperInstance {
+  module: WebAssembly.Module;
+  memory: WebAssembly.Memory;
+  deps: HelperDep[];
+}
+
 /** Word offsets into the region a JOB cell points at. */
 export const REGION_STOP = 0;
 export const REGION_DEMAND = 1;

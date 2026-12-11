@@ -3,7 +3,13 @@ import GeoscriptWorker from 'src/geoscript/geoscriptWorker.worker?worker';
 import { takePrespawnedGeoscriptWorker } from './prespawnWorker';
 import type { GeoscriptWorkerMethods } from './geoscriptWorker.worker';
 import { getCoreTokens, nextCoreOwner } from './coreTokens';
-import { attachHelpers, getHelperCtl, releaseHelperSlot, takeHelperSlot } from './kernelHelpers';
+import {
+  attachHelperDeps,
+  attachHelpers,
+  getHelperCtl,
+  releaseHelperSlot,
+  takeHelperSlot,
+} from './kernelHelpers';
 
 export class WorkerManager {
   private rawWorker: Worker | null = null;
@@ -24,9 +30,15 @@ export class WorkerManager {
     this.coreOwner = nextCoreOwner();
     void this.wrappedWorker.setCoreTokens(getCoreTokens(), this.coreOwner);
     const slot = (this.helperSlot = takeHelperSlot());
-    void this.wrappedWorker.kernelMemory(getHelperCtl(), slot).then(shared => {
-      if (shared && this.helperSlot === slot) {
-        attachHelpers(slot, shared.module, shared.memory);
+    const worker = this.wrappedWorker;
+    void worker.kernelMemory(getHelperCtl(), slot).then(async shared => {
+      if (!shared || this.helperSlot !== slot) {
+        return;
+      }
+      attachHelpers(slot, shared);
+      const deps = await worker.kernelDeps();
+      if (this.helperSlot === slot) {
+        attachHelperDeps(slot, deps);
       }
     });
   }

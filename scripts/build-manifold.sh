@@ -16,7 +16,11 @@ build_root=src/viz/wasm/manifold-build
 source_dir=$build_root/source
 wasm_build=$build_root/wasm
 patches=$(dirname "$script")/manifold-patches
-stamp="$commit $(cat "$script" "$patches"/*.patch | sha256sum | cut -d' ' -f1)"
+# Manifold's parallel loops run on the `par` crate, linked in through a TBB-shaped shim.
+par=$PWD/src/viz/wasm/par
+par_lib=$PWD/src/viz/wasm/target/emscripten/wasm32-unknown-emscripten/release/libpar.a
+stamp="$commit $(cat "$script" "$patches"/*.patch "$par"/Cargo.toml "$par"/src/*.rs "$par"/emscripten/*.* \
+  "$par"/emscripten/*/* | sha256sum | cut -d' ' -f1)"
 
 if [[ ${1:-} == --if-needed && -f $out/build.stamp && $(cat "$out/build.stamp") == "$stamp" ]]; then
   exit 0
@@ -37,19 +41,26 @@ git -C "$source_dir" checkout --detach "$commit"
 trap 'git -C "$source_dir" checkout -- .' EXIT
 for p in "$patches"/*.patch; do git -C "$source_dir" apply "$p"; done
 
+(cd src/viz/wasm && RUSTFLAGS='-C target-feature=+atomics,+bulk-memory,+simd128' cargo rustc -p par \
+  --release --crate-type staticlib --target wasm32-unknown-emscripten -Z build-std=std,panic_abort \
+  --target-dir target/emscripten)
+mkdir -p "$wasm_build"
+emcc -O3 -pthread -c "$par/emscripten/par_host.c" -o "$wasm_build/par_host.o"
+
 # NO_IOSTREAM: manifold.h names std::istream without including it, which emsdk 7's libc++ rejects.
 emcmake cmake -S "$source_dir" -B "$wasm_build" -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release -DMANIFOLD_TEST=OFF -DMANIFOLD_PAR=OFF -DMANIFOLD_NO_IOSTREAM=ON \
+  -DCMAKE_BUILD_TYPE=Release -DMANIFOLD_TEST=OFF -DMANIFOLD_PAR=ON -DTBB_DIR="$par/emscripten/cmake" \
+  -DMANIFOLD_NO_IOSTREAM=ON \
   -DMANIFOLD_JSBIND=ON -DMANIFOLD_CBIND=OFF -DMANIFOLD_PYBIND=OFF \
-  -DCMAKE_CXX_FLAGS='-msimd128 -fwasm-exceptions' \
-  -DCMAKE_EXE_LINKER_FLAGS='-fwasm-exceptions -profiling -sINITIAL_MEMORY=67108864 -sSTACK_SIZE=33554432'
+  -DCMAKE_CXX_FLAGS='-msimd128 -fwasm-exceptions -pthread' \
+  -DCMAKE_EXE_LINKER_FLAGS="-fwasm-exceptions -pthread -sWASM_WORKERS -sMALLOC=mimalloc -profiling -sINITIAL_MEMORY=67108864 -sSTACK_SIZE=33554432 --js-library $par/emscripten/par_lib.js $PWD/$wasm_build/par_host.o $par_lib"
 # ninja tracks only manifold.js, so a missing wasm has to force the link step.
 [[ -f $wasm_build/bindings/wasm/manifold.wasm ]] || rm -f "$wasm_build/bindings/wasm/manifold.js"
 cmake --build "$wasm_build" --target manifoldjs -j"$(nproc)"
 
 mkdir -p "$out"
 wasm-opt "$wasm_build/bindings/wasm/manifold.wasm" -O4 -g --enable-exception-handling \
-  --enable-bulk-memory --enable-simd --enable-nontrapping-float-to-int \
+  --enable-bulk-memory --enable-threads --enable-simd --enable-nontrapping-float-to-int \
   -o "$out/manifold.wasm"
 cp "$wasm_build"/bindings/wasm/manifold.js "$out"/
 cp "$source_dir"/bindings/wasm/manifold-{global,encapsulated}-types.d.ts "$out"/

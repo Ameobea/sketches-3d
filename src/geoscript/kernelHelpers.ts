@@ -1,6 +1,16 @@
 import KernelHelper from 'src/geoscript/kernelHelper.worker?worker';
 import { coreTokenCount, getCoreTokens, nextCoreOwner, releaseCores } from './coreTokens';
-import { HELPER_SLOTS, JOB, REFS, helperCtlLength, slotBase, type HelperCtl } from './kernelHost';
+import {
+  HELPER_SLOTS,
+  JOB,
+  JOB_DEP_MASK,
+  REFS,
+  helperCtlLength,
+  slotBase,
+  type HelperCtl,
+  type HelperDep,
+  type HelperInstance,
+} from './kernelHost';
 
 interface Helper {
   worker: Worker;
@@ -16,7 +26,7 @@ let helpers: Helper[] | null = null;
 let whereabouts: Int32Array<SharedArrayBuffer>;
 let lastSlot = -1;
 const taken = new Set<number>();
-const attached = new Map<number, { module: WebAssembly.Module; memory: WebAssembly.Memory }>();
+const attached = new Map<number, HelperInstance>();
 
 export const getHelperCtl = (): HelperCtl =>
   (ctl ??= new Int32Array(new SharedArrayBuffer(helperCtlLength * 4)));
@@ -39,7 +49,7 @@ const spawnHelper = (index: number): Helper => {
     index,
   });
   for (const [slot, a] of attached) {
-    helper.worker.postMessage({ attach: { slot, ...a } });
+    helper.worker.postMessage({ attach: { slot, instance: a } });
   }
   return helper;
 };
@@ -51,14 +61,25 @@ const spawn = () => {
   return Array.from({ length: count }, (_, i) => spawnHelper(i));
 };
 
-export const attachHelpers = (slot: number, module: WebAssembly.Module, memory: WebAssembly.Memory) => {
-  attached.set(slot, { module, memory });
+export const attachHelpers = (slot: number, instance: HelperInstance) => {
+  attached.set(slot, instance);
   if (!helpers) {
     helpers = spawn();
     return;
   }
   for (const helper of helpers) {
-    helper.worker.postMessage({ attach: { slot, module, memory } });
+    helper.worker.postMessage({ attach: { slot, instance } });
+  }
+};
+
+export const attachHelperDeps = (slot: number, deps: HelperDep[]) => {
+  const instance = attached.get(slot);
+  if (!instance) {
+    return;
+  }
+  instance.deps = deps;
+  for (const helper of helpers!) {
+    helper.worker.postMessage({ deps: { slot, deps } });
   }
 };
 
@@ -87,10 +108,12 @@ const reap = (slot: number, owner: number) => {
 export const releaseHelperSlot = (slot: number, owner: number) => {
   releaseCores(getCoreTokens(), owner);
   const job = Atomics.exchange(getHelperCtl(), slotBase(slot) + JOB, 0);
-  const memory = attached.get(slot)?.memory;
-  if (memory) {
+  const instance = attached.get(slot);
+  if (instance) {
     attached.delete(slot);
     if (job) {
+      const dep = job & JOB_DEP_MASK;
+      const { memory } = dep ? instance.deps[dep - 1] : instance;
       Atomics.store(new Int32Array(memory.buffer), job >> 2, 1);
     }
     for (const helper of helpers!) {

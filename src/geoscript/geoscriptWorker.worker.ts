@@ -2,7 +2,12 @@ import * as Comlink from 'comlink';
 
 import { isWasmTrap } from './wasmTrap';
 
-import { compute_convex_hull_mesh, initManifoldWasm, setManifoldWasmURL } from './manifold';
+import {
+  compute_convex_hull_mesh,
+  getManifoldHelperDep,
+  initManifoldWasm,
+  setManifoldWasmURL,
+} from './manifold';
 import type {
   RenderedMeshPayload,
   RenderedTexturePayload,
@@ -606,7 +611,13 @@ const methods = {
       return null;
     }
     setKernelHost(ctl, slot);
-    return { module: geoscriptModule!, memory };
+    return { module: geoscriptModule!, memory, deps: [] };
+  },
+  /** The C++ modules whose parallel loops share this instance's helper slot. */
+  kernelDeps: async () => {
+    await initManifoldWasm();
+    const manifold = getManifoldHelperDep();
+    return manifold ? [manifold] : [];
   },
   /** Arms a kernel-helper fault for the failure-path tests; see `geoscript_par_fault`. */
   parFault: async (mode: number) => (await wasm.promise).geoscript_par_fault(mode),

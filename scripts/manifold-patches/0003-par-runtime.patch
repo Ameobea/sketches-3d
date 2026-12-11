@@ -1,0 +1,42 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c0de94e8..2e515cfd 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -138,7 +138,6 @@ if(EMSCRIPTEN)
+     add_compile_options(-pthread)
+     # mimalloc is needed for good performance
+     add_link_options(-sMALLOC=mimalloc)
+-    add_link_options(-sPTHREAD_POOL_SIZE=4)
+     # The default stack size apparently causes problem when parallelization is
+     # enabled.
+     add_link_options(-sSTACK_SIZE=30MB)
+diff --git a/bindings/wasm/bindings.cpp b/bindings/wasm/bindings.cpp
+index 06b26670..40285bf9 100644
+--- a/bindings/wasm/bindings.cpp
++++ b/bindings/wasm/bindings.cpp
+@@ -27,23 +27,8 @@
+ #include <atomic>
+ #endif
+ 
+-// https://github.com/oneapi-src/oneTBB/blob/master/WASM_Support.md#limitations
+-void initTBB() {
+-#if (MANIFOLD_PAR == 1)
+-  int num_threads = tbb::this_task_arena::max_concurrency();
+-  std::atomic<int> barrier{num_threads};
+-  tbb::parallel_for(
+-      0, num_threads,
+-      [&barrier](int) {
+-        barrier--;
+-        while (barrier > 0) {
+-          // Send browser thread to event loop
+-          std::this_thread::yield();
+-        }
+-      },
+-      tbb::static_partitioner{});
+-#endif
+-}
++// The helpers behind the tbb shim are attached by the host; nothing to warm up.
++void initTBB() {}
+ 
+ using namespace emscripten;
+ using namespace manifold;

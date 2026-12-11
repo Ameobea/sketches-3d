@@ -38,6 +38,9 @@ const UNSIZED_HELPERS: u32 = 7;
 const HELPER_COST_US: f32 = 100.;
 /// Bounds the stack a thread can pile up by helping from inside a job it's already helping.
 const MAX_HELP_DEPTH: u32 = 12;
+/// C++ callers hold plain mutexes across parallel loops, so a thread waiting on its own job
+/// there must not pick up another job that could take the same lock.
+const ISOLATED_WAITS: bool = cfg!(target_os = "emscripten");
 /// Polls of the event counter before an idle thread blocks.
 const SPINS: u32 = 2000;
 
@@ -56,7 +59,11 @@ static HELPER_PANIC: Mutex<String> = Mutex::new(String::new());
 /// this thread is a helper.
 pub fn note_panic(info: &std::panic::PanicHookInfo) -> bool {
   if IS_HELPER.get() {
-    *HELPER_PANIC.lock().unwrap() = info.to_string();
+    // The first one is the cause; helpers that were waiting on its job panic after it.
+    let mut first = HELPER_PANIC.lock().unwrap();
+    if first.is_empty() {
+      *first = info.to_string();
+    }
   } else if let Some(region) = unsafe { REGION.get().as_ref() } {
     region.stop.store(1, SeqCst);
   }
@@ -208,7 +215,7 @@ impl Region {
         return false;
       }
       HELP_DEPTH.set(depth + 1);
-      let helped = depth < MAX_HELP_DEPTH && self.help();
+      let helped = !ISOLATED_WAITS && depth < MAX_HELP_DEPTH && self.help();
       HELP_DEPTH.set(depth);
       if helped {
         continue;
@@ -262,19 +269,44 @@ impl Region {
 
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 mod host {
-  use wasm_bindgen::prelude::*;
-
   use super::*;
 
-  #[wasm_bindgen(module = "src/geoscript/kernelHost")]
-  extern "C" {
-    /// Offers the region to the helpers; false when none are attached.
-    fn geoscript_par_begin(region: *const u8) -> bool;
-    /// Withdraws the region and blocks until every helper has left it; true if one trapped.
-    fn geoscript_par_end() -> bool;
-    /// Has parked helpers look at the open regions again. Callable from helpers too.
-    fn geoscript_par_wake();
+  #[cfg(not(target_os = "emscripten"))]
+  mod js {
+    use wasm_bindgen::prelude::*;
+
+    #[wasm_bindgen(module = "src/geoscript/kernelHost")]
+    extern "C" {
+      /// Offers the region to the helpers; false when none are attached.
+      pub fn geoscript_par_begin(region: *const u8) -> bool;
+      /// Withdraws the region and blocks until every helper has left it; true if one trapped.
+      pub fn geoscript_par_end() -> bool;
+      /// Has parked helpers look at the open regions again. Callable from helpers too.
+      pub fn geoscript_par_wake();
+    }
   }
+
+  /// The same three, supplied by `emscripten/par_lib.js`.
+  #[cfg(target_os = "emscripten")]
+  mod js {
+    mod raw {
+      extern "C" {
+        pub fn geoscript_par_begin(region: *const u8) -> bool;
+        pub fn geoscript_par_end() -> bool;
+        pub fn geoscript_par_wake();
+      }
+    }
+    pub fn geoscript_par_begin(region: *const u8) -> bool {
+      unsafe { raw::geoscript_par_begin(region) }
+    }
+    pub fn geoscript_par_end() -> bool {
+      unsafe { raw::geoscript_par_end() }
+    }
+    pub fn geoscript_par_wake() {
+      unsafe { raw::geoscript_par_wake() }
+    }
+  }
+  use js::*;
 
   pub fn root(job: &Job) {
     let region = Region::new();
@@ -348,6 +380,37 @@ mod host {
     }
     REGION.set(std::ptr::null());
     region.inside.fetch_sub(1, SeqCst);
+  }
+}
+
+/// For C++ in an Emscripten module this crate is linked into (see `emscripten/par.h`).
+#[cfg(target_os = "emscripten")]
+mod c_abi {
+  use std::ffi::c_void;
+
+  struct Ctx(*mut c_void);
+  unsafe impl Sync for Ctx {}
+
+  #[no_mangle]
+  pub unsafe extern "C" fn geoscript_par_for(
+    n: usize,
+    grain: usize,
+    body: extern "C" fn(*mut c_void, usize, usize),
+    ctx: *mut c_void,
+  ) {
+    let ctx = Ctx(ctx);
+    super::par_for(n, grain, |r| {
+      let ctx = &ctx;
+      body(ctx.0, r.start, r.end)
+    })
+  }
+
+  /// Sizes this thread's next regions; negative clears. Returns the previous value.
+  #[no_mangle]
+  pub extern "C" fn geoscript_par_sized(us: f32) -> f32 {
+    super::WORK_US
+      .replace((us >= 0.).then_some(us))
+      .unwrap_or(-1.)
   }
 }
 

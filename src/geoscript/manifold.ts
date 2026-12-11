@@ -1,4 +1,5 @@
 import ManifoldModule, { type Manifold, type ManifoldToplevel, type Mat4, type Vec3 } from 'manifold-3d';
+import { geoscript_par_begin, geoscript_par_end, geoscript_par_wake, type HelperDep } from './kernelHost';
 
 // The wasm URL is configured by the caller via `setManifoldWasmURL` rather than
 // imported with `?url` here.  Keeping the import out of this module's graph
@@ -20,10 +21,71 @@ export const initManifoldWasm = async () => {
     throw new Error('manifold wasm URL not configured; call setManifoldWasmURL() first');
   }
 
-  ManifoldWasm = await ManifoldModule({ locateFile: () => manifoldWasmURL! });
+  // Kernel helpers only exist for workers; elsewhere Manifold's parallel loops run inline.
+  if (!('WorkerGlobalScope' in globalThis)) {
+    ManifoldWasm = await ManifoldModule({ locateFile: () => manifoldWasmURL! });
+  } else {
+    let instance!: WebAssembly.Instance;
+    let module!: WebAssembly.Module;
+    let imports!: WebAssembly.Imports;
+    const parHost = {
+      begin: (region: number) => geoscript_par_begin(region | 1),
+      end: geoscript_par_end,
+      wake: geoscript_par_wake,
+      helpers: navigator.hardwareConcurrency - 1,
+    };
+    const instantiateWasm = (
+      wasmImports: WebAssembly.Imports,
+      done: (instance: WebAssembly.Instance, module: WebAssembly.Module) => void
+    ) => {
+      void WebAssembly.compileStreaming(fetch(manifoldWasmURL!)).then(compiled => {
+        [module, imports, instance] = [
+          compiled,
+          wasmImports,
+          new WebAssembly.Instance(compiled, wasmImports),
+        ];
+        done(instance, module);
+      });
+      return {};
+    };
+    const wasm = await ManifoldModule({ instantiateWasm, parHost } as unknown as Parameters<
+      typeof ManifoldModule
+    >[0]);
+    ManifoldWasm = wasm;
+    const entries = (
+      wasm as unknown as { parHelperExports: () => Record<string, unknown> }
+    ).parHelperExports();
+    const exportName = (fn: unknown) => Object.entries(instance.exports).find(([, v]) => v === fn)![0];
+    const importNames: Record<string, string> = {};
+    let memory!: WebAssembly.Memory;
+    for (const [ns, group] of Object.entries(imports)) {
+      for (const [name, value] of Object.entries(group)) {
+        if (value instanceof WebAssembly.Memory) {
+          memory = value;
+        } else if (typeof value === 'function') {
+          importNames[`${ns}.${name}`] = value.name.replace(/^_+/, '');
+        }
+      }
+    }
+    helperDep = {
+      module,
+      memory,
+      pool: entries.pool as number,
+      names: {
+        init: exportName(entries.init),
+        thread: exportName(entries.thread),
+        enter: exportName(entries.enter),
+        imports: importNames,
+      },
+    };
+  }
   ManifoldWasm.setup();
   return ManifoldWasm;
 };
+
+let helperDep: HelperDep | null = null;
+/** What kernel helpers need to run Manifold's parallel loops; null outside a worker. */
+export const getManifoldHelperDep = () => helperDep;
 
 enum BooleanOperation {
   Union = 0,
