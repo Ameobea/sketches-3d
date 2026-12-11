@@ -1,0 +1,36 @@
+diff --git a/bindings/wasm/bindings.cpp b/bindings/wasm/bindings.cpp
+index 06b26670..432b2838 100644
+--- a/bindings/wasm/bindings.cpp
++++ b/bindings/wasm/bindings.cpp
+@@ -178,6 +178,7 @@ EMSCRIPTEN_BINDINGS(whatever) {
+       .function("_Warp", &man_js::Warp)
+       .function("_WarpBatch", &man_js::WarpBatch)
+       .function("_SetProperties", &man_js::SetProperties)
++      .function("remapProperties", &man_js::RemapProperties)
+       .function("transform", &man_js::Transform)
+       .function("_Translate", &Manifold::Translate)
+       .function("_Rotate", &Manifold::Rotate)
+diff --git a/bindings/wasm/helpers.cpp b/bindings/wasm/helpers.cpp
+index 468f231a..2b132646 100644
+--- a/bindings/wasm/helpers.cpp
++++ b/bindings/wasm/helpers.cpp
+@@ -239,6 +239,19 @@ Manifold SetProperties(Manifold& manifold, int numProp, uintptr_t funcPtr) {
+   return manifold.SetProperties(numProp, f);
+ }
+ 
++// Re-lays property lanes without a JS callback: new lane k takes old lane
++// laneMap[k], or fill[k] where laneMap[k] < 0.
++Manifold RemapProperties(Manifold& manifold, const val& laneMap,
++                         const val& fill) {
++  const std::vector<int> map = convertJSArrayToNumberVector<int>(laneMap);
++  const std::vector<double> fills = convertJSArrayToNumberVector<double>(fill);
++  return manifold.SetProperties(
++      map.size(), [map, fills](double* newProp, vec3, const double* oldProp) {
++        for (size_t k = 0; k < map.size(); ++k)
++          newProp[k] = map[k] < 0 ? fills[k] : oldProp[map[k]];
++      });
++}
++
+ Manifold LevelSet(uintptr_t funcPtr, Box bounds, double edgeLength,
+                   double level, double tolerance) {
+   double (*f)(const vec3&) = reinterpret_cast<double (*)(const vec3&)>(funcPtr);
