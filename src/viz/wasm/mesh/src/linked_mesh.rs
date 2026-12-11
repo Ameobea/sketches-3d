@@ -1,4 +1,9 @@
-use std::{f32::consts::PI, fmt::Debug, hash::Hash};
+use std::{
+  f32::consts::PI,
+  fmt::Debug,
+  hash::Hash,
+  sync::atomic::{AtomicU32, Ordering::Relaxed},
+};
 
 use arrayvec::ArrayVec;
 use bitvec::{bitarr, slice::BitSlice};
@@ -15,11 +20,33 @@ use crate::models::{
 };
 use crate::{
   arena::{Arena, Key, SideMap},
-  arena_key, OwnedIndexedMesh, OwnedIndexedMeshBuilder, OwnedMesh, Triangle,
+  arena_key, ExportedAttr, OwnedIndexedMesh, OwnedIndexedMeshBuilder, OwnedMesh, Triangle,
 };
 
 pub type Vec3 = Vector3<f32>;
 pub type Mat4 = Matrix4<f32>;
+
+// Single-threaded µs per item, for `par::sized`.
+const EDGE_SHARPNESS_US: f32 = 0.03;
+const FACE_SHADING_US: f32 = 0.03;
+const FAN_WALK_US: f32 = 0.25;
+const FAN_GRAIN: usize = 1024;
+const EXPORT_US: f32 = 0.01;
+
+/// Disjoint-index writes from a parallel body.
+struct Shared<T>(*mut T);
+unsafe impl<T: Send> Sync for Shared<T> {}
+
+impl<T> Shared<T> {
+  unsafe fn write(&self, i: usize, v: T) {
+    unsafe { self.0.add(i).write(v) }
+  }
+
+  #[allow(clippy::mut_from_ref)]
+  unsafe fn slice(&self, start: usize, len: usize) -> &mut [T] {
+    unsafe { std::slice::from_raw_parts_mut(self.0.add(start), len) }
+  }
+}
 
 arena_key! {
   pub struct VertexKey;
@@ -231,6 +258,34 @@ impl Edge {
   }
 }
 
+/// The weld grid cell `coords` is in, then its 26 neighbors if it's near a cell wall.
+fn for_each_cell(([x, y, z], near_wall): ([usize; 3], bool), n: usize, mut f: impl FnMut(usize)) {
+  f(x + y * n + z * n * n);
+  if !near_wall {
+    return;
+  }
+  let n = n as isize;
+  for dx in -1isize..=1 {
+    let x = x as isize + dx;
+    if x < 0 || x >= n {
+      continue;
+    }
+    for dy in -1isize..=1 {
+      let y = y as isize + dy;
+      if y < 0 || y >= n {
+        continue;
+      }
+      for dz in -1isize..=1 {
+        let z = z as isize + dz;
+        if (dx == 0 && dy == 0 && dz == 0) || z < 0 || z >= n {
+          continue;
+        }
+        f((x + y * n + z * n * n) as usize);
+      }
+    }
+  }
+}
+
 fn distance(p0: Vec3, p1: Vec3) -> f32 {
   (p0 - p1).magnitude()
 }
@@ -296,7 +351,7 @@ fn batch_acos(cos0: &[f32; 4], cos1: &[f32; 4]) -> ([f32; 4], [f32; 4]) {
 #[derive(Default)]
 struct AcosBatch {
   n: usize,
-  key: [FaceKey; 4],
+  ix: [usize; 4],
   normal: [Vec3; 4],
   cos0: [f32; 4],
   cos1: [f32; 4],
@@ -304,9 +359,9 @@ struct AcosBatch {
 
 impl AcosBatch {
   #[inline]
-  fn push(&mut self, key: FaceKey, normal: Vec3, cos0: f32, cos1: f32, data: &mut [FaceShading]) {
+  fn push(&mut self, ix: usize, normal: Vec3, cos0: f32, cos1: f32, data: &mut [FaceShading]) {
     let n = self.n;
-    self.key[n] = key;
+    self.ix[n] = ix;
     self.normal[n] = normal;
     self.cos0[n] = cos0;
     self.cos1[n] = cos1;
@@ -321,7 +376,7 @@ impl AcosBatch {
     let (a0s, a1s) = batch_acos(&self.cos0, &self.cos1);
     for i in 0..self.n {
       let a2 = (PI - a0s[i] - a1s[i]).max(0.);
-      data[self.key[i].ix() as usize] = FaceShading {
+      data[self.ix[i]] = FaceShading {
         normal: self.normal[i],
         angles: [a0s[i], a1s[i], a2],
       };
@@ -365,6 +420,24 @@ pub struct LinkedMesh<FaceData = ()> {
 pub mod mesh_flags {
   /// Skip `merge_vertices_by_distance` at render finalize.
   pub const NO_WELD: u32 = 1 << 0;
+}
+
+impl<FaceData: Clone + Send + Sync> LinkedMesh<FaceData> {
+  /// `clone`, copying the topology arenas in parallel.
+  pub fn par_clone(&self) -> Self {
+    LinkedMesh {
+      vertices: self.vertices.par_clone(0.01),
+      faces: self.faces.par_clone(0.005),
+      edges: self.edges.par_clone(0.01),
+      transform: self.transform,
+      shading_normals: self.shading_normals.clone(),
+      displacement_normals: self.displacement_normals.clone(),
+      edge_displacement_normals: self.edge_displacement_normals.clone(),
+      vertex_channels: self.vertex_channels.clone(),
+      edge_channels: self.edge_channels.clone(),
+      flags: self.flags,
+    }
+  }
 }
 
 impl<FaceData> LinkedMesh<FaceData> {
@@ -1137,38 +1210,130 @@ fn outward_tri(verts: &[Vec3], a: usize, b: usize, c: usize) -> [u32; 3] {
   }
 }
 
-/// Number of distinct undirected edges in a triangle index buffer, via a CSR bucketing of each
-/// edge under its lower vertex index.
-fn count_unique_edges(indices: &[u32], vtx_count: usize) -> usize {
-  let tris = indices.as_chunks::<3>().0;
-  let mut ends = vec![0u32; vtx_count];
-  for &[a, b, c] in tris {
-    for (u, v) in [(a, b), (b, c), (c, a)] {
-      ends[u.min(v) as usize] += 1;
+/// Shared-write handle for parallel fills whose writes are disjoint by construction.
+struct Slots<T>(*mut T);
+impl<T> Clone for Slots<T> {
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+impl<T> Copy for Slots<T> {}
+unsafe impl<T> Send for Slots<T> {}
+unsafe impl<T> Sync for Slots<T> {}
+
+#[inline(always)]
+fn tri_edges(&[a, b, c]: &[u32; 3]) -> [[u32; 2]; 3] {
+  [[a, b], [b, c], [c, a]].map(|[u, v]| [u.min(v), u.max(v)])
+}
+
+/// Topology of a triangle index buffer exactly as inserting its faces in order through `add_face`
+/// would build it: edges numbered by first use, each edge's faces and each vertex's edges in
+/// insertion order.
+struct Topology {
+  /// Edge leaving each corner.
+  edge_of: Vec<u32>,
+  /// Per edge: sorted endpoints.
+  ends: Vec<[u32; 2]>,
+  /// Per edge: its range of `corners`, whose low 32 bits are corner indices.
+  at: Vec<std::ops::Range<u32>>,
+  corners: Vec<u64>,
+  /// Per vertex: its range of `vtx_edges`.
+  vtx_start: Vec<u32>,
+  vtx_edges: Vec<u32>,
+}
+
+impl Topology {
+  fn new(tris: &[[u32; 3]], vtx_count: usize) -> Self {
+    let nc = tris.len() * 3;
+    let _sized = par::sized(nc as f32 * 0.005);
+    // corners bucketed by lower endpoint as `hi << 32 | corner`
+    let mut start = vec![0u32; vtx_count + 1];
+    for t in tris {
+      for [lo, _] in tri_edges(t) {
+        start[lo as usize + 1] += 1;
+      }
+    }
+    for v in 0..vtx_count {
+      start[v + 1] += start[v];
+    }
+    let mut corners = vec![0u64; nc];
+    let mut cursor = start[..vtx_count].to_vec();
+    for (f, t) in tris.iter().enumerate() {
+      for (k, [lo, hi]) in tri_edges(t).into_iter().enumerate() {
+        let at = &mut cursor[lo as usize];
+        corners[*at as usize] = (hi as u64) << 32 | (f * 3 + k) as u64;
+        *at += 1;
+      }
+    }
+    drop(cursor);
+    // Once buckets are sorted each edge is a run of equal `hi`, headed by its first corner:
+    // `rep[c]` is that corner, and only for it `span[c]` is the run's place in `corners`.
+    let mut rep = vec![0u32; nc];
+    let mut span: Vec<std::mem::MaybeUninit<std::ops::Range<u32>>> = Vec::with_capacity(nc);
+    unsafe { span.set_len(nc) };
+    let (keys, reps, spans) = (
+      Slots(corners.as_mut_ptr()),
+      Slots(rep.as_mut_ptr()),
+      Slots(span.as_mut_ptr()),
+    );
+    par::par_for(vtx_count, 4096, |r| {
+      let (keys, reps, spans) = (keys, reps, spans);
+      for v in r {
+        let (s, e) = (start[v] as usize, start[v + 1] as usize);
+        let bucket = unsafe { std::slice::from_raw_parts_mut(keys.0.add(s), e - s) };
+        bucket.sort_unstable();
+        let mut at = s as u32;
+        for g in bucket.chunk_by(|a, b| a >> 32 == b >> 32) {
+          let head = g[0] as u32;
+          for &k in g {
+            unsafe { *reps.0.add(k as u32 as usize) = head };
+          }
+          unsafe { (*spans.0.add(head as usize)).write(at..at + g.len() as u32) };
+          at += g.len() as u32;
+        }
+      }
+    });
+    let mut edge_of = vec![0u32; nc];
+    let mut ends = Vec::with_capacity(nc / 2 + 1);
+    let mut at = Vec::with_capacity(nc / 2 + 1);
+    let mut vtx_start = vec![0u32; vtx_count + 1];
+    for (f, t) in tris.iter().enumerate() {
+      for (k, e) in tri_edges(t).into_iter().enumerate() {
+        let c = f * 3 + k;
+        let r = rep[c] as usize;
+        edge_of[c] = if r == c {
+          vtx_start[e[0] as usize + 1] += 1;
+          vtx_start[e[1] as usize + 1] += 1;
+          ends.push(e);
+          at.push(unsafe { span[c].assume_init_read() });
+          ends.len() as u32 - 1
+        } else {
+          edge_of[r]
+        };
+      }
+    }
+    drop((rep, span));
+    for v in 0..vtx_count {
+      vtx_start[v + 1] += vtx_start[v];
+    }
+    let mut vtx_edges = vec![0u32; vtx_start[vtx_count] as usize];
+    let mut cursor = vtx_start[..vtx_count].to_vec();
+    for (e, &[lo, hi]) in ends.iter().enumerate() {
+      for v in [lo, hi] {
+        let at = &mut cursor[v as usize];
+        vtx_edges[*at as usize] = e as u32;
+        *at += 1;
+      }
+    }
+    Topology {
+      edge_of,
+      ends,
+      at,
+      corners,
+      vtx_start,
+      vtx_edges,
     }
   }
-  let mut acc = 0;
-  for e in &mut ends {
-    acc += *e;
-    *e = acc - *e;
-  }
-  let mut hi = vec![0u32; tris.len() * 3];
-  for &[a, b, c] in tris {
-    for (u, v) in [(a, b), (b, c), (c, a)] {
-      let cursor = &mut ends[u.min(v) as usize];
-      hi[*cursor as usize] = u.max(v);
-      *cursor += 1;
-    }
-  }
-  let mut count = 0;
-  let mut start = 0;
-  for &end in &ends {
-    let bucket = &mut hi[start..end as usize];
-    bucket.sort_unstable();
-    count += bucket.chunk_by(|a, b| a == b).count();
-    start = end as usize;
-  }
-  count
 }
 
 impl<FaceData: Default> LinkedMesh<FaceData> {
@@ -1212,17 +1377,63 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
       );
     }
 
-    let edge_count = count_unique_edges(indices, vertices.len());
-    let vertices: Arena<VertexKey, Vertex> =
-      Arena::from_vec(vertices.iter().map(|&pos| Vertex::new(pos)).collect());
+    let tris = indices.as_chunks::<3>().0;
+    let topo = Topology::new(tris, vertices.len());
+    let _sized = par::sized((vertices.len() + topo.ends.len()) as f32 * 0.01);
+    // Spilling SmallVecs allocate, which takes the global allocator lock: reserve serially, fill in
+    // parallel.
+    let v_edges =
+      |v: usize| &topo.vtx_edges[topo.vtx_start[v] as usize..topo.vtx_start[v + 1] as usize];
+    let mut vertices: Vec<Vertex> = (vertices.iter().enumerate())
+      .map(|(v, &position)| Vertex {
+        position,
+        edges: SmallVec::with_capacity(v_edges(v).len()),
+      })
+      .collect();
+    par::par_chunks_mut(&mut vertices, 4096, |c, chunk| {
+      for (v, vtx) in (c * 4096..).zip(chunk) {
+        vtx
+          .edges
+          .extend(v_edges(v).iter().map(|&e| EdgeKey::dense(e)));
+      }
+    });
+    let e_faces = |e: usize| {
+      topo.corners[topo.at[e].start as usize..topo.at[e].end as usize]
+        .iter()
+        .map(|&k| FaceKey::dense(k as u32 / 3))
+    };
+    let mut edges = par::par_map(topo.ends.len(), 4096, |e| Edge {
+      vertices: topo.ends[e].map(VertexKey::dense),
+      faces: if topo.at[e].len() <= 2 {
+        e_faces(e).collect()
+      } else {
+        SmallVec::new()
+      },
+      sharp: false,
+    });
+    for (e, edge) in edges.iter_mut().enumerate() {
+      if topo.at[e].len() > 2 {
+        edge.faces.extend(e_faces(e));
+      }
+    }
+    let faces = Arena::from_vec(
+      (tris.iter().zip(topo.edge_of.as_chunks::<3>().0))
+        .map(|(t, e)| Face {
+          vertices: t.map(VertexKey::dense),
+          edges: e.map(EdgeKey::dense),
+          data: Default::default(),
+        })
+        .collect(),
+    );
+    let (vertices, edges) = (Arena::from_vec(vertices), Arena::from_vec(edges));
     let shading_normals = normals
       .map(|normals| SideMap::from_dense(normals.to_vec()))
       .unwrap_or_default();
 
-    let mut mesh = Self {
+    Self {
       vertices,
-      faces: Arena::new(),
-      edges: Arena::with_capacity(edge_count),
+      faces,
+      edges,
       transform,
       shading_normals,
       displacement_normals: SideMap::new(),
@@ -1230,29 +1441,7 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
       vertex_channels: FxHashMap::default(),
       edge_channels: FxHashMap::default(),
       flags: 0,
-    };
-
-    mesh.faces =
-      Arena::from_iter_with_key(indices.as_chunks::<3>().0, |ixs: &[u32; 3], face_key| {
-        let vertices = ixs.map(VertexKey::dense);
-
-        let edges = [(0, 1), (1, 2), (2, 0)];
-        let face = Face {
-          vertices,
-          edges: edges.map(|(a, b)| {
-            let edge_key = mesh.get_or_create_edge([vertices[a], vertices[b]]);
-
-            let edge = unsafe { mesh.edges.get_unchecked_mut(edge_key) };
-            edge.faces.push(face_key);
-            edge_key
-          }),
-          data: Default::default(),
-        };
-
-        face
-      });
-
-    mesh
+    }
   }
 
   pub fn from_triangles(triangles: impl IntoIterator<Item = Triangle>) -> Self {
@@ -1406,15 +1595,16 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
   }
 
   /// Whether two vertices agree on every passive channel (uv, tangent, etc.)
-  fn vertex_channels_match(&self, a: VertexKey, b: VertexKey) -> bool {
-    self
-      .vertex_channels
-      .values()
-      .all(|ch| match (ch.get(a), ch.get(b)) {
-        (Some(x), Some(y)) => x.iter().zip(&y).all(|(p, q)| (p - q).abs() < 1e-6),
-        (None, None) => true,
-        _ => false,
-      })
+  fn channels_match(
+    channels: &FxHashMap<String, Channel<VertexKey>>,
+    a: VertexKey,
+    b: VertexKey,
+  ) -> bool {
+    channels.values().all(|ch| match (ch.get(a), ch.get(b)) {
+      (Some(x), Some(y)) => x.iter().zip(&y).all(|(p, q)| (p - q).abs() < 1e-6),
+      (None, None) => true,
+      _ => false,
+    })
   }
 
   // TODO: The spatial bucketing used here could maybe be replaced with the `rstar` crate
@@ -1424,12 +1614,9 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
     max_distance: f32,
     mut cb: impl FnMut(FaceKey, FaceData),
   ) -> usize {
-    // Spatial hashing. Raising `buckets_per_dim` would speed up clustered meshes (the per-bucket
-    // scan is O(k^2) in occupancy) but changes which near-coincident verts greedily weld, altering
-    // the merge result — a faster grouping-stable merge needs a union-find rewrite.
+    // Which near-coincident verts greedily weld depends on this grid (and on each cell's scan
+    // order), so it stays as is; a grouping-stable merge needs a union-find rewrite.
     let buckets_per_dim = 32usize;
-    let mut buckets: FxHashMap<usize, Vec<_>> = FxHashMap::default();
-
     let (mut mins, mut maxs) = self.vertices.values().fold(
       (
         Vec3::new(f32::MAX, f32::MAX, f32::MAX),
@@ -1445,10 +1632,6 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
     let x_range = maxs.x - mins.x;
     let y_range = maxs.y - mins.y;
     let z_range = maxs.z - mins.z;
-
-    let get_bucket_ix = |x_ix: usize, y_ix: usize, z_ix: usize| -> usize {
-      x_ix + y_ix * buckets_per_dim + z_ix * buckets_per_dim * buckets_per_dim
-    };
 
     let get_bucket_coords = |pos: Vec3| -> ([usize; 3], bool) {
       let x_ix = ((pos.x - mins.x) / x_range * buckets_per_dim as f32).floor() as usize;
@@ -1488,97 +1671,104 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
       ([x_ix, y_ix, z_ix], needs_neighbor_search)
     };
 
-    for (vtx_key, vtx) in &self.vertices {
-      let (bucket_coords, _) = get_bucket_coords(vtx.position);
-      let bucket_ix = get_bucket_ix(bucket_coords[0], bucket_coords[1], bucket_coords[2]);
-      buckets
-        .entry(bucket_ix)
-        .or_insert_with(Vec::new)
-        .push(vtx_key);
+    let n = buckets_per_dim;
+    let slots = self.vertices.slot_count();
+    let (verts, channels) = (&self.vertices, &self.vertex_channels);
+    let coords = {
+      let _sized = par::sized(slots as f32 * 0.01);
+      par::par_map(slots, 4096, |ix| {
+        get_bucket_coords(verts.slots()[ix].position)
+      })
+    };
+    let cell = |ix: usize| {
+      let [x, y, z] = coords[ix].0;
+      x + y * n + z * n * n
+    };
+    // Cells as flat runs in vertex-key order, so each starts out as the serial push order.
+    let mut start = vec![0u32; n * n * n + 1];
+    let live = || (0..slots).filter(|&ix| verts.slot_key(ix).is_some());
+    for ix in live() {
+      start[cell(ix) + 1] += 1;
     }
+    for b in 0..n * n * n {
+      start[b + 1] += start[b];
+    }
+    let mut len = vec![0u32; n * n * n];
+    let mut items = vec![VertexKey::null(); start[n * n * n] as usize];
+    let mut pos = vec![0u32; slots];
+    for ix in live() {
+      let b = cell(ix);
+      pos[ix] = start[b] + len[b];
+      items[pos[ix] as usize] = verts.slot_key(ix).unwrap();
+      len[b] += 1;
+    }
+    // Each cell's members by `x`, to find a vertex's twins by window instead of a cell scan.
+    let mut by_x: Vec<_> = items
+      .iter()
+      .map(|&k| (verts.slots()[k.ix() as usize].position.x, k))
+      .collect();
+    let runs = Shared(by_x.as_mut_ptr());
+    {
+      let _sized = par::sized(slots as f32 * 0.05);
+      par::par_for(n * n * n, 256, |r| {
+        for b in r {
+          let (s, e) = (start[b] as usize, start[b + 1] as usize);
+          unsafe { runs.slice(s, e - s) }.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        }
+      });
+    }
+    // Read-only pass for what each vertex could weld with. The greedy pass below then replays the
+    // serial bucket scan from these alone.
+    let twins = {
+      let _sized = par::sized(slots as f32 * 0.02);
+      par::par_map(slots, 1024, |ix| {
+        let mut twins = SmallVec::<[VertexKey; 2]>::new();
+        let Some(a) = verts.slot_key(ix) else {
+          return twins;
+        };
+        let p = verts.slots()[ix].position;
+        // Wide enough that `x` rounding can't hide a vertex `distance` would accept.
+        let w = 2. * max_distance + p.x.abs() * 4. * f32::EPSILON;
+        for_each_cell(coords[ix], n, |b| {
+          let run = &by_x[start[b] as usize..start[b + 1] as usize];
+          let lo = run.partition_point(|&(x, _)| x < p.x - w);
+          for &(_, o) in run[lo..].iter().take_while(|&&(x, _)| x <= p.x + w) {
+            if o != a
+              && distance(p, verts.slots()[o.ix() as usize].position) < max_distance
+              && Self::channels_match(channels, a, o)
+            {
+              twins.push(o);
+            }
+          }
+        });
+        twins
+      })
+    };
 
-    let mut removed_vert_keys = FxHashSet::default();
-    let all_vert_keys = self.vertices.keys().collect::<Vec<_>>();
-
+    let (mut removed, mut removed_count) = (vec![false; slots], 0);
     let mut vertices_to_merge = Vec::new();
-    for vtx_key in all_vert_keys {
-      if removed_vert_keys.contains(&vtx_key) {
+    for ix in 0..slots {
+      if twins[ix].is_empty() || removed[ix] {
         continue;
       }
-
-      let vtx = &self.vertices[vtx_key];
-      let (bucket_coords, needs_neighbor_search) = get_bucket_coords(vtx.position);
-      let bucket_ix = get_bucket_ix(bucket_coords[0], bucket_coords[1], bucket_coords[2]);
-
-      let bucket = buckets.get_mut(&bucket_ix).unwrap();
-      let mut o_vtx_ix = 0usize;
-      while o_vtx_ix < bucket.len() {
-        let o_vtx_key = bucket[o_vtx_ix];
-        if o_vtx_key == vtx_key {
-          o_vtx_ix += 1;
-          continue;
-        }
-
-        let o_vtx = &self.vertices[o_vtx_key];
-        // Don't weld a UV/attribute seam (coincident verts disagreeing on a passive channel).
-        if distance(vtx.position, o_vtx.position) < max_distance
-          && self.vertex_channels_match(vtx_key, o_vtx_key)
+      let vtx_key = self.vertices.slot_key(ix).unwrap();
+      // The scan swap-removes each hit, moving the cell's last vertex into its place, and
+      // re-checks that slot: hits come out in order of current position.
+      for_each_cell(coords[ix], n, |b| {
+        while let Some(o) = twins[ix]
+          .iter()
+          .map(|o| o.ix() as usize)
+          .filter(|&o| !removed[o] && cell(o) == b)
+          .min_by_key(|&o| pos[o])
         {
-          vertices_to_merge.push(o_vtx_key);
-          bucket.swap_remove(o_vtx_ix);
-        } else {
-          o_vtx_ix += 1;
+          removed[o] = true;
+          vertices_to_merge.push(items[pos[o] as usize]);
+          len[b] -= 1;
+          let last = items[(start[b] + len[b]) as usize];
+          items[pos[o] as usize] = last;
+          pos[last.ix() as usize] = pos[o];
         }
-      }
-
-      if needs_neighbor_search {
-        // Straddles a bucket boundary: scan the 26 neighbor cells (home cell already done above).
-        for dx in -1isize..=1 {
-          let x_ix = bucket_coords[0] as isize + dx;
-          if x_ix < 0 || x_ix >= buckets_per_dim as isize {
-            continue;
-          }
-          for dy in -1isize..=1 {
-            let y_ix = bucket_coords[1] as isize + dy;
-            if y_ix < 0 || y_ix >= buckets_per_dim as isize {
-              continue;
-            }
-            for dz in -1isize..=1 {
-              if dx == 0 && dy == 0 && dz == 0 {
-                continue;
-              }
-              let z_ix = bucket_coords[2] as isize + dz;
-              if z_ix < 0 || z_ix >= buckets_per_dim as isize {
-                continue;
-              }
-
-              let neighbor_bucket_ix = get_bucket_ix(x_ix as usize, y_ix as usize, z_ix as usize);
-              let Some(bucket) = buckets.get_mut(&neighbor_bucket_ix) else {
-                continue;
-              };
-
-              let mut i = 0;
-              while i < bucket.len() {
-                let o_vtx_key = bucket[i];
-                if o_vtx_key == vtx_key {
-                  i += 1;
-                  continue;
-                }
-
-                let o_vtx = &self.vertices[o_vtx_key];
-                if distance(vtx.position, o_vtx.position) < max_distance
-                  && self.vertex_channels_match(vtx_key, o_vtx_key)
-                {
-                  vertices_to_merge.push(o_vtx_key);
-                  bucket.swap_remove(i);
-                } else {
-                  i += 1;
-                }
-              }
-            }
-          }
-        }
-      }
+      });
 
       for o_vtx_key in vertices_to_merge.drain(..) {
         // for every face that contains both vertices to merge, we remove it
@@ -1592,22 +1782,20 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
             }
           }
         }
-        if !face_keys_to_remove.is_empty() {
-          for face_key in face_keys_to_remove {
-            // face might have been removed already
-            if self.faces.contains_key(face_key) {
-              let face_data = self.remove_face(face_key);
-              cb(face_key, face_data);
-            }
+        for face_key in face_keys_to_remove {
+          // face might have been removed already
+          if self.faces.contains_key(face_key) {
+            let face_data = self.remove_face(face_key);
+            cb(face_key, face_data);
           }
         }
 
         self.merge_vertices(vtx_key, o_vtx_key);
-        removed_vert_keys.insert(o_vtx_key);
+        removed_count += 1;
       }
     }
 
-    removed_vert_keys.len()
+    removed_count
   }
 
   pub fn merge_vertices_by_distance(&mut self, max_distance: f32) -> usize {
@@ -2084,73 +2272,76 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
     }
   }
 
-  pub fn mark_edge_sharpness(&mut self, sharp_edge_threshold_rads: f32) {
-    for edge in self.edges.values_mut() {
-      // If edge has explicitly been marked as sharp, don't change it
-      if edge.sharp {
-        continue;
+  /// Explicitly sharp edges stay sharp; border and non-manifold edges become sharp.
+  pub fn mark_edge_sharpness(&mut self, sharp_edge_threshold_rads: f32)
+  where
+    FaceData: Sync,
+  {
+    let (faces, verts) = (&self.faces, &self.vertices);
+    let _sized = par::sized(self.edges.slot_count() as f32 * EDGE_SHARPNESS_US);
+    // Vacant slots get marked too, harmlessly: an insert overwrites the whole edge.
+    par::par_chunks_mut(self.edges.slots_mut(), 4096, |_, edges| {
+      for edge in edges.iter_mut().filter(|e| !e.sharp) {
+        edge.sharp = match edge.faces[..] {
+          [f0, f1] => {
+            faces[f0].normal(verts).angle(&faces[f1].normal(verts)) > sharp_edge_threshold_rads
+          }
+          _ => true,
+        };
       }
-
-      // Border edges as well as edges belonging to more than 3 faces are
-      // automatically sharp
-      if edge.faces.len() != 2 {
-        edge.sharp = true;
-        continue;
-      }
-
-      let [face0, face1] = [edge.faces[0], edge.faces[1]];
-      let [normal0, normal1] = [
-        self.faces[face0].normal(&self.vertices),
-        self.faces[face1].normal(&self.vertices),
-      ];
-      let angle = normal0.angle(&normal1);
-      edge.sharp = angle > sharp_edge_threshold_rads;
-    }
+    });
   }
 
   /// Precomputes per face the normalized normal and three corner angles the fan walk needs
   fn precompute_face_shading<const COMPUTE_INCIDENT_COUNTS: bool>(
     &self,
-  ) -> (Vec<FaceShading>, Vec<u32>) {
+  ) -> (Vec<FaceShading>, Vec<AtomicU32>)
+  where
+    FaceData: Sync,
+  {
     let mut data = vec![FaceShading::default(); self.faces.slot_count()];
-    let vtx_slot_count = self.vertices.slot_count();
-    let mut incident_counts = if COMPUTE_INCIDENT_COUNTS {
-      vec![0u32; vtx_slot_count]
+    let incident_counts: Vec<AtomicU32> = if COMPUTE_INCIDENT_COUNTS {
+      (0..self.vertices.slot_count())
+        .map(|_| AtomicU32::new(0))
+        .collect()
     } else {
       Vec::new()
     };
 
-    let mut batch = AcosBatch::default();
-    for (face_key, face) in self.faces.iter() {
-      if COMPUTE_INCIDENT_COUNTS {
-        for &v in &face.vertices {
-          unsafe { *incident_counts.get_unchecked_mut(v.ix() as usize) += 1 };
+    let _sized = par::sized(data.len() as f32 * FACE_SHADING_US);
+    par::par_chunks_mut(&mut data, 4096, |chunk, data| {
+      let mut batch = AcosBatch::default();
+      for i in 0..data.len() {
+        let Some(face_key) = self.faces.slot_key(chunk * 4096 + i) else {
+          continue;
+        };
+        let face = unsafe { self.faces.get_unchecked(face_key) };
+        if COMPUTE_INCIDENT_COUNTS {
+          for &v in &face.vertices {
+            unsafe { incident_counts.get_unchecked(v.ix() as usize) }.fetch_add(1, Relaxed);
+          }
         }
+        let [a, b, c] = face
+          .vertices
+          .map(|v| unsafe { self.vertices.get_unchecked(v) }.position);
+        let ab = b - a;
+        let ac = c - a;
+        let cross = ab.cross(&ac);
+        let mag = cross.magnitude();
+        if !(mag > 0.) {
+          // degenerate; leave the `Default` zero-normal sentinel
+          continue;
+        }
+        let bc = c - b;
+        let l_ab2 = ab.dot(&ab);
+        let l_ac2 = ac.dot(&ac);
+        let l_bc2 = bc.dot(&bc);
+        let cos0 = (ab.dot(&ac) / (l_ab2 * l_ac2).sqrt()).clamp(-1., 1.);
+        let cos1 = (-ab.dot(&bc) / (l_ab2 * l_bc2).sqrt()).clamp(-1., 1.);
+        batch.push(i, cross / mag, cos0, cos1, data);
       }
-      let [a, b, c] = unsafe {
-        [
-          self.vertices.get_unchecked(face.vertices[0]).position,
-          self.vertices.get_unchecked(face.vertices[1]).position,
-          self.vertices.get_unchecked(face.vertices[2]).position,
-        ]
-      };
-      let ab = b - a;
-      let ac = c - a;
-      let cross = ab.cross(&ac);
-      let mag = cross.magnitude();
-      if !(mag > 0.) {
-        // degenerate; leave the `Default` zero-normal sentinel
-        continue;
-      }
-      let bc = c - b;
-      let l_ab2 = ab.dot(&ab);
-      let l_ac2 = ac.dot(&ac);
-      let l_bc2 = bc.dot(&bc);
-      let cos0 = (ab.dot(&ac) / (l_ab2 * l_ac2).sqrt()).clamp(-1., 1.);
-      let cos1 = (-ab.dot(&bc) / (l_ab2 * l_bc2).sqrt()).clamp(-1., 1.);
-      batch.push(face_key, cross / mag, cos0, cos1, &mut data);
-    }
-    batch.flush(&mut data);
+      batch.flush(data);
+    });
 
     (data, incident_counts)
   }
@@ -2230,7 +2421,7 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
   /// Returns the normal of the smooth fan on `vtx_key`, weighted by the angle
   /// between the each face's edges that meet at `vtx_key`
   fn walk_one_smooth_fan(
-    &mut self,
+    &self,
     vtx_key: VertexKey,
     face_data: &[FaceShading],
     visited_edges: &mut BitSlice,
@@ -2338,17 +2529,16 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
     fan_normal_acc.get()
   }
 
-  /// Returns the normal of the full vertex, including all smooth fans.  That normal should be used
-  /// for displacement.
-  ///
-  /// Can return `None` for cases like disconnected vertices or degenerate triangles.
+  /// Returns `(shading normal, normal of the full vertex including all smooth fans)`; the latter is
+  /// the displacement normal. Either can be `None` for disconnected vertices or degenerate
+  /// triangles. Fans to split off go to `smooth_fans_acc`.
   fn separate_and_compute_normals_for_vertex(
-    &mut self,
+    &self,
     smooth_fans_acc: &mut Vec<SmoothFan>,
     face_data: &[FaceShading],
-    incident_counts: &[u32],
+    incident_counts: &[AtomicU32],
     vtx_key: VertexKey,
-  ) -> Option<Vec3> {
+  ) -> (Option<Vec3>, Option<Vec3>) {
     let mut visited_edges = bitarr![0; 1024*8];
     let mut visited_faces = SmallVec::<[_; 16]>::new();
     let mut smooth_fan_faces: SmallVec<[FaceKey; 16]> = SmallVec::new();
@@ -2377,10 +2567,10 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
         }
       }
       let computed_normal = vtx_normal_acc.get();
-      self.set_shading_normal(vtx_key, computed_normal);
-      return computed_normal;
+      return (computed_normal, computed_normal);
     }
 
+    let shading;
     loop {
       let visited_edges_slice = &mut visited_edges[..edge_count];
       // Track progress to prevent infinite loops on loose edges.
@@ -2400,11 +2590,7 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
       if all_faces_visited || !made_progress {
         // All faces from this fan can retain the same vertex, and we can assign
         // it the computed normal directly
-        self.set_shading_normal(
-          vtx_key,
-          computed_fan_normal.or_else(|| vtx_normal_acc.get()),
-        );
-
+        shading = computed_fan_normal.or_else(|| vtx_normal_acc.get());
         break;
       }
 
@@ -2425,7 +2611,8 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
 
     // The edge walk can orphan a face whose two spokes here are both sharp and were each consumed
     // as a neighbor fan's start edge
-    let incident_count = unsafe { *incident_counts.get_unchecked(vtx_key.ix() as usize) } as usize;
+    let incident_count =
+      unsafe { incident_counts.get_unchecked(vtx_key.ix() as usize) }.load(Relaxed) as usize;
     if core::hint::unlikely(visited_faces.len() < incident_count) {
       self.split_orphaned_fans(
         vtx_key,
@@ -2436,11 +2623,11 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
       );
     }
 
-    if cfg!(debug_assertions) && self.shading_normal(vtx_key).is_none() {
+    if cfg!(debug_assertions) && shading.is_none() {
       panic!("Vertex {vtx_key:?} has no shading normal after walking smooth fans",);
     }
 
-    vtx_normal_acc.get()
+    (shading, vtx_normal_acc.get())
   }
 
   #[cold]
@@ -2543,7 +2730,10 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
 
   /// Computes displacement normals for all vertices, replacing any existing
   /// values.
-  pub fn compute_vertex_displacement_normals(&mut self) {
+  pub fn compute_vertex_displacement_normals(&mut self)
+  where
+    FaceData: Sync,
+  {
     let (face_data, _) = self.precompute_face_shading::<false>();
     let all_vtx_keys = self.vertices.keys().collect::<Vec<_>>();
     for vtx_key in all_vtx_keys {
@@ -2562,21 +2752,30 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
   ///
   /// Heavily inspired by the Blender implementation:
   /// https://github.com/blender/blender/blob/a4aa5faa2008472413403600382f419280ac8b20/source/blender/bmesh/intern/bmesh_mesh_normals.cc#L1081
-  pub fn separate_vertices_and_compute_normals(&mut self) {
+  pub fn separate_vertices_and_compute_normals(&mut self)
+  where
+    FaceData: Sync,
+  {
     self.separate_vertices_and_compute_normals_impl::<true, false>();
   }
 
   /// Variant that also stores per-vertex displacement normals (a largely unused legacy feature the
   /// default no longer computes); prefer compute_vertex_displacement_normals` if you need them.
   #[doc(hidden)]
-  pub fn separate_vertices_and_compute_normals_with_displacement(&mut self) {
+  pub fn separate_vertices_and_compute_normals_with_displacement(&mut self)
+  where
+    FaceData: Sync,
+  {
     self.separate_vertices_and_compute_normals_impl::<true, true>();
   }
 
   /// In-place finalized split, leaving the mesh topologically inconsistent (`edges`/`Vertex::edges`
   /// no longer match `faces`). Bench-only; production should use separate_normals_and_finalize`.
   #[doc(hidden)]
-  pub fn separate_vertices_and_compute_normals_finalized(&mut self) {
+  pub fn separate_vertices_and_compute_normals_finalized(&mut self)
+  where
+    FaceData: Sync,
+  {
     self.separate_vertices_and_compute_normals_impl::<false, false>();
   }
 
@@ -2584,18 +2783,12 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
   /// consuming `self`. Same output as `separate_vertices_and_compute_normals` + `to_raw_indexed`
   /// but skips the edge rebuild; the intermediate topological inconsistency can't be observed
   /// since `self` is dropped here. Preferred finalize-then-render path.
-  pub fn separate_normals_and_finalize(
-    mut self,
-    include_shading_normals: bool,
-    include_displacement_normals: bool,
-    include_degenerate_faces: bool,
-  ) -> OwnedIndexedMesh {
+  pub fn separate_normals_and_finalize(mut self) -> OwnedIndexedMesh
+  where
+    FaceData: Sync,
+  {
     self.separate_vertices_and_compute_normals_impl::<false, false>();
-    self.to_raw_indexed(
-      include_shading_normals,
-      include_displacement_normals,
-      include_degenerate_faces,
-    )
+    self.to_raw_indexed_par()
   }
 
   fn separate_vertices_and_compute_normals_impl<
@@ -2603,8 +2796,9 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
     const STORE_DISPLACEMENT: bool,
   >(
     &mut self,
-  ) {
-    let all_vtx_keys = self.vertices.keys().collect::<Vec<_>>();
+  ) where
+    FaceData: Sync,
+  {
     // For each vertex in the mesh, we partition its edges into "smooth fans"
     // (as Blender calls them).  These are group of edges that all share the
     // vertex and are connected together by faces which each share one edge.
@@ -2616,28 +2810,42 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
     // computed by a weighted average of the face normals of all faces in the
     // fan.
     let (face_data, incident_counts) = self.precompute_face_shading::<true>();
-    let mut smooth_fans = Vec::new();
-    for vtx_key in all_vtx_keys {
-      let computed_normal = self.separate_and_compute_normals_for_vertex(
-        &mut smooth_fans,
-        &face_data,
-        &incident_counts,
-        vtx_key,
-      );
+    let slots = self.vertices.slot_count();
+    let this = &*self;
+    let _sized = par::sized(slots as f32 * FAN_WALK_US);
+    // Walks only read the topology; splits are applied below in vertex-key order, so new keys
+    // don't depend on how the walk was chunked.
+    let walked = par::par_map(slots.div_ceil(FAN_GRAIN), 1, |chunk| {
+      let mut fans = Vec::new();
+      let normals: Vec<_> = (chunk * FAN_GRAIN..(slots.min((chunk + 1) * FAN_GRAIN)))
+        .filter_map(|ix| this.vertices.slot_key(ix))
+        .map(|vtx_key| {
+          let (shading, full) = this.separate_and_compute_normals_for_vertex(
+            &mut fans,
+            &face_data,
+            &incident_counts,
+            vtx_key,
+          );
+          (vtx_key, shading, full)
+        })
+        .collect();
+      (normals, fans)
+    });
+    for (vtx_key, shading, full) in walked.iter().flat_map(|(n, _)| n) {
+      self.set_shading_normal(*vtx_key, *shading);
       if STORE_DISPLACEMENT {
-        self.set_displacement_normal(vtx_key, computed_normal);
+        self.set_displacement_normal(*vtx_key, *full);
       }
     }
 
-    // We have to wait until we've walked all the fans for the mesh before splitting
-    // vertices because if we do it dynamically while walking, the mesh topology
-    // will get torn up and make smooth fan walking incorrect.
-    self.vertices.reserve_exact(smooth_fans.len());
+    self
+      .vertices
+      .reserve_exact(walked.iter().map(|(_, f)| f.len()).sum());
     for SmoothFan {
       old_key,
       face_keys,
       normal,
-    } in smooth_fans
+    } in walked.into_iter().flat_map(|(_, f)| f)
     {
       // We have to create a new vertex for the faces that are part of the
       // smooth fan so that it can have a distinct normal
@@ -2677,7 +2885,10 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
   ///
   /// Coincidence is bit-exact on position, matching the way seam ops (`rail_sweep`, `compute_uvs`)
   /// author their duplicates.
-  pub fn recompute_shading_normals_preserving_seams(&mut self, sharp_edge_threshold_rads: f32) {
+  pub fn recompute_shading_normals_preserving_seams(&mut self, sharp_edge_threshold_rads: f32)
+  where
+    FaceData: Sync,
+  {
     let pos_key = |p: Vec3| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
 
     // Authored seams are the coincident verts that exist before the auto-smooth split; the split
@@ -2795,25 +3006,174 @@ impl<FaceData: Default> LinkedMesh<FaceData> {
     include_degenerate_faces: bool,
   ) -> OwnedIndexedMesh {
     let (channels, specs) = self.export_channels();
-    let mut builder = OwnedIndexedMeshBuilder::with_capacity(
-      self.vertices.len(),
-      self.faces.len(),
-      include_displacement_normals,
-      include_shading_normals,
-      &specs,
-    );
-    let mut vals = vec![[0f32; 4]; channels.len()];
-
+    let mut out_ix = vec![u32::MAX; self.vertices.slot_count()];
+    let mut order = Vec::with_capacity(self.vertices.len());
+    let mut indices = Vec::with_capacity(self.faces.len() * 3);
     for face in self.faces.values() {
       if !include_degenerate_faces && face.is_degenerate(&self.vertices) {
         continue;
       }
-      for &vtx_key in &face.vertices {
-        self.add_vtx_with_channels(&mut builder, &channels, &mut vals, vtx_key);
+      for &vk in &face.vertices {
+        let ix = &mut out_ix[vk.ix() as usize];
+        if *ix == u32::MAX {
+          *ix = order.len() as u32;
+          order.push(vk);
+        }
+        indices.push(*ix as usize);
       }
     }
+    let _sized = par::sized(order.len() as f32 * 0.015 * (1 + channels.len()) as f32);
+    let order = &order;
+    let gather = |lanes: usize, f: &(dyn Fn(VertexKey, &mut [f32]) + Sync)| {
+      let mut out = vec![0f32; order.len() * lanes];
+      par::par_chunks_mut(&mut out, 4096 * lanes, |c, chunk| {
+        for (&vk, dst) in order[c * 4096..].iter().zip(chunk.chunks_exact_mut(lanes)) {
+          f(vk, dst);
+        }
+      });
+      out
+    };
+    let normals = |on: bool, map: &SideMap<VertexKey, Vec3>| {
+      on.then(|| {
+        gather(3, &|vk, d| {
+          d.copy_from_slice(map.get(vk).copied().unwrap_or_else(Vec3::zeros).as_slice())
+        })
+      })
+    };
+    let verts = &self.vertices;
+    OwnedIndexedMesh {
+      vertices: gather(3, &|vk, d| d.copy_from_slice(verts[vk].position.as_slice())),
+      shading_normals: normals(include_shading_normals, &self.shading_normals),
+      displacement_normals: normals(include_displacement_normals, &self.displacement_normals),
+      attrs: (channels.iter().zip(specs))
+        .map(|(&(name, ch), (_, arity))| ExportedAttr {
+          data: gather(arity, &|vk, d| {
+            d.copy_from_slice(&attrs::export_value(name, ch.get(vk))[..arity])
+          }),
+          name: name.clone(),
+          arity,
+        })
+        .collect(),
+      indices,
+      transform: self.transform,
+    }
+  }
 
-    builder.build(self.transform)
+  /// `to_raw_indexed(true, false, false)`, built in parallel: vertices are still numbered by
+  /// first use in face order.
+  pub fn to_raw_indexed_par(&self) -> OwnedIndexedMesh
+  where
+    FaceData: Sync,
+  {
+    const GRAIN: usize = 4096;
+    let (channels, specs) = self.export_channels();
+    let (faces, verts) = (&self.faces, &self.vertices);
+    let _sized = par::sized(faces.slot_count() as f32 * EXPORT_US);
+    let first: Vec<AtomicU32> = (0..verts.slot_count())
+      .map(|_| AtomicU32::new(u32::MAX))
+      .collect();
+    let mut keep = vec![false; faces.slot_count()];
+    par::par_chunks_mut(&mut keep, GRAIN, |chunk, keep| {
+      for (i, keep) in keep.iter_mut().enumerate() {
+        let ix = chunk * GRAIN + i;
+        let face = &faces.slots()[ix];
+        *keep = faces.slot_key(ix).is_some() && !face.is_degenerate(verts);
+        if *keep {
+          for (j, v) in face.vertices.iter().enumerate() {
+            let (first, c) = (&first[v.ix() as usize], (ix * 3 + j) as u32);
+            // Mostly a later use; skips wasm's CAS-loop `fetch_min`.
+            if c < first.load(Relaxed) {
+              first.fetch_min(c, Relaxed);
+            }
+          }
+        }
+      }
+    });
+    let corners = |chunk: usize| {
+      let start = chunk * GRAIN;
+      (start..keep.len().min(start + GRAIN))
+        .filter(|&ix| keep[ix])
+        .flat_map(|ix| (0..3).map(move |j| (ix * 3 + j, faces.slots()[ix].vertices[j])))
+    };
+    let is_first = |(c, v): (usize, VertexKey)| first[v.ix() as usize].load(Relaxed) == c as u32;
+    let counts = par::par_map(keep.len().div_ceil(GRAIN), 1, |chunk| {
+      (
+        corners(chunk).count(),
+        corners(chunk).filter(|&c| is_first(c)).count(),
+      )
+    });
+    let mut base = Vec::with_capacity(counts.len());
+    let (corner_count, vtx_count) = counts.iter().fold((0, 0), |(c, v), &(dc, dv)| {
+      base.push((c, v));
+      (c + dc, v + dv)
+    });
+
+    // Every slot is written below; lengths are set once they are.
+    let mut mesh = OwnedIndexedMesh {
+      vertices: Vec::with_capacity(vtx_count * 3),
+      shading_normals: Some(Vec::with_capacity(vtx_count * 3)),
+      displacement_normals: None,
+      attrs: specs
+        .into_iter()
+        .map(|(name, arity)| ExportedAttr {
+          name,
+          arity,
+          data: Vec::with_capacity(vtx_count * arity),
+        })
+        .collect(),
+      indices: Vec::with_capacity(corner_count),
+      transform: self.transform,
+    };
+    let mut out_ix_buf = vec![0u32; verts.slot_count()];
+    let out_ix = Shared(out_ix_buf.as_mut_ptr());
+    let pos = Shared(mesh.vertices.as_mut_ptr());
+    let nrm = Shared(mesh.shading_normals.as_mut().unwrap().as_mut_ptr());
+    let attrs: Vec<_> = mesh
+      .attrs
+      .iter_mut()
+      .map(|a| (a.arity, Shared(a.data.as_mut_ptr())))
+      .collect();
+    par::par_for(counts.len(), 1, |r| {
+      for chunk in r {
+        for (o, (_, v)) in (base[chunk].1..).zip(corners(chunk).filter(|&c| is_first(c))) {
+          let n = self.shading_normal(v).unwrap_or_else(Vec3::zeros);
+          unsafe {
+            out_ix.write(v.ix() as usize, o as u32);
+            for k in 0..3 {
+              pos.write(o * 3 + k, verts[v].position[k]);
+              nrm.write(o * 3 + k, n[k]);
+            }
+            for ((arity, dst), (name, ch)) in attrs.iter().zip(&channels) {
+              let val = attrs::export_value(name, ch.get(v));
+              for k in 0..*arity {
+                dst.write(o * arity + k, val[k]);
+              }
+            }
+          }
+        }
+      }
+    });
+    let indices = Shared(mesh.indices.as_mut_ptr());
+    par::par_for(counts.len(), 1, |r| {
+      for chunk in r {
+        for (t, (_, v)) in (base[chunk].0..).zip(corners(chunk)) {
+          unsafe { indices.write(t, out_ix_buf[v.ix() as usize] as usize) };
+        }
+      }
+    });
+    unsafe {
+      mesh.vertices.set_len(vtx_count * 3);
+      mesh
+        .shading_normals
+        .as_mut()
+        .unwrap()
+        .set_len(vtx_count * 3);
+      for a in &mut mesh.attrs {
+        a.data.set_len(vtx_count * a.arity);
+      }
+      mesh.indices.set_len(corner_count);
+    }
+    mesh
   }
 
   /// Works the same as `to_raw_indexed` but splits the triangles into multiple different meshes
@@ -4451,6 +4811,82 @@ pub struct SelfIntersectionResult {
 mod tests {
 
   use super::*;
+
+  #[test]
+  fn raw_indexed_matches_builder_export() {
+    let mut mesh = LinkedMesh::<()>::new_icosphere(1., 5);
+    let keys: Vec<_> = mesh.vertices.keys().collect();
+    let mut uv = Channel::new(
+      Arity::Vec2,
+      Interp::Lerp,
+      FlipXform::Identity,
+      SpatialXform::Identity,
+    );
+    let mut tangent = Channel::for_attr(attrs::TANGENT, Arity::Vec3);
+    for (i, &k) in keys.iter().enumerate().step_by(3) {
+      uv.set(k, [i as f32, 0.5, 0., 0.]);
+      tangent.set(k, [1., 0., 0., 0.]);
+      mesh.set_shading_normal(k, Some(Vec3::new(0., i as f32, 1.)));
+    }
+    mesh.vertex_channels.insert("uv".into(), uv);
+    mesh.vertex_channels.insert(attrs::TANGENT.into(), tangent);
+    let f = mesh.faces.keys().nth(7).unwrap();
+    mesh.remove_face(f);
+    let reference = mesh.to_raw_indexed_multi(true, true, |_| ()).pop().unwrap();
+    let raw = mesh.to_raw_indexed(true, true, false);
+    assert!(raw.vertices.len() > 3 * 4096);
+    assert_eq!(raw.vertices, reference.vertices);
+    assert_eq!(raw.indices, reference.indices);
+    assert_eq!(raw.shading_normals, reference.shading_normals);
+    assert_eq!(raw.displacement_normals, reference.displacement_normals);
+    for (a, b) in raw.attrs.iter().zip(&reference.attrs) {
+      assert_eq!((&a.name, a.arity, &a.data), (&b.name, b.arity, &b.data));
+    }
+  }
+
+  #[test]
+  fn indexed_build_matches_incremental_faces() {
+    let bunny = LinkedMesh::<()>::new_stanford_bunny();
+    let n = bunny.vertices.len() as u32;
+    // copies so the build spans several parallel chunks
+    let verts: Vec<Vec3> = (0..8)
+      .flat_map(|_| bunny.vertices.values().map(|v| v.position))
+      .collect();
+    let mut idx: Vec<u32> = (0..8)
+      .flat_map(|i| {
+        bunny
+          .faces
+          .values()
+          .flat_map(move |f| f.vertices.map(|v| v.ix() + i * n))
+      })
+      .collect();
+    // non-manifold fan, repeated triangle and degenerate corners
+    idx.extend([0, 1, 2, 0, 1, 2, 5, 5, 6, 7, 7, 7, 1, 0, 9]);
+    let fast = LinkedMesh::<()>::from_indexed_vertices(&verts, &idx, None, None);
+    let mut slow = LinkedMesh::<()>::new(verts.len(), 0, None);
+    for &p in &verts {
+      slow.vertices.insert(Vertex::new(p));
+    }
+    for t in idx.as_chunks::<3>().0 {
+      slow.add_face(t.map(VertexKey::dense), ());
+    }
+    let ix = |ks: &[EdgeKey]| ks.iter().map(|k| k.ix()).collect::<Vec<_>>();
+    assert!(slow
+      .vertices
+      .values()
+      .zip(fast.vertices.values())
+      .all(|(a, b)| ix(&a.edges) == ix(&b.edges)));
+    assert_eq!(slow.edges.len(), fast.edges.len());
+    for (a, b) in slow.edges.values().zip(fast.edges.values()) {
+      assert_eq!(a.vertices, b.vertices);
+      assert_eq!(a.faces, b.faces);
+    }
+    assert!(slow
+      .faces
+      .values()
+      .zip(fast.faces.values())
+      .all(|(a, b)| a.edges == b.edges && a.vertices == b.vertices));
+  }
 
   #[test]
   fn append_transforms_in_place_like_bake_then_append() {

@@ -172,6 +172,42 @@ impl<'a> VertexCb<'a> {
     ctx.invoke_closure_prefilled(self.callable, closure, &fixed[..plan.n_fixed], prefilled)
   }
 
+  /// The callback at `n` arbitrary surface points as one vectorized pass (a plane per output
+  /// channel), `fixed(i, j)` being fixed param `i` (of `arities[i]` components) at point `j`;
+  /// `None` where the vectorizer can't run it. Requires `!reads_vertex_data()`.
+  pub fn eval_points(
+    &self,
+    ctx: &EvalCtx,
+    n: usize,
+    arities: &[u8],
+    fixed: impl Fn(usize, usize) -> Vec3,
+  ) -> Option<Result<Vec<Rc<Plane>>, ErrorStack>> {
+    let plan = self.plan.as_ref()?;
+    let bag: Vec<_> = (plan.bag.iter())
+      .map(|(slot, src)| match src {
+        Source::Fixed(i) => (*slot as u16, *i as u8),
+        _ => unreachable!("bag reads vertex data"),
+      })
+      .collect();
+    let pack = || {
+      let planes = (0..plan.n_fixed).flat_map(|i| {
+        let fixed = &fixed;
+        (0..arities[i] as usize)
+          .map(move |c| Rc::new(Plane::adopt((0..n).map(|j| fixed(i, j)[c]).collect())))
+      });
+      Some(planes.collect())
+    };
+    crate::tex_vectorize::try_vectorized_vertex(
+      ctx,
+      self.callable,
+      &arities[..plan.n_fixed],
+      plan.n_fixed,
+      &bag,
+      n,
+      pack,
+    )
+  }
+
   /// `fixed` must hold every fixed param's value; bag attrs are read from `attrs_from` at `key`.
   pub fn invoke(
     &self,

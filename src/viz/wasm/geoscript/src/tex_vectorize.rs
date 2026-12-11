@@ -31,7 +31,7 @@ use crate::{
   SourceLoc, Sym, TexStorage, TextureHandle, Value, Vec2, Vec3, Vec4, EMPTY_KWARGS,
 };
 
-const MIN_TEXELS: usize = 64;
+pub(crate) const MIN_TEXELS: usize = 64;
 const MAX_CACHED_PLANS: usize = 512;
 const REG_BYTE_BUDGET: u64 = 512 << 20;
 /// Bail once a body's counters approach the `u16` register/uniform index space.

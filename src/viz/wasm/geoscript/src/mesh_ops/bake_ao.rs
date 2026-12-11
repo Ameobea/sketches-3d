@@ -148,7 +148,9 @@ impl<'a> Sampler<'a> {
 struct Probes<'a, F>(&'a Sampler<'a>, F);
 
 impl<F: Fn(&LinkedMesh<()>, Vec3, &Site) -> (usize, Vec3, Vec3)> FieldSampler for Probes<'_, F> {
-  const BATCHED: bool = true;
+  fn batched(&self) -> bool {
+    true
+  }
 
   fn sample(&mut self, m: &LinkedMesh<()>, p: Vec3, site: Site) -> Result<Lanes, ErrorStack> {
     let (seed, origin, n) = self.1(m, p, &site);

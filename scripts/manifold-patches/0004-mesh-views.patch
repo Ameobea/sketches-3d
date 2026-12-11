@@ -1,0 +1,98 @@
+diff --git a/bindings/wasm/bindings.cpp b/bindings/wasm/bindings.cpp
+index 59d2e25c..fe68a1f7 100644
+--- a/bindings/wasm/bindings.cpp
++++ b/bindings/wasm/bindings.cpp
+@@ -156,6 +156,7 @@ EMSCRIPTEN_BINDINGS(whatever) {
+       .function("_Project", &Manifold::Project)
+       .function("hull", select_overload<Manifold() const>(&Manifold::Hull))
+       .function("_GetMeshJS", &js::GetMeshJS)
++      .function("_GetMeshViews", &js::GetMeshViews)
+       .function("refine", &Manifold::Refine)
+       .function("refineToLength", &Manifold::RefineToLength)
+       .function("refineToTolerance", &Manifold::RefineToTolerance)
+@@ -195,6 +196,7 @@ EMSCRIPTEN_BINDINGS(whatever) {
+       .function("asOriginal", &Manifold::AsOriginal);
+ 
+   // Manifold Static Methods
++  function("_ReleaseMeshViews", &js::ReleaseMeshViews);
+   function("_Cube", &Manifold::Cube);
+   function("_Cylinder", &Manifold::Cylinder);
+   function("_Sphere", &Manifold::Sphere);
+diff --git a/bindings/wasm/helpers.cpp b/bindings/wasm/helpers.cpp
+index 2b132646..5c194034 100644
+--- a/bindings/wasm/helpers.cpp
++++ b/bindings/wasm/helpers.cpp
+@@ -11,42 +11,24 @@ using namespace emscripten;
+ using namespace manifold;
+ 
+ namespace js {
+-val MeshGL2JS(const MeshGL& mesh) {
++val MeshGL2JS(const MeshGL& mesh, bool copy = true) {
+   val meshJS = val::object();
++  auto array = [copy](const auto& v) {
++    val view(typed_memory_view(v.size(), v.data()));
++    return copy ? view.call<val>("slice") : view;
++  };
+ 
+   meshJS.set("numProp", mesh.numProp);
+-  meshJS.set("triVerts",
+-             val(typed_memory_view(mesh.triVerts.size(), mesh.triVerts.data()))
+-                 .call<val>("slice"));
+-  meshJS.set("vertProperties",
+-             val(typed_memory_view(mesh.vertProperties.size(),
+-                                   mesh.vertProperties.data()))
+-                 .call<val>("slice"));
+-  meshJS.set("mergeFromVert", val(typed_memory_view(mesh.mergeFromVert.size(),
+-                                                    mesh.mergeFromVert.data()))
+-                                  .call<val>("slice"));
+-  meshJS.set("mergeToVert", val(typed_memory_view(mesh.mergeToVert.size(),
+-                                                  mesh.mergeToVert.data()))
+-                                .call<val>("slice"));
+-  meshJS.set("runIndex",
+-             val(typed_memory_view(mesh.runIndex.size(), mesh.runIndex.data()))
+-                 .call<val>("slice"));
+-  meshJS.set("runOriginalID", val(typed_memory_view(mesh.runOriginalID.size(),
+-                                                    mesh.runOriginalID.data()))
+-                                  .call<val>("slice"));
+-  meshJS.set("faceID",
+-             val(typed_memory_view(mesh.faceID.size(), mesh.faceID.data()))
+-                 .call<val>("slice"));
+-  meshJS.set("halfedgeTangent",
+-             val(typed_memory_view(mesh.halfedgeTangent.size(),
+-                                   mesh.halfedgeTangent.data()))
+-                 .call<val>("slice"));
+-  meshJS.set("runTransform", val(typed_memory_view(mesh.runTransform.size(),
+-                                                   mesh.runTransform.data()))
+-                                 .call<val>("slice"));
+-  meshJS.set("runFlags",
+-             val(typed_memory_view(mesh.runFlags.size(), mesh.runFlags.data()))
+-                 .call<val>("slice"));
++  meshJS.set("triVerts", array(mesh.triVerts));
++  meshJS.set("vertProperties", array(mesh.vertProperties));
++  meshJS.set("mergeFromVert", array(mesh.mergeFromVert));
++  meshJS.set("mergeToVert", array(mesh.mergeToVert));
++  meshJS.set("runIndex", array(mesh.runIndex));
++  meshJS.set("runOriginalID", array(mesh.runOriginalID));
++  meshJS.set("faceID", array(mesh.faceID));
++  meshJS.set("halfedgeTangent", array(mesh.halfedgeTangent));
++  meshJS.set("runTransform", array(mesh.runTransform));
++  meshJS.set("runFlags", array(mesh.runFlags));
+   meshJS.set("tolerance", mesh.tolerance);
+ 
+   return meshJS;
+@@ -98,6 +80,15 @@ val GetMeshJS(const Manifold& manifold, int normalIdx) {
+   return MeshGL2JS(mesh);
+ }
+ 
++// Uncopied views of one retained mesh, for a caller copying it straight into
++// another module's memory; valid until the next call or ReleaseMeshViews.
++MeshGL meshViews;
++val GetMeshViews(const Manifold& manifold) {
++  meshViews = manifold.GetMeshGL();
++  return MeshGL2JS(meshViews, false);
++}
++void ReleaseMeshViews() { meshViews = MeshGL(); }
++
+ val Merge(const val& mesh) {
+   val out = val::object();
+   MeshGL meshGL = MeshJS2GL(mesh);

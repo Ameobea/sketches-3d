@@ -7,7 +7,6 @@
 #include <cstddef>
 #include <exception>
 #include <functional>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -260,19 +259,17 @@ class task_group {
 };
 
 // Only insertion through operator[] is concurrent in Manifold; node-based maps keep the
-// references it hands out valid.
-template <typename M>
-struct LockedInsert : M {
+// references it hands out valid. No concurrent_map on purpose: Manifold parallelises
+// AddNewEdgeVerts only if <tbb/concurrent_map.h> exists, and behind a lock that loop is several
+// times slower than serial.
+template <typename K, typename V>
+struct concurrent_unordered_map : std::unordered_map<K, V> {
   std::mutex mutex;
-  typename M::mapped_type& operator[](const typename M::key_type& key) {
+  V& operator[](const K& key) {
     std::lock_guard<std::mutex> lock(mutex);
-    return M::operator[](key);
+    return std::unordered_map<K, V>::operator[](key);
   }
 };
-template <typename K, typename V>
-using concurrent_map = LockedInsert<std::map<K, V>>;
-template <typename K, typename V>
-using concurrent_unordered_map = LockedInsert<std::unordered_map<K, V>>;
 
 namespace this_task_arena {
 template <typename F>

@@ -5,6 +5,8 @@
  * trapped. A helper raises the count before reading the pointer and the owner clears the pointer
  * before waiting for the count to drain, so a region can't be freed under a helper.
  */
+import { anyCoreFree, type CoreTokens } from './coreTokens';
+
 export type HelperCtl = Int32Array<SharedArrayBuffer>;
 
 export const HELPER_SLOTS = 256;
@@ -41,7 +43,12 @@ export const REGION_DEMAND = 1;
 export const REGION_INSIDE = 2;
 
 let ctl: HelperCtl | null = null;
+let tokens: CoreTokens | undefined;
 let base = 0;
+
+export const setKernelTokens = (coreTokens: CoreTokens) => {
+  tokens = coreTokens;
+};
 
 export const setKernelHost = (helperCtl: HelperCtl, slot: number) => {
   ctl = helperCtl;
@@ -54,16 +61,29 @@ export const geoscript_par_begin = (job: number): boolean => {
   }
   Atomics.store(ctl, base + TRAPPED, 0);
   Atomics.store(ctl, base + JOB, job);
-  wakeHelpers(ctl);
+  wakeHelpers(ctl, tokens);
   return true;
 };
 
-export const wakeHelpers = (helperCtl: HelperCtl) => {
+/**
+ * With `coreTokens`, parked helpers are only notified if one could get a core; awake ones still
+ * see the bump. Whoever frees a core other than a helper (which rescans by itself) then has to
+ * wake them without it.
+ */
+export const wakeHelpers = (helperCtl: HelperCtl, coreTokens?: CoreTokens) => {
   Atomics.add(helperCtl, 0, 1);
-  Atomics.notify(helperCtl, 0);
+  if (!coreTokens || anyCoreFree(coreTokens)) {
+    Atomics.notify(helperCtl, 0);
+  }
 };
 
-export const geoscript_par_wake = () => wakeHelpers(ctl!);
+export const geoscript_par_wake = () => wakeHelpers(ctl!, tokens);
+
+export const coreFreed = () => {
+  if (ctl) {
+    wakeHelpers(ctl);
+  }
+};
 
 export const geoscript_par_end = (): boolean => {
   Atomics.store(ctl!, base + JOB, 0);

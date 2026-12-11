@@ -21,7 +21,7 @@ fn sharp_fan_split_does_not_orphan_single_triangle_fans() {
 
   let mut mesh: LinkedMesh<()> = LinkedMesh::from_raw_indexed(&verts, &tris, None, None);
   mesh.mark_edge_sharpness(0.8);
-  let out = mesh.separate_normals_and_finalize(true, false, false);
+  let out = mesh.separate_normals_and_finalize();
   let normals = out.shading_normals.expect("shading normals");
   let nrm = |i: usize| [normals[i * 3], normals[i * 3 + 1], normals[i * 3 + 2]];
   let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];

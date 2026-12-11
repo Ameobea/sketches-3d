@@ -4654,7 +4654,7 @@ var AsciiToString_cache = {};
 var AsciiToString = ptr => {
   ptr >>>= 0;
   var origPtr = ptr;
-  var useCache = ptr >= 1024 && ptr < 43281;
+  var useCache = ptr >= 1024 && ptr < 41873;
   if (useCache) {
     var rtn = AsciiToString_cache[origPtr];
     if (rtn != null) {
@@ -6462,7 +6462,7 @@ var UTF8ToString_cache = {};
   ptr >>>= 0;
   // Only cache full string reads (when maxBytesToRead is omitted).
   // We use `== null` here since its shorter than `=== undefined`
-  var useCache = maxBytesToRead == null && ptr >= 1024 && ptr < 43281;
+  var useCache = maxBytesToRead == null && ptr >= 1024 && ptr < 41873;
   if (useCache) {
     var rtn = UTF8ToString_cache[ptr];
     if (rtn != null) {
@@ -7632,14 +7632,14 @@ function assignWasmImports() {
     /** @export */ E: __embind_register_enum,
     /** @export */ l: __embind_register_enum_value,
     /** @export */ D: __embind_register_float,
-    /** @export */ h: __embind_register_function,
+    /** @export */ e: __embind_register_function,
     /** @export */ t: __embind_register_integer,
     /** @export */ r: __embind_register_iterable,
     /** @export */ k: __embind_register_memory_view,
     /** @export */ q: __embind_register_optional,
     /** @export */ U: __embind_register_std_string,
     /** @export */ z: __embind_register_std_wstring,
-    /** @export */ v: __embind_register_value_object,
+    /** @export */ w: __embind_register_value_object,
     /** @export */ j: __embind_register_value_object_field,
     /** @export */ T: __embind_register_void,
     /** @export */ S: __emscripten_create_wasm_worker,
@@ -7649,16 +7649,16 @@ function assignWasmImports() {
     /** @export */ P: __emscripten_thread_cleanup,
     /** @export */ O: __emscripten_thread_mailbox_await,
     /** @export */ N: __emscripten_thread_set_strongref,
-    /** @export */ w: __emval_array_to_memory_view,
-    /** @export */ f: __emval_create_invoker,
+    /** @export */ x: __emval_array_to_memory_view,
+    /** @export */ i: __emval_create_invoker,
     /** @export */ c: __emval_decref,
     /** @export */ s: __emval_equals,
-    /** @export */ i: __emval_get_property,
-    /** @export */ x: __emval_incref,
-    /** @export */ e: __emval_invoke,
-    /** @export */ g: __emval_new_cstring,
+    /** @export */ h: __emval_get_property,
+    /** @export */ v: __emval_incref,
+    /** @export */ g: __emval_invoke,
+    /** @export */ d: __emval_new_cstring,
     /** @export */ B: __emval_new_object,
-    /** @export */ d: __emval_run_destructors,
+    /** @export */ f: __emval_run_destructors,
     /** @export */ m: __emval_set_property,
     /** @export */ ba: _clock_time_get,
     /** @export */ M: _emscripten_check_blocking_allowed,

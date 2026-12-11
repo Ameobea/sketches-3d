@@ -11,7 +11,7 @@ use mesh::{
 use nalgebra::Matrix4;
 use smallvec::SmallVec;
 
-use crate::ErrorStack;
+use crate::{tex_vectorize::MIN_TEXELS, ErrorStack};
 
 #[derive(Clone, Copy)]
 pub struct Refine {
@@ -25,6 +25,7 @@ pub struct Refine {
 
 pub type Lanes = [f32; 4];
 
+#[derive(Clone, Copy)]
 /// Where a probe lands: on an edge (listed first, followed by its coincident seam twins) or
 /// inside a face.
 pub enum Site<'a> {
@@ -61,11 +62,13 @@ fn lerp(a: Lanes, b: Lanes, t: f32) -> Lanes {
   std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
 }
 
-/// How the walk probes the field. A closure is asked for one probe at a time, depth-first.
+/// How the walk probes the field: by default one probe at a time, depth-first.
 pub trait FieldSampler {
   /// Batched samplers get each wave of faces' probes together instead, which makes the walk
   /// breadth-first: probes then see the mesh as it stood when their wave began.
-  const BATCHED: bool = false;
+  fn batched(&self) -> bool {
+    false
+  }
 
   fn sample(&mut self, m: &LinkedMesh<()>, p: Vec3, site: Site) -> Result<Lanes, ErrorStack>;
 
@@ -75,6 +78,36 @@ pub trait FieldSampler {
     _probes: &[(Vec3, Site)],
   ) -> Result<Vec<Lanes>, ErrorStack> {
     unreachable!()
+  }
+}
+
+/// A closure probed one point at a time, or a wave at a time where it has a batch form.
+#[derive(Clone, Copy)]
+pub struct Waves<F, B>(pub F, pub Option<B>);
+
+impl<F, B> FieldSampler for Waves<F, B>
+where
+  F: FnMut(&LinkedMesh<()>, Vec3, Site) -> Result<Lanes, ErrorStack>,
+  B: FnMut(&LinkedMesh<()>, &[(Vec3, Site)]) -> Result<Vec<Lanes>, ErrorStack>,
+{
+  fn batched(&self) -> bool {
+    self.1.is_some()
+  }
+
+  fn sample(&mut self, m: &LinkedMesh<()>, p: Vec3, site: Site) -> Result<Lanes, ErrorStack> {
+    self.0(m, p, site)
+  }
+
+  fn batch(
+    &mut self,
+    m: &LinkedMesh<()>,
+    probes: &[(Vec3, Site)],
+  ) -> Result<Vec<Lanes>, ErrorStack> {
+    // Below this the vectorizer declines.
+    if probes.len() < MIN_TEXELS {
+      return probes.iter().map(|&(p, site)| self.0(m, p, site)).collect();
+    }
+    self.1.as_mut().unwrap()(m, probes)
   }
 }
 
@@ -238,7 +271,7 @@ pub fn refine_region_with<S: FieldSampler>(
   // Only ever holds the current wave's faces: face keys are reused once a face splits.
   let mut centroids: FxHashMap<FaceKey, Lanes> = FxHashMap::default();
   loop {
-    if S::BATCHED && wave.is_empty() {
+    if sampler.batched() && wave.is_empty() {
       wave = std::mem::take(&mut queue);
       centroids.clear();
       let live: Vec<FaceKey> = (wave.iter())
@@ -306,7 +339,12 @@ pub fn refine_region_with<S: FieldSampler>(
         .collect();
       centroids.extend(flat.iter().copied().zip(sampler.batch(out, &probes)?));
     }
-    let Some(fk) = (if S::BATCHED { &mut wave } else { &mut queue }).pop() else {
+    let Some(fk) = (if sampler.batched() {
+      &mut wave
+    } else {
+      &mut queue
+    })
+    .pop() else {
       break;
     };
     let Some(fk) = out.faces.resolve(fk) else {

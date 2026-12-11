@@ -12,12 +12,13 @@ use nalgebra::{Matrix3, Matrix4};
 use crate::{
   mesh_ops::{
     bake_ao::{bake_ao, AoParams},
-    refine::{refine_field, Refine, Site},
+    refine::{refine_field, refine_region_with, Lanes, Refine, Site, Waves},
     split_field::cut_contour,
     surface_chart::PathIndex,
   },
   seq::EagerSeq,
   take_mesh_data,
+  tex_vectorize::MIN_TEXELS,
   vertex_cb::{attr_value, VertexCb, IX_KEY},
   ArgRef, ErrorStack, EvalCtx, ManifoldHandle, MeshHandle, MeshShell, Sym, Value, Vec2,
 };
@@ -744,6 +745,29 @@ impl<'a> FieldSrc<'a> {
     }
   }
 
+  /// `at` for many probes in one vectorized pass, where the source is a callback that allows it.
+  pub(crate) fn at_all(
+    &self,
+    ctx: &EvalCtx,
+    m: &LinkedMesh<()>,
+    probes: &[(Vec3, Site)],
+  ) -> Option<Result<Vec<f32>, ErrorStack>> {
+    let Src::Cb(cb) = &self.src else { return None };
+    let pts: Vec<_> = (probes.iter())
+      .map(|(p, site)| [self.point(*p), self.normal(site.normal(m))])
+      .collect();
+    let planes = cb.eval_points(ctx, pts.len(), &[3, 3], |i, j| pts[j][i])?;
+    Some(planes.and_then(|planes| match &planes[..] {
+      [vals] => Ok(vals.to_vec()),
+      _ => self.scalar(Value::Nil).map(|v| vec![v]),
+    }))
+  }
+
+  fn vectorizes(&self, ctx: &EvalCtx) -> bool {
+    let trial = |cb: &VertexCb| cb.eval_points(ctx, MIN_TEXELS, &[3, 3], |_, _| Vec3::y());
+    matches!(&self.src, Src::Cb(cb) if matches!(trial(cb), Some(Ok(_))))
+  }
+
   /// The chart is linear over each face, so a point reads it barycentrically.
   fn chart_on(&self, m: &LinkedMesh<()>, p: Vec3, site: &Site) -> Vec2 {
     match site {
@@ -828,14 +852,14 @@ pub(crate) fn cut_by_field<'a>(
   if let Some(r) = &refine {
     let mut lanes: FxHashMap<VertexKey, [f32; 4]> =
       vals.iter().map(|(k, v)| (*k, [*v, 0., 0., 0.])).collect();
-    refine_field(
-      &mut out,
-      &mesh.transform,
-      &mut lanes,
-      r,
-      Some(thr),
-      |m, p, site| Ok([src.at(ctx, m, p, &site)?, 0., 0., 0.]),
-    )?;
+    let one = |m: &LinkedMesh<()>, p: Vec3, site: Site| Ok([src.at(ctx, m, p, &site)?, 0., 0., 0.]);
+    let wave = |m: &LinkedMesh<()>, probes: &[(Vec3, Site)]| -> Result<Vec<Lanes>, ErrorStack> {
+      let vals = src.at_all(ctx, m, probes).unwrap()?;
+      Ok(vals.into_iter().map(|v| [v, 0., 0., 0.]).collect())
+    };
+    let probes = Waves(one, src.vectorizes(ctx).then_some(wave));
+    let xf = &mesh.transform;
+    refine_region_with(&mut out, xf, &mut lanes, r, Some(thr), None, None, probes)?;
     vals = lanes.into_iter().map(|(k, v)| (k, v[0])).collect();
   }
   cut_contour(&mut out, &mut vals, thr);

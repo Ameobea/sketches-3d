@@ -3,8 +3,7 @@ use std::{borrow::Cow, cmp::Ordering, rc::Rc};
 use fxhash::FxHashMap;
 use mesh::{
   linked_mesh::{
-    mesh_flags, Arity, Channel, EdgeKey, FaceKey, FlipXform, Interp, SpatialXform, Vec3, VertexKey,
-    Weld,
+    mesh_flags, Arity, Channel, FaceKey, FlipXform, Interp, SpatialXform, Vec3, VertexKey, Weld,
   },
   LinkedMesh, OwnedIndexedMesh,
 };
@@ -36,7 +35,8 @@ extern "C" {
     b_fill: &[f32],
     op: u8,
     handle_only: bool,
-  ) -> Vec<u8>;
+  ) -> Vec<u32>;
+  fn fill_manifold_output(dst: &mut [u32]);
   pub fn create_manifold(
     vert_props: &[f32],
     num_prop: u32,
@@ -67,6 +67,17 @@ pub fn create_manifold(
   _merge_to: &[u32],
 ) -> isize {
   0
+}
+
+/// Copies the output a Manifold call staged, given the header it returned, straight out of the
+/// Manifold heap in `decode_manifold_output`'s layout.
+#[cfg(target_arch = "wasm32")]
+pub fn take_manifold_output(header: Vec<u32>) -> Vec<u32> {
+  let [vtx, tri, _, num_prop, num_run, merges] = std::array::from_fn(|i| header[i] as usize);
+  let runs = if num_run > 0 { num_run * 15 + 1 } else { 0 };
+  let mut words = vec![0; 6 + vtx * num_prop + tri * 3 + runs + merges * 2];
+  fill_manifold_output(&mut words);
+  words
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -166,18 +177,12 @@ impl ManifoldOutput<'_> {
   }
 }
 
-/// Layout of the encoding produced by `encodeManifoldMesh` in `manifold.ts`:
+/// Layout of the encoding written by `fill_manifold_output` in `manifold.ts`:
 /// u32 `[vtxCount, triCount, handle, numProp, numRun, mergeCount]`, then f32 vertProps, u32
 /// triVerts, u32 runIndex (numRun + 1), f32 runTransform (12 per run), u32 backside flags, u32
 /// runOriginalID, u32 mergeFromVert, u32 mergeToVert.
-pub fn decode_manifold_output(encoded: &[u8]) -> ManifoldOutput<'_> {
-  assert!(
-    encoded.len() % 4 == 0,
-    "manifold output must be 32-bit words"
-  );
-  let words = encoded.len() / 4;
-  let u32s = unsafe { std::slice::from_raw_parts(encoded.as_ptr() as *const u32, words) };
-  let f32s = unsafe { std::slice::from_raw_parts(encoded.as_ptr() as *const f32, words) };
+pub fn decode_manifold_output(u32s: &[u32]) -> ManifoldOutput<'_> {
+  let f32s = unsafe { std::slice::from_raw_parts(u32s.as_ptr() as *const f32, u32s.len()) };
 
   let [vtx_count, tri_count, handle, num_prop, num_run, merge_count] =
     [0, 1, 2, 3, 4, 5].map(|i| u32s[i] as usize);
@@ -226,6 +231,7 @@ fn canonicalize_run_order(out: ManifoldOutput) -> ManifoldOutput {
   if out.runs.len() < 2 {
     return out;
   }
+  const GRAIN: usize = 1 << 16;
   let stride = out.num_prop;
   let pos = |v: u32| &out.vert_props[v as usize * stride..v as usize * stride + 3];
   let lex = |a: &[f32], b: &[f32]| {
@@ -235,22 +241,39 @@ fn canonicalize_run_order(out: ManifoldOutput) -> ManifoldOutput {
       .find(|o| o.is_ne())
       .unwrap_or(Ordering::Equal)
   };
+  // ties are bit-identical positions, so chunked bounds merge to exactly the serial ones
+  let bounds = |tri: &[u32]| {
+    let (&first, rest) = tri.split_first()?;
+    let (mut lo, mut hi) = (pos(first), pos(first));
+    for &v in rest {
+      let p = pos(v);
+      if lex(p, lo).is_lt() {
+        lo = p;
+      }
+      if lex(p, hi).is_gt() {
+        hi = p;
+      }
+    }
+    Some((lo, hi))
+  };
+  let _sized = crate::par::sized(out.indices.len() as f32 * 0.004);
   let keys: Vec<_> = out
     .runs
     .iter()
     .map(|run| {
       let tri = &out.indices[run.start..run.end];
-      let (&first, rest) = tri.split_first()?;
-      let (mut lo, mut hi) = (pos(first), pos(first));
-      for &v in rest {
-        let p = pos(v);
-        if lex(p, lo).is_lt() {
-          lo = p;
-        }
-        if lex(p, hi).is_gt() {
-          hi = p;
-        }
-      }
+      let parts = crate::par::par_map(tri.len().div_ceil(GRAIN), 1, |c| {
+        bounds(&tri[c * GRAIN..tri.len().min((c + 1) * GRAIN)])
+      });
+      let (lo, hi) = parts
+        .into_iter()
+        .flatten()
+        .reduce(|(alo, ahi), (blo, bhi)| {
+          (
+            if lex(blo, alo).is_lt() { blo } else { alo },
+            if lex(bhi, ahi).is_gt() { bhi } else { ahi },
+          )
+        })?;
       Some((lo, hi, tri.len()))
     })
     .collect();
@@ -268,12 +291,12 @@ fn canonicalize_run_order(out: ManifoldOutput) -> ManifoldOutput {
 
   let n_verts = out.vert_props.len() / stride;
   let mut new_ix = vec![u32::MAX; n_verts];
-  let mut vert_props = Vec::with_capacity(out.vert_props.len());
-  let mut renumber = |v: u32, vert_props: &mut Vec<f32>| {
+  let mut old_ix = Vec::with_capacity(n_verts);
+  let mut renumber = |v: u32| {
     let slot = &mut new_ix[v as usize];
     if *slot == u32::MAX {
-      *slot = (vert_props.len() / stride) as u32;
-      vert_props.extend_from_slice(&out.vert_props[v as usize * stride..(v as usize + 1) * stride]);
+      *slot = old_ix.len() as u32;
+      old_ix.push(v as usize);
     }
     *slot
   };
@@ -282,9 +305,7 @@ fn canonicalize_run_order(out: ManifoldOutput) -> ManifoldOutput {
   for &r in &order {
     let run = &out.runs[r];
     let start = indices.len();
-    for &v in &out.indices[run.start..run.end] {
-      indices.push(renumber(v, &mut vert_props));
-    }
+    indices.extend(out.indices[run.start..run.end].iter().map(|&v| renumber(v)));
     runs.push(ManifoldRun {
       start,
       end: indices.len(),
@@ -292,8 +313,14 @@ fn canonicalize_run_order(out: ManifoldOutput) -> ManifoldOutput {
     });
   }
   for v in 0..n_verts as u32 {
-    renumber(v, &mut vert_props);
+    renumber(v);
   }
+  let mut vert_props = vec![0.; out.vert_props.len()];
+  crate::par::par_chunks_mut(&mut vert_props, GRAIN / 4 * stride, |c, chunk| {
+    for (dst, &v) in chunk.chunks_exact_mut(stride).zip(&old_ix[c * GRAIN / 4..]) {
+      dst.copy_from_slice(&out.vert_props[v * stride..(v + 1) * stride]);
+    }
+  });
   let remap = |vs: &[u32]| vs.iter().map(|&v| new_ix[v as usize]).collect::<Vec<_>>();
   ManifoldOutput {
     handle: out.handle,
@@ -310,15 +337,20 @@ pub fn interleave_props(raw: &OwnedIndexedMesh) -> Cow<'_, [f32]> {
   if raw.attrs.is_empty() {
     return Cow::Borrowed(&raw.vertices);
   }
-  let n = raw.vertices.len() / 3;
-  let lanes: usize = raw.attrs.iter().map(|a| a.arity).sum();
-  let mut out = Vec::with_capacity(n * (3 + lanes));
-  for i in 0..n {
-    out.extend_from_slice(&raw.vertices[i * 3..i * 3 + 3]);
-    for a in &raw.attrs {
-      out.extend_from_slice(&a.data[i * a.arity..(i + 1) * a.arity]);
+  const GRAIN: usize = 4096;
+  let stride = 3 + raw.attrs.iter().map(|a| a.arity).sum::<usize>();
+  let mut out = vec![0.; raw.vertices.len() / 3 * stride];
+  let _sized = crate::par::sized(out.len() as f32 * 0.002);
+  crate::par::par_chunks_mut(&mut out, GRAIN * stride, |c, chunk| {
+    for (i, dst) in (c * GRAIN..).zip(chunk.chunks_exact_mut(stride)) {
+      dst[..3].copy_from_slice(&raw.vertices[i * 3..i * 3 + 3]);
+      let mut at = 3;
+      for a in &raw.attrs {
+        dst[at..at + a.arity].copy_from_slice(&a.data[i * a.arity..(i + 1) * a.arity]);
+        at += a.arity;
+      }
     }
-  }
+  });
   Cow::Owned(out)
 }
 
@@ -588,24 +620,20 @@ pub fn manifold_output_to_mesh(
   const MIN_CUT_CREASE: f32 = 0.05;
   let orig_of_face = face_runs(out);
   let face_orig = |f: FaceKey| orig_of_face[f.ix() as usize];
-  let cuts: Vec<EdgeKey> = mesh
-    .edges
-    .iter()
-    .filter(|(_, e)| {
-      let [f0, f1] = e.faces[..] else {
-        return false;
-      };
-      face_orig(f0) != face_orig(f1)
-        && mesh.faces[f0]
-          .normal(&mesh.vertices)
-          .angle(&mesh.faces[f1].normal(&mesh.vertices))
-          > MIN_CUT_CREASE
-    })
-    .map(|(k, _)| k)
-    .collect();
-  for e in cuts {
-    mesh.edges[e].sharp = true;
-  }
+  let (faces, vertices) = (&mesh.faces, &mesh.vertices);
+  let _sized = crate::par::sized(mesh.edges.len() as f32 * 0.003);
+  let edges = mesh.edges.as_mut_slice().unwrap();
+  crate::par::par_chunks_mut(edges, 1 << 14, |_, edges| {
+    for e in edges {
+      if let [f0, f1] = e.faces[..] {
+        e.sharp |= face_orig(f0) != face_orig(f1)
+          && faces[f0]
+            .normal(vertices)
+            .angle(&faces[f1].normal(vertices))
+            > MIN_CUT_CREASE;
+      }
+    }
+  });
 
   if kept_seam {
     mesh.flags |= mesh_flags::NO_WELD;
@@ -640,7 +668,7 @@ pub(crate) fn apply_mesh_boolean_op(
     .map_err(|err| err.wrap("Error applying mesh boolean op"))?;
   let (a_layout, b_layout) = (a.manifold_handle.layout(), b.manifold_handle.layout());
   let (union, [(a_map, a_fill), (b_map, b_fill)]) = boolean_lanes(&a_layout, &b_layout, tag)?;
-  let encoded_output = apply_boolean(
+  let encoded_output = take_manifold_output(apply_boolean(
     a_handle,
     a.transform.as_slice(),
     &a_map,
@@ -651,7 +679,7 @@ pub(crate) fn apply_mesh_boolean_op(
     &b_fill,
     op as u8,
     handle_only,
-  );
+  ));
 
   let out = decode_manifold_output(&encoded_output);
   for m in [a, b] {
@@ -800,7 +828,7 @@ mod tests {
     indices: &[u32],
     runs: &[([f32; 12], bool, u32, u32)],
     merges: &[(u32, u32)],
-  ) -> Vec<u8> {
+  ) -> Vec<u32> {
     let mut words: Vec<u32> = vec![
       (vtx_props.len() as u32) / num_prop,
       indices.len() as u32 / 3,
@@ -826,7 +854,7 @@ mod tests {
     words.extend(runs.iter().map(|(_, _, id, _)| *id));
     words.extend(merges.iter().map(|(f, _)| *f));
     words.extend(merges.iter().map(|(_, t)| *t));
-    words.iter().flat_map(|w| w.to_ne_bytes()).collect()
+    words
   }
 
   /// The same two-run result, as Manifold returns it for either ID order of its operands,

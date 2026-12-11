@@ -1,4 +1,10 @@
-import ManifoldModule, { type Manifold, type ManifoldToplevel, type Mat4, type Vec3 } from 'manifold-3d';
+import ManifoldModule, {
+  type Manifold,
+  type ManifoldToplevel,
+  type Mat4,
+  type Mesh,
+  type Vec3,
+} from 'manifold-3d';
 import { geoscript_par_begin, geoscript_par_end, geoscript_par_wake, type HelperDep } from './kernelHost';
 
 // The wasm URL is configured by the caller via `setManifoldWasmURL` rather than
@@ -114,52 +120,84 @@ export const drop_mesh_handle = (handle: number) => {
 
 const HEADER_WORDS = 6;
 
+type MeshArrays = Pick<
+  Mesh,
+  | 'numProp'
+  | 'vertProperties'
+  | 'triVerts'
+  | 'runIndex'
+  | 'runOriginalID'
+  | 'runTransform'
+  | 'mergeFromVert'
+  | 'mergeToVert'
+> & { runFlags?: Uint8Array };
+
+/** The output `fill_manifold_output` copies into Rust next; `views` point into the Manifold heap. */
+let staged: { header: Uint32Array; mesh: MeshArrays | null; views: boolean } = {
+  header: new Uint32Array(HEADER_WORDS),
+  mesh: null,
+  views: false,
+};
+
 /** Registers `manifold` under a new handle unless `existingHandle` is given; on a throw it's left
- *  unregistered and still the caller's to free. */
-const encodeManifoldMesh = (manifold: Manifold, handleOnly: boolean, existingHandle?: number) => {
+ *  unregistered and still the caller's to free. Returns the header Rust sizes its copy from.
+ *  `views` skips copying the mesh out of the Manifold heap, so nothing may touch the heap's
+ *  retained mesh before the fill. */
+const stageManifoldMesh = (
+  manifold: Manifold,
+  handleOnly: boolean,
+  existingHandle?: number,
+  views = true
+) => {
   const handle = existingHandle ?? getNewHandle();
-  const encoded = handleOnly ? encodeHandle(handle) : encodeMesh(manifold, handle);
+  const mesh: MeshArrays | null = handleOnly
+    ? null
+    : views
+      ? (manifold as Manifold & { _GetMeshViews(): MeshArrays })._GetMeshViews()
+      : manifold.getMesh();
+  const numRun = mesh?.runOriginalID.length ?? 0;
+  const header = new Uint32Array(
+    mesh
+      ? [
+          mesh.vertProperties.length / mesh.numProp,
+          mesh.triVerts.length / 3,
+          handle,
+          mesh.numProp,
+          numRun,
+          mesh.mergeFromVert.length,
+        ]
+      : [0, 0, handle, 0, 0, 0]
+  );
   if (existingHandle === undefined) {
     MeshHandles.set(handle, manifold);
   }
-  return encoded;
+  return { header, mesh, views: views && !handleOnly };
 };
 
-const encodeHandle = (handle: number) => {
-  const u32View = new Uint32Array(HEADER_WORDS);
-  u32View[2] = handle;
-  return new Uint8Array(u32View.buffer);
+const stage = (manifold: Manifold, handleOnly: boolean, existingHandle?: number) => {
+  staged = stageManifoldMesh(manifold, handleOnly, existingHandle);
+  return staged.header;
 };
 
 // Layout is documented on the Rust side: `mesh_boolean.rs::decode_manifold_output`.
-const encodeMesh = (manifold: Manifold, handle: number) => {
-  const outMesh = manifold.getMesh();
-  const { numProp, vertProperties, triVerts, runIndex, runTransform, runOriginalID } = outMesh;
-  const { mergeFromVert, mergeToVert } = outMesh;
-  const vtxCount = vertProperties.length / numProp;
-  const triangleCount = triVerts.length / 3;
-  const numRun = outMesh.numRun;
-  const runIndexLen = numRun > 0 ? numRun + 1 : 0;
-
-  const words =
-    HEADER_WORDS +
-    vertProperties.length +
-    triVerts.length +
-    runIndexLen +
-    numRun * 12 +
-    numRun * 2 +
-    mergeFromVert.length * 2;
-  const buffer = new ArrayBuffer(words * 4);
-  const u32View = new Uint32Array(buffer);
-  const f32View = new Float32Array(buffer);
-  u32View.set([vtxCount, triangleCount, handle, numProp, numRun, mergeFromVert.length]);
+export const fill_manifold_output = (u32View: Uint32Array) => {
+  const { header, mesh, views } = staged;
+  staged = { header, mesh: null, views: false };
+  u32View.set(header);
+  if (!mesh) return;
+  const f32View = new Float32Array(u32View.buffer, u32View.byteOffset, u32View.length);
+  const { vertProperties, triVerts, runIndex, runTransform, runOriginalID, mergeFromVert, mergeToVert } =
+    mesh;
+  const numRun = header[4];
   let at = HEADER_WORDS;
   f32View.set(vertProperties, at);
   at += vertProperties.length;
   u32View.set(triVerts, at);
   at += triVerts.length;
-  u32View.set(runIndex.subarray(0, runIndexLen), at);
-  at += runIndexLen;
+  if (numRun > 0) {
+    u32View.set(runIndex.subarray(0, numRun + 1), at);
+    at += numRun + 1;
+  }
   for (let run = 0; run < numRun; run += 1) {
     if (runTransform.length >= (run + 1) * 12) {
       f32View.set(runTransform.subarray(run * 12, run * 12 + 12), at);
@@ -169,16 +207,16 @@ const encodeMesh = (manifold: Manifold, handle: number) => {
     at += 12;
   }
   for (let run = 0; run < numRun; run += 1) {
-    u32View[at + run] = outMesh.backside(run) ? 1 : 0;
+    u32View[at + run] = (mesh.runFlags?.[run] ?? 0) & 1;
   }
   at += numRun;
   u32View.set(runOriginalID.subarray(0, numRun), at);
   at += numRun;
   u32View.set(mergeFromVert, at);
-  at += mergeFromVert.length;
-  u32View.set(mergeToVert, at);
-
-  return new Uint8Array(buffer);
+  u32View.set(mergeToVert, at + mergeFromVert.length);
+  if (views) {
+    (ManifoldWasm as ManifoldToplevel & { _ReleaseMeshViews(): void })._ReleaseMeshViews();
+  }
 };
 
 let lastErr = '';
@@ -244,7 +282,7 @@ export const apply_boolean = (
   bFill: Float32Array,
   op: BooleanOperation,
   handleOnly: boolean
-): Uint8Array => {
+): Uint32Array => {
   if (!ManifoldWasm) {
     throw new Error('Manifold Wasm not initialized');
   }
@@ -280,18 +318,18 @@ export const apply_boolean = (
       }
     })();
     temps.add(out);
-    const encoded = encodeManifoldMesh(out, handleOnly);
+    const header = stage(out, handleOnly);
     temps.delete(out);
-    return encoded;
+    return header;
   } finally {
     temps.forEach(m => m.delete());
   }
 };
 
-/** Encodes a fresh manifold for Rust, freeing it if encoding fails. */
-const encodeOwned = (manifold: Manifold) => {
+/** Stages a fresh manifold for Rust, freeing it if that fails. */
+const stageOwned = (manifold: Manifold) => {
   try {
-    return encodeManifoldMesh(manifold, false);
+    return stage(manifold, false);
   } catch (err) {
     manifold.delete();
     throw err;
@@ -308,14 +346,14 @@ export const simplify = (handle: number, tolerance: number) => {
     throw new Error(`No mesh found for handle ${handle}`);
   }
 
-  return encodeOwned(mesh.simplify(tolerance));
+  return stageOwned(mesh.simplify(tolerance));
 };
 
 /** Read the importer's normalized mesh without duplicating ownership of its Manifold handle. */
-export const read_manifold_mesh = (handle: number): Uint8Array => {
+export const read_manifold_mesh = (handle: number): Uint32Array => {
   const mesh = MeshHandles.get(handle);
   if (!mesh) throw new Error(`No mesh found for handle ${handle}`);
-  return encodeManifoldMesh(mesh, false, handle);
+  return stage(mesh, false, handle);
 };
 
 export const convex_hull = (verts: Float32Array) => {
@@ -329,7 +367,7 @@ export const convex_hull = (verts: Float32Array) => {
   for (let i = 0; i < verts.length; i += 3) {
     vec3s.push([verts[i], verts[i + 1], verts[i + 2]]);
   }
-  return encodeOwned(Manifold.hull(vec3s));
+  return stageOwned(Manifold.hull(vec3s));
 };
 
 /**
@@ -365,7 +403,7 @@ export const compute_convex_hull_mesh = (
   }
 };
 
-let splitOutput: [Uint8Array, Uint8Array] = [new Uint8Array(), new Uint8Array()];
+let splitOutput: (typeof staged)[] = [];
 
 export const split_by_plane = (
   handle: number,
@@ -387,11 +425,12 @@ export const split_by_plane = (
   let halves: Manifold[] = [];
   try {
     halves = mesh.splitByPlane([planeNormalX, planeNormalY, planeNormalZ], planeOffset);
-    const aEncoded = encodeManifoldMesh(halves[0], false);
+    // both are held until read, so neither can be a view of the heap's one retained mesh
+    const a = stageManifoldMesh(halves[0], false, undefined, false);
     halves.shift();
-    const bEncoded = encodeManifoldMesh(halves[0], false);
+    const b = stageManifoldMesh(halves[0], false, undefined, false);
     halves.shift();
-    splitOutput = [aEncoded, bEncoded];
+    splitOutput = [a, b];
   } finally {
     halves.forEach(m => m.delete());
     mesh.delete();
@@ -399,11 +438,11 @@ export const split_by_plane = (
 };
 
 /** Each output is read once, so it's released as it's handed over. */
-export const get_split_output = (i: number): Uint8Array => {
+export const get_split_output = (i: number): Uint32Array => {
   if (i !== 0 && i !== 1) {
     throw new Error('split produces exactly two outputs; split ix must be 0 or 1');
   }
-  const out = splitOutput[i];
-  splitOutput[i] = new Uint8Array();
-  return out;
+  staged = splitOutput[i];
+  splitOutput[i] = { header: staged.header, mesh: null, views: false };
+  return staged.header;
 };

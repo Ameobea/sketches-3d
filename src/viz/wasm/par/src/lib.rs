@@ -516,12 +516,12 @@ pub fn par_join<A: Send, B: Send>(
   )
 }
 
-/// Runs `f` with regions forced inline, for comparing against the parallel result.
-#[cfg(not(target_arch = "wasm32"))]
+/// Runs `f` with the regions it opens forced inline: for comparing against the parallel result, or
+/// for work already spread across threads one level up.
 pub fn serially<T>(f: impl FnOnce() -> T) -> T {
-  INLINE.set(true);
+  let was = INLINE.replace(true);
   let out = f();
-  INLINE.set(false);
+  INLINE.set(was);
   out
 }
 

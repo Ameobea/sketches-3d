@@ -55,7 +55,7 @@ const instantiate = ({ module, memory }: HelperInstance): Run => {
         : name === '__wbindgen_init_externref_table'
           ? () => {}
           : name.includes('geoscript_par_wake')
-            ? () => wakeHelpers(ctl)
+            ? () => wakeHelpers(ctl, tokens)
             : () => {
                 throw new Error(`kernel helper called import ${name}`);
               };
@@ -99,7 +99,7 @@ const instantiateDep = (dep: Dep): Run | undefined => {
     emscripten_resize_heap: grow,
     emscripten_get_now: () => performance.now(),
     emscripten_date_now: () => Date.now(),
-    geoscript_par_wake: () => wakeHelpers(ctl),
+    geoscript_par_wake: () => wakeHelpers(ctl, tokens),
   };
   const imports: Record<string, Record<string, WebAssembly.ImportValue>> = {};
   for (const { module: ns, name, kind } of WebAssembly.Module.imports(dep.module)) {
@@ -142,7 +142,6 @@ const takeSeat = (region: Int32Array) => {
 
 const scan = () => {
   let ran = false;
-  let starved = false;
   for (const [slot, a] of attached) {
     const base = slotBase(slot);
     Atomics.add(ctl, base + REFS, 1);
@@ -171,27 +170,19 @@ const scan = () => {
         Atomics.store(whereabouts, index, 0);
       } else {
         Atomics.sub(region, REGION_INSIDE, 1);
-        starved = true;
       }
     }
     Atomics.sub(ctl, base + REFS, 1);
     Atomics.notify(ctl, base + REFS);
   }
-  return { ran, starved };
+  return ran;
 };
 
-/**
- * `waitAsync` rather than a blocking wait so attach/detach messages still get through. A starved
- * helper also wakes on the next core release, so a region picks up cores that free while it
- * runs. The wait that loses the race stays queued until its futex is next notified, which is
- * why both futexes are always notified without a count.
- */
+/** `waitAsync` rather than a blocking wait so attach/detach messages still get through. */
 const park = () => {
   for (;;) {
     const seq = Atomics.load(ctl, 0);
-    const released = Atomics.load(tokens, 0);
-    const { ran, starved } = scan();
-    if (ran) {
+    if (scan()) {
       for (const until = performance.now() + LINGER_MS; Atomics.load(ctl, 0) === seq;) {
         if (performance.now() > until) {
           break;
@@ -203,12 +194,9 @@ const park = () => {
       releaseCores(tokens, owner, 1);
       held = false;
     }
-    const waits = [Atomics.waitAsync(ctl, 0, seq)];
-    if (starved) {
-      waits.push(Atomics.waitAsync(tokens, 0, released));
-    }
-    if (waits.every(w => w.async)) {
-      void Promise.race(waits.map(w => w.value)).then(park);
+    const wait = Atomics.waitAsync(ctl, 0, seq);
+    if (wait.async) {
+      void wait.value.then(park);
       return;
     }
   }

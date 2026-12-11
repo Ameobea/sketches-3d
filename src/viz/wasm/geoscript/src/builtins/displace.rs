@@ -21,11 +21,15 @@ use crate::{
   mesh_ops::{
     displace::{coincident_groups, edge_dir, extrude_region, face_dir, group_dir},
     mesh_ops::{has_full_shading_normals, refresh_stale_normals},
-    refine::{refine_field, refine_region, Crease, Lanes, Offer, Refine, Region, Site},
+    refine::{
+      refine_field, refine_region_with, Crease, CreaseHook, Lanes, Offer, Refine, Region, Site,
+      Waves,
+    },
     surface_chart::surface_chart,
     tessellate_polygon::clear_straddle,
   },
   take_mesh_data,
+  tex_vectorize::MIN_TEXELS,
   vertex_cb::VertexCb,
   ArgRef, Callable, ErrorStack, EvalCtx, MeshHandle, MeshShell, Sym, Value,
 };
@@ -122,6 +126,31 @@ impl<'a> Height<'a> {
   }
 }
 
+impl Height<'_> {
+  /// `at` over many `(pos, normal)` points (and their `dist`s) in one vectorized pass, where the
+  /// callback allows it.
+  fn at_all(
+    &self,
+    ctx: &EvalCtx,
+    pts: &[(Vec3, Vec3)],
+    dist: Option<&[f32]>,
+  ) -> Option<Result<Vec<f32>, ErrorStack>> {
+    let Self::Cb(cb) = self else { return None };
+    let arities: &[u8] = if dist.is_some() { &[3, 3, 1] } else { &[3, 3] };
+    let planes = cb.eval_points(ctx, pts.len(), arities, |i, j| match i {
+      0 => pts[j].0,
+      1 => pts[j].1,
+      _ => Vec3::new(dist.unwrap()[j], 0., 0.),
+    })?;
+    Some(planes.and_then(|planes| match &planes[..] {
+      [hs] => hs.iter().map(|&h| Self::num(Value::Float(h))).collect(),
+      _ => Err(ErrorStack::new(
+        "height callback must return a finite number",
+      )),
+    }))
+  }
+}
+
 fn unit(d: Vec3) -> Vec3 {
   d.try_normalize(1e-6).unwrap_or_default()
 }
@@ -162,6 +191,22 @@ enum Dist<'a> {
 }
 
 impl Dist<'_> {
+  fn at_all(
+    &self,
+    ctx: &EvalCtx,
+    m: &LinkedMesh<()>,
+    probes: &[(Vec3, Site)],
+  ) -> Result<Vec<f32>, ErrorStack> {
+    if let Self::Field(src, thr) = self {
+      if let Some(vals) = src.at_all(ctx, m, probes) {
+        return Ok(vals?.into_iter().map(|v| v - thr).collect());
+      }
+    }
+    (probes.iter())
+      .map(|(p, site)| self.at(ctx, m, *p, site))
+      .collect()
+  }
+
   fn at_vertex(&self, ctx: &EvalCtx, m: &LinkedMesh<()>, k: VertexKey) -> Result<f32, ErrorStack> {
     match self {
       Self::Field(src, thr) => Ok(src.at_vertex(ctx, m, k)? - thr),
@@ -232,15 +277,36 @@ fn refine_height(
     true => unit(group_dir(out, &[k], |_| true)),
     false => Vec3::zeros(),
   };
+  let site_normal = |m: &LinkedMesh<()>, site: &Site| match *site {
+    _ if !reads_normal => Vec3::zeros(),
+    Site::Edge(g) => unit(edge_dir(m, g)),
+    Site::Face(f) => unit(face_dir(m, f)),
+  };
   let sample = |m: &LinkedMesh<()>, p: Vec3, site: Site| -> Result<Lanes, ErrorStack> {
     let d = dist_at(dist, ctx, m, p, &site)?;
-    let n = match site {
-      _ if !reads_normal => Vec3::zeros(),
-      Site::Edge(g) => unit(edge_dir(m, g)),
-      Site::Face(f) => unit(face_dir(m, f)),
-    };
-    Ok([height.at(ctx, p, n, d).map_err(wrap_err)?, 0., 0., 0.])
+    let h = height.at(ctx, p, site_normal(m, &site), d);
+    Ok([h.map_err(wrap_err)?, 0., 0., 0.])
   };
+  let wave = |m: &LinkedMesh<()>, probes: &[(Vec3, Site)]| -> Result<Vec<Lanes>, ErrorStack> {
+    let pts: Vec<_> = (probes.iter())
+      .map(|(p, site)| (*p, site_normal(m, site)))
+      .collect();
+    let ds = dist.map(|d| d.at_all(ctx, m, probes)).transpose()?;
+    let hs = height.at_all(ctx, &pts, ds.as_deref()).unwrap();
+    Ok(
+      hs.map_err(wrap_err)?
+        .into_iter()
+        .map(|h| [h, 0., 0., 0.])
+        .collect(),
+    )
+  };
+  let trial = [(Vec3::zeros(), Vec3::y()); MIN_TEXELS];
+  let trial_dist = dist.map(|_| [0.; MIN_TEXELS]);
+  let vectorized = matches!(
+    height.at_all(ctx, &trial, trial_dist.as_ref().map(|d| &d[..])),
+    Some(Ok(_))
+  );
+  let probes = Waves(sample, vectorized.then_some(wave));
 
   let creases = RefCell::new(Creases::default());
   let closure = match callback {
@@ -251,12 +317,12 @@ fn refine_height(
     _ => None,
   };
   let Some(closure) = closure else {
-    refine_region(out, xf, vals, r, None, region, None, sample)?;
+    refine_region_with(out, xf, vals, r, None, region, None, probes)?;
     return Ok(creases.into_inner());
   };
   let guards = extract_guards(ctx, closure).map(|g| Rc::new(Callable::Closure(g)));
   if guards.is_none() && !dist.is_some_and(Dist::has_features) {
-    refine_region(out, xf, vals, r, None, region, None, sample)?;
+    refine_region_with(out, xf, vals, r, None, region, None, probes)?;
     return Ok(creases.into_inner());
   }
   let fixed: &[&str] = match dist {
@@ -315,6 +381,56 @@ fn refine_height(
     region
       .as_ref()
       .is_none_or(|r| faces.iter().any(|f| r.contains(f)))
+  };
+
+  // The heights a sweep over every edge by its ends (sweep 0 below) will want for its slope
+  // tests, by edge ends, normal and position along it: evaluated ahead in one vectorized pass,
+  // as the mesh stands. Whatever the sweep has changed by the time it gets there misses and is
+  // evaluated as usual.
+  const SPAN: f32 = 0.05;
+  let bent: RefCell<FxHashMap<([u32; 3], [u32; 3], [u32; 3], u32), [f32; 3]>> = RefCell::default();
+  let foresee = |out: &LinkedMesh<()>, region: &Option<&mut FxHashSet<FaceKey>>| {
+    let mut bent = bent.borrow_mut();
+    bent.clear();
+    if !vectorized || dist.is_some() {
+      return;
+    }
+    let (mut keys, mut pts) = (Vec::new(), Vec::new());
+    for (ek, e) in out
+      .edges
+      .iter()
+      .filter(|(_, e)| in_region(region, &e.faces))
+    {
+      let [mut a, mut b] = e.vertices;
+      if bits(out.vertices[a].position) > bits(out.vertices[b].position) {
+        std::mem::swap(&mut a, &mut b);
+      }
+      let (pa, pb) = (out.vertices[a].position, out.vertices[b].position);
+      let (Some(ga), Some(gb)) = (guards_at(out, a), guards_at(out, b)) else {
+        continue;
+      };
+      let n = match reads_normal {
+        true => unit(edge_dir(out, &[ek])),
+        false => Vec3::zeros(),
+      };
+      for (&g0, &g1) in ga
+        .iter()
+        .zip(&gb)
+        .filter(|(g0, g1)| clear_straddle(**g0, **g1))
+      {
+        let t = 0. + g0 / (g0 - g1) * (1. - 0.);
+        let span = SPAN.min(t).min(1. - t);
+        keys.push((bits(pa), bits(pb), bits(n), t.to_bits()));
+        pts.extend([t + span, t - span, t].map(|t| (pa.lerp(&pb, t), n)));
+      }
+    }
+    if pts.len() < MIN_TEXELS {
+      return;
+    }
+    // A point the sweep would never have reached may be one the callback fails at.
+    if let Some(Ok(hs)) = height.at_all(ctx, &pts, None) {
+      bent.extend(keys.into_iter().zip(hs.as_chunks().0.iter().copied()));
+    }
   };
 
   let proven = Cell::new(0u16);
@@ -436,10 +552,15 @@ fn refine_height(
     // hash's `floor`, two runs of one smooth outline), so a crossing counts only if the
     // height's slope really jumps there: its second difference over a tenth of the edge, about
     // the guard's secant root.
-    const SPAN: f32 = 0.05;
     const MIN_SLOPE_JUMP: f32 = 0.15;
     let bends = |t: f32| -> Result<f32, ErrorStack> {
       let span = SPAN.min(t).min(1. - t);
+      if let Some([up, down, at]) = bent
+        .borrow()
+        .get(&(bits(pa), bits(pb), bits(n), t.to_bits()))
+      {
+        return Ok(((up + down - 2. * at) / (span * len)).abs());
+      }
       let h = |t: f32| {
         height
           .at(ctx, pa.lerp(&pb, t), n, d_at(t)?)
@@ -709,16 +830,8 @@ fn refine_height(
           }
         }
       };
-      refine_region(
-        out,
-        xf,
-        vals,
-        r,
-        None,
-        region.as_deref_mut(),
-        Some(&mut hook),
-        sample,
-      )?;
+      let hook = Some(&mut hook as CreaseHook);
+      refine_region_with(out, xf, vals, r, None, region.as_deref_mut(), hook, probes)?;
     }
     // The second sweep costs a few callback calls per edge near a crease: worth it over the
     // region of an `emboss`, too slow over a whole displaced mesh. The halves of an edge it
@@ -732,6 +845,9 @@ fn refine_height(
       by_pos.entry(bits(v.position)).or_default().push(k);
     }
     drop(by_pos);
+    if sweep == 0 {
+      foresee(out, &region);
+    }
     let mut edges: Vec<_> = out.edges.versioned_keys().collect();
     while !edges.is_empty() {
       let mut split = false;

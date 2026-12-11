@@ -120,8 +120,8 @@ pub(crate) fn baked_model_mesh(name: &str) -> Result<LinkedMesh<()>, ErrorStack>
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen(module = "src/geoscript/manifold")]
 extern "C" {
-  pub fn simplify(handle: usize, tolerance: f32) -> Vec<u8>;
-  pub fn convex_hull(verts: &[f32]) -> Vec<u8>;
+  pub fn simplify(handle: usize, tolerance: f32) -> Vec<u32>;
+  pub fn convex_hull(verts: &[f32]) -> Vec<u32>;
   pub fn split_by_plane(
     handle: usize,
     transform: &[f32],
@@ -130,7 +130,7 @@ extern "C" {
     plane_normal_z: f32,
     plane_offset: f32,
   );
-  pub fn get_split_output(split_ix: usize) -> Vec<u8>;
+  pub fn get_split_output(split_ix: usize) -> Vec<u32>;
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -448,7 +448,8 @@ fn simplify_manifold(mesh: &MeshHandle, tolerance: f32) -> Result<MeshHandle, Er
       err
     }
   })?;
-  let encoded_output = simplify(handle, tolerance);
+  let encoded_output =
+    crate::mesh_ops::mesh_boolean::take_manifold_output(simplify(handle, tolerance));
 
   let layout = mesh.manifold_handle.layout();
   let out = crate::mesh_ops::mesh_boolean::decode_manifold_output(&encoded_output);
@@ -477,7 +478,7 @@ pub fn convex_hull_from_verts(verts: &[Vec3]) -> Result<MeshHandle, ErrorStack> 
 
   let verts = unsafe { std::slice::from_raw_parts(verts.as_ptr() as *const f32, verts.len() * 3) };
 
-  let encoded_output = convex_hull(verts);
+  let encoded_output = crate::mesh_ops::mesh_boolean::take_manifold_output(convex_hull(verts));
   let out = crate::mesh_ops::mesh_boolean::decode_manifold_output(&encoded_output);
   let out_mesh = crate::mesh_ops::mesh_boolean::manifold_output_to_mesh(&out, &[], false);
   Ok(MeshHandle {
@@ -544,7 +545,7 @@ pub fn split_mesh_by_plane(
   let mut sharp = super::sharp_edges::SharpEdges::default();
   sharp.add(&mesh.mesh, &mesh.transform);
   let half = |ix: usize| {
-    let encoded = get_split_output(ix);
+    let encoded = crate::mesh_ops::mesh_boolean::take_manifold_output(get_split_output(ix));
     let out = crate::mesh_ops::mesh_boolean::decode_manifold_output(&encoded);
     // With normals to keep, the cap stays unwelded from the surface it cuts: its vertices need
     // the cap's own.

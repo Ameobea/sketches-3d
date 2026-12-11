@@ -106,7 +106,7 @@ fn protect_problem_regions(
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen(module = "src/geoscript/manifold")]
 extern "C" {
-  fn read_manifold_mesh(handle: usize) -> Vec<u8>;
+  fn read_manifold_mesh(handle: usize) -> Vec<u32>;
 }
 
 /// Remap directly by vertex identity. This preserves missing values and channel policies too.
@@ -354,7 +354,7 @@ fn simplify_impl(
     // before Manifold simplification. Normalize only on the failed path, then still decimate
     // with meshoptimizer; the common well-formed input avoids importing the dense source.
     let handle = mesh.get_or_create_handle()?;
-    let encoded = read_manifold_mesh(handle);
+    let encoded = super::mesh_boolean::take_manifold_output(read_manifold_mesh(handle));
     let decoded = super::mesh_boolean::decode_manifold_output(&encoded);
     let cleaned = MeshHandle {
       mesh: Rc::new(super::mesh_boolean::manifold_output_to_mesh(

@@ -7,6 +7,7 @@ import {
   REFS,
   helperCtlLength,
   slotBase,
+  wakeHelpers,
   type HelperCtl,
   type HelperDep,
   type HelperInstance,
@@ -99,6 +100,7 @@ const reap = (slot: number, owner: number) => {
     helpers![i] = spawnHelper(i);
   });
   releaseCores(getCoreTokens(), owner);
+  wakeHelpers(getHelperCtl());
   Atomics.store(getHelperCtl(), slotBase(slot) + JOB, 0);
   Atomics.store(getHelperCtl(), slotBase(slot) + REFS, 0);
   taken.delete(slot);
@@ -107,6 +109,7 @@ const reap = (slot: number, owner: number) => {
 /** For a terminated instance, possibly mid-region: helpers still in it stop claiming. */
 export const releaseHelperSlot = (slot: number, owner: number) => {
   releaseCores(getCoreTokens(), owner);
+  wakeHelpers(getHelperCtl());
   const job = Atomics.exchange(getHelperCtl(), slotBase(slot) + JOB, 0);
   const instance = attached.get(slot);
   if (instance) {

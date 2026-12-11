@@ -475,7 +475,7 @@ fn bff_uvs(
       split.merge_vertices_by_distance(0.0001);
     }
     split.mark_edge_sharpness(sharp_threshold_rad);
-    split.separate_normals_and_finalize(false, false, false)
+    split.separate_normals_and_finalize()
   } else {
     mesh.mesh.to_raw_indexed(false, false, false)
   };

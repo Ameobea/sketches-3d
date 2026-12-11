@@ -7,10 +7,10 @@ use geoscript::{
   eval_resolved_program,
   materials::Material,
   optimizer::optimize_ast,
-  parse_program_src, parse_program_with_prefix, prelude_for_kind, traverse_fn_calls,
+  par, parse_program_src, parse_program_with_prefix, prelude_for_kind, traverse_fn_calls,
   value_json::{serialize_bindings_to_json, serialize_value_to_json},
-  ErrorStack, EvalCtx, GizmoKind, InjectedTextureParams, Mat4, Program, Scope, Sym, TextureFilter,
-  TextureFormat, TextureHandle, TextureWrap, Value,
+  ErrorStack, EvalCtx, GizmoKind, InjectedTextureParams, Mat4, Program, RenderedMesh, Scope, Sym,
+  TextureFilter, TextureFormat, TextureHandle, TextureWrap, Value,
 };
 use js_sys::{Float32Array, Uint32Array, Uint8Array};
 use mesh::attrs;
@@ -132,6 +132,10 @@ fn complete_partial_normals(mesh: &mut mesh::LinkedMesh<()>, sharp_angle_rads: f
   true
 }
 
+/// Single-threaded µs per face of a whole finalize, for `par::sized`.
+const FINALIZE_US: f32 = 0.4;
+const SMALL_FACES: usize = 20_000;
+
 impl GeoscriptReplCtx {
   pub fn convert_rendered_meshes(&mut self) {
     self.output_meshes.clear();
@@ -152,68 +156,117 @@ impl GeoscriptReplCtx {
         && mesh.shading_normals.len() == mesh.vertices.len())
         || complete_partial_normals(&mut mesh, sharp_angle);
       let skip_weld = mesh.has_flag(mesh_flags::NO_WELD) || complete_normals;
-
-      if !skip_weld {
-        let merged_count = mesh.merge_vertices_by_distance(0.0001);
-        if merged_count > 0 {
-          ::log::info!("Merged {merged_count} vertices in mesh");
-        }
-      }
-      if !complete_normals {
+      let merged = if skip_weld {
+        0
+      } else {
+        mesh.merge_vertices_by_distance(0.0001)
+      };
+      let out = if !complete_normals {
         mesh.mark_edge_sharpness(sharp_angle);
         // `mesh` is finalize's own, so the consuming finalize's inconsistent topology never
         // escapes.
-        mesh.separate_normals_and_finalize(true, false, false)
+        mesh.separate_normals_and_finalize()
       } else {
-        mesh.to_raw_indexed(true, false, false)
-      }
+        mesh.to_raw_indexed_par()
+      };
+      (out, merged)
     };
 
     let rendered_meshes = std::mem::take(&mut *self.geo_ctx.rendered_meshes.inner.borrow_mut());
     // Keyed by source-mesh address. A source consumed in place had no other holder, so its freed
     // address can't come back as a later entry's still-live source.
-    let mut finalized: FxHashMap<*const mesh::LinkedMesh<()>, (Rc<OwnedIndexedMesh>, u32)> =
-      FxHashMap::default();
+    let mut geom_ids: FxHashMap<*const mesh::LinkedMesh<()>, u32> = FxHashMap::default();
+    let mut geoms: Vec<Option<Rc<OwnedIndexedMesh>>> = Vec::new();
+    let mut pending = Vec::new();
     let prev_finalized = std::mem::take(&mut self.finalized_meshes);
     let bits = sharp_angle.to_bits();
-    for rendered in rendered_meshes {
-      let handle = rendered.mesh;
-      let transform = handle.transform;
-      let mesh_material = handle.material.clone();
-      let key = Rc::as_ptr(&handle.mesh);
-      let next_id = finalized.len() as u32;
-      let (owned_mesh, geom_id) = match finalized.get(&key) {
-        Some(hit) => hit.clone(),
-        None => {
-          let reused = match prev_finalized.get(&key) {
-            Some((_, b, owned)) if *b == bits => Some(Rc::clone(owned)),
-            _ => None,
-          };
-          let owned = match reused {
-            Some(owned) => {
-              let entry = (Rc::clone(&handle.mesh), bits, Rc::clone(&owned));
-              self.finalized_meshes.insert(key, entry);
-              owned
-            }
-            None => match Rc::try_unwrap(handle)
-              .map_or_else(|h| Err(Rc::clone(&h.mesh)), |h| Rc::try_unwrap(h.mesh))
-            {
-              // Sole holder: nothing can re-render this source next run, so it's finalized in
-              // place rather than cloned and kept.
-              Ok(mesh) => Rc::new(finalize(mesh)),
-              Err(src) => {
-                let owned = Rc::new(finalize((*src).clone()));
-                self
-                  .finalized_meshes
-                  .insert(key, (src, bits, Rc::clone(&owned)));
-                owned
-              }
-            },
-          };
-          finalized.insert(key, (Rc::clone(&owned), next_id));
-          (owned, next_id)
+    let rendered_meshes: Vec<_> = rendered_meshes
+      .into_iter()
+      .map(|rendered| {
+        let RenderedMesh {
+          mesh: handle,
+          source_module,
+          mesh_id,
+          export_attrs,
+          default_material,
+        } = rendered;
+        let material = handle.material.clone().or(default_material);
+        let out = (
+          handle.transform,
+          material,
+          export_attrs,
+          source_module,
+          mesh_id,
+        );
+        let key = Rc::as_ptr(&handle.mesh);
+        if let Some(&id) = geom_ids.get(&key) {
+          return (out, id);
         }
-      };
+        let id = geoms.len() as u32;
+        geom_ids.insert(key, id);
+        match prev_finalized.get(&key) {
+          Some((_, b, owned)) if *b == bits => {
+            let entry = (Rc::clone(&handle.mesh), bits, Rc::clone(owned));
+            self.finalized_meshes.insert(key, entry);
+            geoms.push(Some(Rc::clone(owned)));
+          }
+          _ => {
+            geoms.push(None);
+            pending.push((id, handle));
+          }
+        }
+        (out, id)
+      })
+      .collect();
+    // Sole holder: nothing can re-render such a source next run, so it's finalized in place
+    // rather than cloned and kept.
+    let jobs: Vec<_> = pending
+      .into_iter()
+      .map(|(id, handle)| {
+        let src = Rc::try_unwrap(handle)
+          .map_or_else(|h| Err(Rc::clone(&h.mesh)), |h| Rc::try_unwrap(h.mesh));
+        let faces = src
+          .as_ref()
+          .map_or_else(|rc| rc.faces.len(), |m| m.faces.len());
+        (id, faces, src.map(|m| std::sync::Mutex::new(Some(m))))
+      })
+      .collect();
+    let srcs: Vec<_> = jobs
+      .iter()
+      .map(|(_, _, src)| src.as_ref().map_err(|rc| &**rc))
+      .collect();
+    let run = |j: usize| match srcs[j] {
+      Ok(sole) => finalize(sole.lock().unwrap().take().unwrap()),
+      Err(shared) => finalize(shared.par_clone()),
+    };
+    // Small meshes are finalized side by side with their own kernels inline: forking inside each
+    // would cost more than it saves. Big ones go one at a time, parallel within.
+    let (small, big): (Vec<_>, Vec<_>) = (0..jobs.len()).partition(|&j| jobs[j].1 < SMALL_FACES);
+    let mut done: Vec<_> = (0..jobs.len()).map(|_| None).collect();
+    {
+      let _sized = par::sized(small.iter().map(|&j| jobs[j].1).sum::<usize>() as f32 * FINALIZE_US);
+      let outs = par::par_map(small.len(), 1, |i| par::serially(|| run(small[i])));
+      for (&j, out) in small.iter().zip(outs) {
+        done[j] = Some(out);
+      }
+    }
+    for j in big {
+      done[j] = Some(run(j));
+    }
+    for ((id, _, src), (out, merged)) in jobs.into_iter().zip(done.into_iter().flatten()) {
+      if merged > 0 {
+        ::log::info!("Merged {merged} vertices in mesh");
+      }
+      let owned = Rc::new(out);
+      if let Err(src) = src {
+        self
+          .finalized_meshes
+          .insert(Rc::as_ptr(&src), (src, bits, Rc::clone(&owned)));
+      }
+      geoms[id as usize] = Some(owned);
+    }
+    for ((transform, material, export_attrs, source_module, mesh_id), geom_id) in rendered_meshes {
+      let owned_mesh = Rc::clone(geoms[geom_id as usize].as_ref().unwrap());
       // Every attr stays on the output; the host fetches the listed ones plus whatever the
       // mesh's material declares.
       let listed_attrs = owned_mesh
@@ -221,7 +274,7 @@ impl GeoscriptReplCtx {
         .iter()
         .map(|a| {
           attrs::known(&a.name).is_some_and(|s| s.export_default)
-            || rendered.export_attrs.iter().any(|n| *n == a.name)
+            || export_attrs.iter().any(|n| *n == a.name)
         })
         .collect();
       self.output_meshes.push(OutputMesh {
@@ -229,9 +282,8 @@ impl GeoscriptReplCtx {
         geom_id,
         transform,
         listed_attrs,
-        material: mesh_material
+        material: material
           .as_ref()
-          .or(rendered.default_material.as_ref())
           .or(self.host_default_material.as_ref())
           .map(|mat| {
             if !mat.overrides.is_empty() || mat.base.is_none() {
@@ -242,8 +294,8 @@ impl GeoscriptReplCtx {
             }
             mat.id().into_owned()
           }),
-        source_module: rendered.source_module,
-        mesh_id: rendered.mesh_id,
+        source_module,
+        mesh_id,
       });
     }
   }
@@ -1650,6 +1702,38 @@ mod tests {
     geoscript_repl_reset(p);
     assert!(ctx.finalized_meshes.is_empty());
     drop(unsafe { Box::from_raw(p) });
+  }
+
+  #[test]
+  fn finalize_is_identical_with_and_without_helpers() {
+    // Coincident parts weld, except where only one side carries uvs; box edges crease. The
+    // spheres are finalized side by side.
+    let src = "a = box(4, 1, 4) | tessellate(0.12)
+      b = a | translate(0, 1, 0) | set_attr(\"uv\", |p| vec2(p.x, p.z))
+      join([a, a | translate(4, 0, 0), b]) | render
+      0..6 | for_each(|i| icosphere(1 + i, 3) | render)";
+    let run = || {
+      let p: *mut GeoscriptReplCtx = Box::into_raw(Box::default());
+      geoscript_repl_parse_program(p, src.to_owned(), None);
+      geoscript_repl_eval(p, None);
+      let ctx = unsafe { Box::from_raw(p) };
+      ctx.last_result.as_ref().unwrap();
+      let meshes = ctx.output_meshes.iter().map(|o| &o.mesh);
+      meshes
+        .map(|m| {
+          let attrs: Vec<_> = m.attrs.iter().map(|a| a.data.clone()).collect();
+          (
+            m.vertices.clone(),
+            m.shading_normals.clone(),
+            m.indices.clone(),
+            attrs,
+          )
+        })
+        .collect::<Vec<_>>()
+    };
+    let par = run();
+    assert!(par.len() == 7 && par[0].2.len() > 3 * 20_000 && par[0].3.len() == 1);
+    assert_eq!(par, geoscript::par::serially(run));
   }
 
   #[test]

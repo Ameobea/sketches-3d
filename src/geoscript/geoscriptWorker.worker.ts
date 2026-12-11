@@ -29,7 +29,7 @@ import { textToSvg } from './text_to_path';
 import { initMeshopt } from './meshopt';
 import type { GeoscriptWorkerWasmURLs } from 'src/viz/wasmComp/wasmAssetURLs';
 import { acquireCore, releaseCores, type CoreTokens } from './coreTokens';
-import { setKernelHost, type HelperCtl } from './kernelHost';
+import { coreFreed, setKernelHost, setKernelTokens, type HelperCtl } from './kernelHost';
 
 // Wasm asset URLs are passed in by the main thread via `init()` (not imported
 // with `?url` here) so Vite emits each wasm only into the main bundle's asset
@@ -530,7 +530,10 @@ const runJobWithRetries = async (ctxPtr: number, job: WorkerRunJob) => {
     try {
       attempt = runAttempt(ctxPtr, job);
     } finally {
-      if (cores) releaseCores(cores.tokens, cores.owner, 1);
+      if (cores) {
+        releaseCores(cores.tokens, cores.owner, 1);
+        coreFreed();
+      }
     }
     const dep = attempt.payload.error ? parseUninitializedDep(attempt.payload.error) : null;
     // A dep that's still missing after its init is one this worker can't provide; surface the error.
@@ -603,6 +606,7 @@ const methods = {
     (initPromise ??= init(urls, eagerDeps, module)),
   setCoreTokens: (tokens: CoreTokens, owner: number) => {
     cores = { tokens, owner };
+    setKernelTokens(tokens);
   },
   /** What kernel helpers need to attach to this instance; null for a single-threaded build. */
   kernelMemory: async (ctl: HelperCtl, slot: number) => {

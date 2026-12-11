@@ -27,6 +27,15 @@ export const maxGeoscriptWorkers = () =>
 
 export const nextCoreOwner = () => (lastOwner += 1);
 
+export const anyCoreFree = (tokens: CoreTokens) => {
+  for (let i = 1; i < tokens.length; i += 1) {
+    if (Atomics.load(tokens, i) === 0) {
+      return true;
+    }
+  }
+  return false;
+};
+
 export const tryAcquireCores = (tokens: CoreTokens, owner: number, max: number): number => {
   let got = 0;
   for (let i = 1; i < tokens.length && got < max; i += 1) {

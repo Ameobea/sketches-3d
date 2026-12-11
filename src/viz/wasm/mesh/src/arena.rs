@@ -323,6 +323,20 @@ impl<K, V> Default for Arena<K, V> {
   }
 }
 
+impl<K, V: Clone + Send + Sync> Arena<K, V> {
+  /// `clone`, copying the values in parallel.
+  pub fn par_clone(&self, us_per_value: f32) -> Self {
+    let _sized = par::sized(self.values.len() as f32 * us_per_value);
+    Arena {
+      values: par::par_map(self.values.len(), 4096, |i| self.values[i].clone()),
+      free: self.free.clone(),
+      live: self.live.clone(),
+      versions: self.versions.clone(),
+      _k: PhantomData,
+    }
+  }
+}
+
 impl<K: Key, V> Arena<K, V> {
   pub fn new() -> Self {
     Self::default()
@@ -388,6 +402,25 @@ impl<K: Key, V> Arena<K, V> {
   #[inline]
   pub fn as_mut_slice(&mut self) -> Option<&mut [V]> {
     self.is_dense().then_some(&mut self.values[..])
+  }
+
+  /// Every slot in key order; vacant ones hold `V::default()`.
+  #[inline]
+  pub fn slots(&self) -> &[V] {
+    &self.values
+  }
+
+  #[inline]
+  pub fn slots_mut(&mut self) -> &mut [V] {
+    &mut self.values
+  }
+
+  /// The key of slot `ix < slot_count()`, if occupied.
+  #[inline]
+  pub fn slot_key(&self, ix: usize) -> Option<K> {
+    self
+      .occupied(ix)
+      .then(|| K::new(ix as u32, Gen::of(self.versions.get(ix))))
   }
 
   pub fn reserve(&mut self, additional: usize) {
