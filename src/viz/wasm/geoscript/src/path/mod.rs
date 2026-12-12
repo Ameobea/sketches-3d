@@ -1149,7 +1149,7 @@ impl fmt::Debug for Path {
   }
 }
 
-struct PathFn(Path);
+pub(crate) struct PathFn(pub(crate) Path);
 
 impl DynamicCallable for PathFn {
   fn as_any(&self) -> &dyn std::any::Any {

@@ -84,6 +84,18 @@ impl SyncBvh<'_> {
     })
   }
 
+  pub fn closest_position(&self, p: &Vec3) -> Option<Vec3> {
+    self.0.closest_position(p)
+  }
+
+  /// `closest_position` for each of `pts`; the tree must not be empty.
+  pub fn closest_positions(&self, pts: &[Vec3]) -> Vec<Vec3> {
+    let _sized = par::sized(pts.len() as f32);
+    par::par_map(pts.len(), par::QUERY_GRAIN, |i| {
+      self.closest_position(&pts[i]).unwrap()
+    })
+  }
+
   /// (Signed) distance from each of `pts`; the tree must not be empty.
   pub fn signed_distances(&self, pts: &[Vec3], signed: bool) -> Vec<f32> {
     let mut out = vec![0f32; pts.len()];

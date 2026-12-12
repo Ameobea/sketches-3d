@@ -1095,7 +1095,7 @@ w = m -> |p| p * v3(1, 2, 1)
 "#;
   crate::parse_and_eval_program_with_ctx(src.to_string(), &ctx, false).unwrap();
   let reports = ctx.tex_vectorize.reports.borrow();
-  assert_eq!(reports.len(), 6, "{reports:?}");
+  assert_eq!(reports.len(), 7, "{reports:?}");
   assert!(reports.values().all(|r| r.vectorized), "{reports:?}");
   let m = ctx.get_global("m").unwrap();
   let m = &m.as_mesh().unwrap().mesh;
@@ -1105,30 +1105,56 @@ w = m -> |p| p * v3(1, 2, 1)
 }
 
 #[test]
-fn refined_tessellation_ignores_vectorization() {
+fn mesh_callbacks_ignore_vectorization() {
   let src = r#"
 roof = grid(4, 3) | displace(|p| 0.5 - abs(p.x - 0.3), refine=0.01, min_edge=0.05)
 ring = grid(4, 8) | displace(|p| max(0, 0.3 - abs(len(v2(p.x, p.z)) - 1.1)), refine=0.002, min_edge=0.005)
 nrm = icosphere(radius=1, resolution=2) | displace(|p, n| 0.1 * sin(p.x * 5) * n.y, refine=0.005, min_edge=0.02)
+lumpy = icosphere(radius=1, resolution=3) | displace(|p, n| 0.05 * sin(p.x * 7) * cos(p.z * 5) * n.y, split_seams=true)
 domed = box(4, 1, 4) | emboss(|p| len(v2(p.x, p.z)) - 1.3, |p, n, d| -d * 0.5, refine=0.01, min_edge=0.02)
+stamped = icosphere(radius=1, resolution=3) | emboss(|p| p.y - 0.2, |p, n, d| 0.1 * sin(p.x * 4) - d * 0.2)
 cut = (grid(8, 8) | split_by_field(|p| sin(p.x * 2) * sin(p.z * 2) - 0.3, refine=0.005, min_edge=0.02))[0]
+halved = (icosphere(radius=1, resolution=3) | split_by_field(|p, n| p.x + 0.2 * n.y))[0]
 bent = grid(4, 1) | warp(|p| v3(p.x, sin(p.x * 2), p.z), refine=0.01, min_edge=0.02)
 blob = box(1.5) | trans(0.5, 0, 0.5)
 tinted = grid(4, 4) | set_attr("t", |p| 1 - smoothstep(0, 0.3, sdf(blob, p)), refine=0.01, min_edge=0.02)
+raised = icosphere(radius=1, resolution=3) | extrude(|p| v3(0.1 * p.x, 0.5 + 0.1 * sin(p.z * 3), 0))
+shell = icosphere(radius=1, resolution=3) | extrude_along_normals(|p| 0.1 + 0.05 * p.y)
 "#;
+  let names = [
+    "roof", "ring", "nrm", "lumpy", "domed", "stamped", "cut", "halved", "bent", "tinted",
+    "raised", "shell",
+  ];
   let digest = |no_vectorize: bool| {
     let ctx = crate::EvalCtx::default();
     ctx.tex_vectorize.no_vectorize.set(no_vectorize);
     crate::parse_and_eval_program_with_ctx(src.to_string(), &ctx, false).unwrap();
-    ["roof", "ring", "nrm", "domed", "cut", "bent", "tinted"].map(|name| {
+    let vectorized = ctx
+      .tex_vectorize
+      .reports
+      .borrow()
+      .values()
+      .filter(|r| r.vectorized)
+      .count();
+    let meshes = names.map(|name| {
       let mesh = ctx.get_global(name).unwrap();
       let mesh = &mesh.as_mesh().unwrap().mesh;
-      let mut positions: Vec<[u32; 3]> = (mesh.vertices.values())
-        .map(|v| v.position.map(f32::to_bits).into())
+      let bits = |v: mesh::linked_mesh::Vec3| -> [u32; 3] { v.map(f32::to_bits).into() };
+      let mut verts: Vec<_> = (mesh.vertices.iter())
+        .map(|(k, v)| {
+          (
+            bits(v.position),
+            mesh.shading_normals.get(k).map(|&n| bits(n)),
+          )
+        })
         .collect();
-      positions.sort();
-      (mesh.faces.len(), positions)
-    })
+      verts.sort();
+      (mesh.faces.len(), verts)
+    });
+    (vectorized, meshes)
   };
-  assert!(digest(true) == digest(false));
+  let (scalar, vectorized) = (digest(true), digest(false));
+  // Every callback body above, `lumpy`'s shading normals and the unrefined ones included.
+  assert_eq!((scalar.0, vectorized.0), (0, 14));
+  assert!(scalar.1 == vectorized.1);
 }

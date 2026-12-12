@@ -1,13 +1,13 @@
 // Host side of the `par` crate in an Emscripten module. `Module.parHost` is supplied by whoever
-// instantiates the module: { begin(region), end(), wake(), helpers }; without it regions run on
-// the calling thread alone.
+// instantiates the module: { begin(region, seats), end(), wake(seats), helpers }; without it
+// regions run on the calling thread alone.
 addToLibrary({
   geoscript_par_begin__deps: ['par_helper_pool', '$parHelperExports'],
-  geoscript_par_begin: region => {
+  geoscript_par_begin: (region, seats) => {
     const host = Module['parHost'];
     if (!host) return false;
     _par_helper_pool(host.helpers);
-    return host.begin(region);
+    return host.begin(region, seats);
   },
   geoscript_par_end: () => {
     const trapped = Module['parHost'].end();
@@ -15,7 +15,7 @@ addToLibrary({
     if (HEAP8.buffer != wasmMemory.buffer) updateMemoryViews();
     return trapped;
   },
-  geoscript_par_wake: () => Module['parHost']?.wake(),
+  geoscript_par_wake: seats => Module['parHost']?.wake(seats),
   // libc's bookkeeping for a wasm worker without the Worker.
   _emscripten_create_wasm_worker__deps: ['par_note_helper'],
   _emscripten_create_wasm_worker: (id, lo, size, thread) => {

@@ -8,7 +8,10 @@ use std::hash::Hash;
 use std::marker::ConstParamTy;
 use std::rc::Rc;
 use std::str::FromStr;
-use std::{cell::RefCell, fmt::Display};
+use std::{
+  cell::{Cell, RefCell},
+  fmt::Display,
+};
 
 use fxhash::{FxHashMap, FxHashSet};
 use mesh::{
@@ -22,6 +25,7 @@ use rand::{Rng, SeedableRng};
 
 use crate::builtins::path_boolean::BooleanOp;
 use crate::builtins::trace_path::{expect_path, sample_path_subpaths, PathSegmentsSeq};
+use crate::contour;
 use crate::materials::{Material, Sampler};
 use crate::mesh_ops::compute_uvs::{compute_uvs, UvParams, UvType};
 use crate::mesh_ops::extrude_pipe::PipeRadius;
@@ -47,7 +51,9 @@ use crate::path_building::build_lissajous_knot_path;
 use crate::{
   lights::{AmbientLight, DirectionalLight, HemisphereLight, Light, RectAreaLight, ShadowCamera},
   mesh_ops::{
-    extrude::{extrude, extrude_along_normals, extrude_along_normals_with_normal_override},
+    extrude::{
+      extrude, extrude_along_normals, extrude_along_normals_with_normal_override, extruded_vertices,
+    },
     extrude_path::extrude_path,
     extrude_pipe::{extrude_pipe, EndMode},
     fan_fill::{fan_fill, fan_fill_subpaths},
@@ -77,6 +83,7 @@ pub(crate) mod blit;
 pub(crate) mod catmull_rom;
 pub mod defs;
 pub(crate) mod displace;
+pub(crate) mod embed_regions;
 pub(crate) mod fillet_path;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod flat_memo;
@@ -1352,7 +1359,7 @@ fn rot_axis_impl(
 
 /// Trailing signature of `rot`/`rot_global`, handled before `resolve_vec3_and_subject` since it
 /// breaks that helper's even/odd arg-shape convention.
-const ROT_VEC2_DEF_IX: usize = 8;
+pub(crate) const ROT_VEC2_DEF_IX: usize = 8;
 
 /// `rot`-only trailing signature: single-angle UV-plane rotation of a texture's placement.
 const ROT_TEX_DEF_IX: usize = 9;
@@ -1661,7 +1668,7 @@ fn set_rng_seed_impl(
   }
 }
 
-fn rng_from_i64_seed(seed: i64) -> Pcg32 {
+pub(crate) fn rng_from_i64_seed(seed: i64) -> Pcg32 {
   let mut rng = Pcg32::from_seed(unsafe { std::mem::transmute((seed, seed)) });
 
   // Keep seeded builtins aligned with `set_rng_seed(seed); rand*()`.
@@ -1925,18 +1932,11 @@ fn worley_noise_impl(
 ) -> Result<Value, ErrorStack> {
   let seed = noise_seed(arg_refs[1].resolve(args, kwargs), "worley_noise")?;
   let range_fn = arg_refs[2].resolve(args, kwargs).as_str().unwrap();
-  let range_fn = match range_fn {
-    "euclidean" => RangeFunction::Euclidean,
-    "euclidean_squared" => RangeFunction::EuclideanSquared,
-    "manhattan" => RangeFunction::Manhattan,
-    "chebyshev" => RangeFunction::Chebyshev,
-    "quadratic" => RangeFunction::Quadratic,
-    _ => {
-      return Err(ErrorStack::new(format!(
-        "Invalid range function for worley_noise: {range_fn:?}",
-      )))
-    }
-  };
+  let range_fn = RangeFunction::from_str(range_fn).ok_or_else(|| {
+    ErrorStack::new(format!(
+      "Invalid range function for worley_noise: {range_fn:?}",
+    ))
+  })?;
   let return_type = arg_refs[3].resolve(args, kwargs).as_str().unwrap();
   let return_type = WorleyReturnType::from_str(return_type).ok_or_else(|| {
     ErrorStack::new(format!(
@@ -1969,7 +1969,7 @@ fn worley_noise_impl(
   }
 }
 
-fn randi_impl(
+pub(crate) fn randi_impl(
   rng: &mut Pcg32,
   def_ix: usize,
   arg_refs: &[ArgRef],
@@ -1996,7 +1996,7 @@ fn randi_impl(
   }
 }
 
-fn randv_impl(
+pub(crate) fn randv_impl(
   rng: &mut Pcg32,
   def_ix: usize,
   arg_refs: &[ArgRef],
@@ -2060,7 +2060,7 @@ fn invalid_randf_range(min: f32, max: f32) -> ErrorStack {
   ))
 }
 
-fn randf_impl(
+pub(crate) fn randf_impl(
   rng: &mut Pcg32,
   def_ix: usize,
   arg_refs: &[ArgRef],
@@ -2731,7 +2731,7 @@ fn for_each_vec2_loop(
 /// closed 2D subpaths ready for constrained triangulation.  Mirrors `tessellate_path`'s cleanup
 /// (dedup coincident points, drop the closing duplicate, require >= 3 points) and reuses
 /// `sample_path_subpaths` for the callable case.
-fn discretize_fillable_paths(
+pub(crate) fn discretize_fillable_paths(
   ctx: &EvalCtx,
   path_val: &Value,
   curve_angle_radians: f32,
@@ -2992,6 +2992,7 @@ fn embed_path_impl(
     tessellate_2d_paths_embedded_two_caps, AutodiffEmbedFrame, CgalCdtOptions, CreaseUvs,
     EmbedFrame, NormalMode, RefineStats, TwoCapSolid,
   };
+  use crate::mesh_ops::tessellate_regions::{Creases, Surf};
 
   match def_ix {
     0 => {
@@ -3229,13 +3230,14 @@ fn embed_path_impl(
         (embed_guards.is_some() || thick_guards.is_some()).then_some(&eval_guards);
 
       let finish = |mesh: LinkedMesh<()>| Value::Mesh(Rc::new(MeshHandle::new(Rc::new(mesh))));
+      let split_skip: std::cell::Cell<Option<&str>> = Default::default();
       let warn_unconverged = |stats: &RefineStats| {
         if stats.converged {
           return;
         }
         let msg = format!(
           "embed_path: refinement stopped before reaching tolerance{}{}; output may be \
-           under-refined near sharp features",
+           under-refined near sharp features{}",
           if stats.stalled > 0 {
             format!(" ({} triangles left unresolved)", stats.stalled)
           } else {
@@ -3246,6 +3248,10 @@ fn embed_path_impl(
           } else {
             ""
           },
+          split_skip
+            .get()
+            .map(|why| format!("; region split skipped: {why}"))
+            .unwrap_or_default(),
         );
         ctx.push_print(msg);
       };
@@ -3273,8 +3279,7 @@ fn embed_path_impl(
       //    where the wing test degenerates to second-order noise) fails: its endpoint gradients
       //    point along the two different branch normals.  The gradient *direction* stays robust
       //    near the saddle even as magnitudes shrink (∇(f·h) = h·∇f on the f-line).
-      let crease_edge_bits = |uvs: &[Vec2], ia: usize, ib: usize, common: u16| -> u16 {
-        let (ua, ub) = (uvs[ia], uvs[ib]);
+      let crease_edge_bits = |ua: Vec2, ub: Vec2, common: u16| -> u16 {
         let mid = (ua + ub) * 0.5;
         let d = ub - ua;
         let perp = Vec2::new(-d.y, d.x) * 0.25;
@@ -3344,6 +3349,73 @@ fn embed_path_impl(
         }
         dirs
       };
+      // Ψ = φ + s·t·N jumps across φ-kink / thickness-jump zeros, so a crease-pinned offset
+      // vertex's pointwise position is an arbitrary branch pick; it moves to the two-sided mean
+      // (the chamfer midpoint).
+      let crease_mean = |surf: Surf, uv: Vec2, bits: u16| -> Option<Vec3> {
+        let (mut acc, mut cnt) = (Vec3::zeros(), 0);
+        for d in crease_dirs(uv, bits) {
+          let (Ok(p1), Ok(p2)) = (surf(uv + d * crease_step), surf(uv - d * crease_step)) else {
+            continue;
+          };
+          acc += p1 + p2;
+          cnt += 2;
+        }
+        (cnt != 0).then(|| acc / cnt as f32)
+      };
+
+      if let (Some(tol), Value::Callable(tcb), Some(guards)) =
+        (tolerance, &thickness_val, guard_eval)
+      {
+        let skip = if split_seams {
+          Err("split_seams=true")
+        } else if normal_mode == NormalMode::Mesh {
+          Err("normal_mode=\"mesh\"")
+        } else {
+          // The first evaluation fixes the guard mask; it is also the unsplit path's first.
+          let n_embed = guards(paths[0][0]).map(|_| guard_state.borrow().n_embed_masked);
+          let unlatch = || guard_state.borrow_mut().latch = false;
+          let edge_bits = |ua, ub, common| {
+            unlatch();
+            crease_edge_bits(ua, ub, common)
+          };
+          let mean = |surf: Surf, uv, bits| {
+            unlatch();
+            crease_mean(surf, uv, bits)
+          };
+          match n_embed {
+            Some(n_embed) => embed_regions::try_region_split(
+              ctx,
+              &paths,
+              &embed_cb,
+              tcb,
+              &embed,
+              &embed_frame,
+              offset_sign,
+              flipped,
+              tol,
+              &Creases {
+                guards,
+                n_embed,
+                edge_bits: &edge_bits,
+                mean: &mean,
+              },
+            ),
+            None => Err("guards failed to evaluate"),
+          }
+        };
+        match skip {
+          Ok((mesh, stats)) => {
+            warn_unconverged(&stats);
+            return Ok(finish(mesh));
+          }
+          Err(why) => {
+            #[cfg(test)]
+            embed_regions::LAST_SKIP.with(|c| c.set(Some(why)));
+            split_skip.set(Some(why))
+          }
+        }
+      }
 
       // §12.2b per-cap independent interiors — engaged exactly when the offset cap can diverge
       // from the top cap (variable thickness on an analytic frame).  `Ok(None)` (touching loops)
@@ -3392,24 +3464,9 @@ fn embed_path_impl(
           let top_bits = crease_bits_map(&top_uvs, &top_crease);
           let off_bits = crease_bits_map(&off_uvs, &off_crease);
 
-          // Ψ = φ + s·t·N jumps across φ-kink / thickness-jump zeros, so a crease-pinned offset
-          // vertex's pointwise position is an arbitrary branch pick; move it to the two-sided mean
-          // (the chamfer midpoint).
           for (&j, &bits) in &off_bits {
-            let uv = off_uvs[j];
-            let (mut acc, mut cnt) = (Vec3::zeros(), 0);
-            for d in crease_dirs(uv, bits) {
-              let (Ok(p1), Ok(p2)) = (
-                offset_surface(uv + d * crease_step),
-                offset_surface(uv - d * crease_step),
-              ) else {
-                continue;
-              };
-              acc += p1 + p2;
-              cnt += 2;
-            }
-            if cnt != 0 {
-              mesh.vertices[off_vkeys[j]].position = acc / cnt as f32;
+            if let Some(p) = crease_mean(&offset_surface, off_uvs[j], bits) {
+              mesh.vertices[off_vkeys[j]].position = p;
             }
           }
 
@@ -3432,11 +3489,12 @@ fn embed_path_impl(
             let (ia, ib) = (va.ix() as usize, vb.ix() as usize);
             let sharp = if ia < n_top && ib < n_top {
               let common = bits_at(&top_bits, ia) & bits_at(&top_bits, ib);
-              common != 0 && crease_edge_bits(&top_uvs, ia, ib, common) & embed_guard_mask != 0
+              common != 0
+                && crease_edge_bits(top_uvs[ia], top_uvs[ib], common) & embed_guard_mask != 0
             } else if ia >= n_top && ib >= n_top {
               let (ja, jb) = (ia - n_top, ib - n_top);
               let common = bits_at(&off_bits, ja) & bits_at(&off_bits, jb);
-              common != 0 && crease_edge_bits(&off_uvs, ja, jb, common) != 0
+              common != 0 && crease_edge_bits(off_uvs[ja], off_uvs[jb], common) != 0
             } else {
               false
             };
@@ -3749,7 +3807,7 @@ fn embed_path_impl(
           if common == 0 {
             continue;
           }
-          let on_crease = crease_edge_bits(&domain_uvs, ia, ib, common);
+          let on_crease = crease_edge_bits(domain_uvs[ia], domain_uvs[ib], common);
           if on_crease == 0 {
             continue;
           }
@@ -4707,6 +4765,25 @@ fn delaunay_remesh_impl(
   }
 }
 
+/// `cb` at every vertex the extrusion visits, replayed in its call order.
+fn per_extruded_vertex(
+  ctx: &EvalCtx,
+  cb: &VertexCb,
+  mesh: &LinkedMesh<()>,
+  lanes: impl FnMut(Value) -> Result<[f32; 4], ErrorStack>,
+  wrap_err: impl Fn(ErrorStack) -> ErrorStack,
+) -> Result<impl Fn(VertexKey) -> [f32; 4], ErrorStack> {
+  let keys = extruded_vertices(mesh);
+  let pos = |_, j| mesh.vertices[keys[j]].position;
+  let vals = cb.eval_all(ctx, mesh, &keys, true, &[3], pos, lanes, wrap_err)?;
+  let next = Cell::new(0);
+  Ok(move |k| {
+    let i = next.replace(next.get() + 1);
+    debug_assert_eq!(keys[i], k);
+    vals[i]
+  })
+}
+
 fn extrude_impl(
   ctx: &EvalCtx,
   def_ix: usize,
@@ -4724,18 +4801,24 @@ fn extrude_impl(
         Value::Vec3(up) => extrude(&mut out_mesh, |_, _| Ok(*up))?,
         Value::Callable(cb) => {
           let cb = VertexCb::new(ctx, "extrude", cb, &["pos"], &mesh.mesh)?;
-          extrude(&mut out_mesh, |key, vtx| {
-            let out = cb
-              .invoke(ctx, &[Value::Vec3(vtx)], &mesh.mesh, key)
-              .map_err(|err| {
-                err.wrap("Error calling user-provided cb passed to `up` arg in `extrude`")
+          let ups = per_extruded_vertex(
+            ctx,
+            &cb,
+            &mesh.mesh,
+            |out| {
+              let v = out.as_vec3().ok_or_else(|| {
+                ErrorStack::new(format!(
+                  "Expected Vec3 from user-provided cb passed to `up` arg in `extrude`, found: \
+                   {out:?}"
+                ))
               })?;
-            out.as_vec3().copied().ok_or_else(|| {
-              ErrorStack::new(format!(
-                "Expected Vec3 from user-provided cb passed to `up` arg in `extrude`, found: \
-                 {out:?}"
-              ))
-            })
+              Ok([v.x, v.y, v.z, 0.])
+            },
+            |err| err.wrap("Error calling user-provided cb passed to `up` arg in `extrude`"),
+          )?;
+          extrude(&mut out_mesh, |k, _| {
+            let [x, y, z, _] = ups(k);
+            Ok(Vec3::new(x, y, z))
           })?
         }
         _ => {
@@ -4780,22 +4863,27 @@ fn extrude_along_normals_impl(
         }
         Value::Callable(cb) => {
           let cb = VertexCb::new(ctx, "extrude_along_normals", cb, &["pos"], &mesh.mesh)?;
-          extrude_along_normals(&mut out_mesh, |key, vtx| {
-            let out = cb
-              .invoke(ctx, &[Value::Vec3(vtx)], &mesh.mesh, key)
-              .map_err(|err| {
-                err.wrap(
-                  "Error calling user-provided cb passed to `distance` arg in \
-                   `extrude_along_normals`",
-                )
+          let ds = per_extruded_vertex(
+            ctx,
+            &cb,
+            &mesh.mesh,
+            |out| {
+              let d = out.as_float().ok_or_else(|| {
+                ErrorStack::new(format!(
+                  "Expected number from user-provided cb passed to `distance` arg in \
+                   `extrude_along_normals`, found: {out:?}"
+                ))
               })?;
-            out.as_float().ok_or_else(|| {
-              ErrorStack::new(format!(
-                "Expected number from user-provided cb passed to `distance` arg in \
-                 `extrude_along_normals`, found: {out:?}"
-              ))
-            })
-          })?
+              Ok([d, 0., 0., 0.])
+            },
+            |err| {
+              err.wrap(
+                "Error calling user-provided cb passed to `distance` arg in \
+                 `extrude_along_normals`",
+              )
+            },
+          )?;
+          extrude_along_normals(&mut out_mesh, |k, _| Ok(ds(k)[0]))?
         }
         _ => {
           return Err(ErrorStack::new(format!(
@@ -9133,7 +9221,15 @@ mod combine_flag_tests {
 mod embed_path_tests {
   use mesh::linked_mesh::{mesh_flags, ChannelStore};
 
-  use crate::parse_and_eval_program;
+  use crate::{parse_and_eval_program, Vec2};
+
+  fn eval_mesh(src: &str, split: bool) -> std::rc::Rc<mesh::LinkedMesh<()>> {
+    super::embed_regions::DISABLED.with(|d| d.set(!split));
+    let ctx = parse_and_eval_program(src);
+    super::embed_regions::DISABLED.with(|d| d.set(false));
+    let handle = ctx.unwrap().get_global("mesh").unwrap();
+    std::rc::Rc::clone(&handle.as_mesh().unwrap().mesh)
+  }
 
   // `normal_mode="mesh"` keeps the classic welded output: a flat embedding + uniform thickness on
   // the native (single-subpath fan-fill) backend welds into a closed 2-manifold box with no
@@ -9677,10 +9773,10 @@ mesh = embed_path(
     }
   }
 
-  // A thickness *jump* tears Ψ even over a flat φ (two-cap path); crease-pinned offset verts must
-  // land on the two-sided mean (mid-jump) instead of coin-flipping between t=1 and t=3.  Thin
-  // strip: the unresolvable jump band refines to the min-split-edge floor, so its cost scales
-  // with crease length / bbox diagonal — a square domain here costs ~35s of band-chasing.
+  // A thickness *jump* tears Ψ even over a flat φ.  Unsplit (two-cap path), crease-pinned offset
+  // verts must land on the two-sided mean (mid-jump) instead of coin-flipping between t=1 and
+  // t=3; thin strip, since the unresolvable jump band refines to the min-split-edge floor.  The
+  // region split instead turns the jump into a vertical wall with no mid-jump verts at all.
   #[test]
   fn embed_path_thickness_jump_offset_is_branch_consistent() {
     let src = r#"
@@ -9691,23 +9787,28 @@ mesh = embed_path(
   tolerance=0.05
 )
 "#;
-    let ctx = parse_and_eval_program(src).unwrap();
-    let handle = ctx.get_global("mesh").unwrap();
-    let m = &handle.as_mesh().unwrap().mesh;
-    m.check_is_manifold::<true>()
-      .expect("should stay watertight");
-    let ring: Vec<_> = m
-      .vertices
-      .values()
-      .map(|v| v.position)
-      .filter(|p| p.y > 1.3 && p.y < 2.7)
-      .collect();
-    assert!(ring.len() >= 2, "no mid-jump ring verts found");
-    for p in &ring {
-      assert!(
-        p.x.abs() < 0.02 && (p.y - 2.).abs() < 0.02,
-        "crease offset vert not on the two-sided mean: {p:?}"
-      );
+    for split in [false, true] {
+      let m = eval_mesh(src, split);
+      m.check_is_manifold::<true>()
+        .expect("should stay watertight");
+      let mid: Vec<_> = m
+        .vertices
+        .values()
+        .map(|v| v.position)
+        .filter(|p| p.y > 1.3 && p.y < 2.7)
+        .collect();
+      if split {
+        assert!(mid.is_empty(), "split jump left mid-jump verts: {mid:?}");
+        assert!(m.vertices.len() < 40, "got {} verts", m.vertices.len());
+        continue;
+      }
+      assert!(mid.len() >= 2, "no mid-jump ring verts found");
+      for p in &mid {
+        assert!(
+          p.x.abs() < 0.02 && (p.y - 2.).abs() < 0.02,
+          "crease offset vert not on the two-sided mean: {p:?}"
+        );
+      }
     }
   }
 
@@ -10049,6 +10150,440 @@ mesh = embed_path(
       "expected an under-refinement warning, prints: {:?}",
       ctx.prints.borrow()
     );
+  }
+
+  fn consistent_winding(m: &mesh::LinkedMesh<()>) -> bool {
+    m.edges.values().all(|edge| {
+      let dir = |fk: mesh::linked_mesh::FaceKey| {
+        let vs = m.faces[fk].vertices;
+        (0..3).any(|i| vs[i] == edge.vertices[0] && vs[(i + 1) % 3] == edge.vertices[1])
+      };
+      edge.faces.len() != 2 || dir(edge.faces[0]) != dir(edge.faces[1])
+    })
+  }
+
+  fn signed_volume(m: &mesh::LinkedMesh<()>) -> f32 {
+    m.faces
+      .values()
+      .map(|f| {
+        let [a, b, c] = f.vertices.map(|vk| m.vertices[vk].position);
+        a.dot(&b.cross(&c)) / 6.
+      })
+      .sum()
+  }
+
+  /// Every vertex at one of `levels` (heights off a flat `embed`), every face flat or vertical;
+  /// returns the offset direction's sign.
+  fn assert_levels(m: &mesh::LinkedMesh<()>, levels: &[f32]) -> f32 {
+    let s = flat_or_vertical(m);
+    for v in m.vertices.values() {
+      let y = v.position.y;
+      assert!(
+        levels.iter().any(|h| (y - s * h).abs() < 1e-5),
+        "height {y} is not a level"
+      );
+    }
+    s
+  }
+
+  fn flat_or_vertical(m: &mesh::LinkedMesh<()>) -> f32 {
+    let s = m
+      .vertices
+      .values()
+      .map(|v| v.position.y)
+      .fold(0f32, |a, y| if y.abs() > a.abs() { y } else { a })
+      .signum();
+    for f in m.faces.values() {
+      let [a, b, c] = f.vertices.map(|vk| m.vertices[vk].position);
+      let n = (b - a).cross(&(c - a));
+      let flat = a.y == b.y && b.y == c.y;
+      assert!(
+        flat || n.y.abs() <= 1e-5 * n.norm(),
+        "slanted face {a:?} {b:?} {c:?}"
+      );
+    }
+    s
+  }
+
+  fn fingerprint(m: &mesh::LinkedMesh<()>) -> (Vec<[u32; 3]>, Vec<[u32; 3]>, Vec<bool>) {
+    let pos = m
+      .vertices
+      .values()
+      .map(|v| v.position.map(f32::to_bits).into())
+      .collect();
+    let faces = m
+      .faces
+      .values()
+      .map(|f| f.vertices.map(|v| v.ix()))
+      .collect();
+    (pos, faces, m.edges.values().map(|e| e.sharp).collect())
+  }
+
+  // Prod comp 158: a thickness that jumps 1 → 2 inside a sinusoidal ridge band.  Unsplit it
+  // can't converge (a height field has no cliff) and burns the 50k point budget at any
+  // tolerance; split along the traced band edges it is a flat stepped solid with exact heights,
+  // vertical walls, and rims on the analytic curves.  The `abs` centreline is flat across, so
+  // it is no border.
+  #[test]
+  fn embed_path_region_split_turns_value_jump_into_wall() {
+    let m = eval_mesh(
+      r#"
+mesh = embed_path(
+  path=[vec2(0, 0), vec2(30, 0), vec2(30, 30), vec2(0, 30)],
+  embed=|uv| uv.x0y,
+  thickness=|p, uv| {
+    b = 1
+    d = abs(uv.x - 15 - sin(uv.y * 0.2) * 2)
+    b = b + if d < 2. { 1. } else { 0. }
+    b
+  },
+  tolerance=0.3
+)
+"#,
+      true,
+    );
+    m.check_is_manifold::<true>().expect("watertight");
+    assert!(consistent_winding(&m));
+    assert!(m.vertices.len() < 100, "got {} verts", m.vertices.len());
+    // band area is exactly 4·30 for any sideways shift, so V = 900·1 + 120·1
+    let v = signed_volume(&m).abs();
+    assert!((v - 1020.).abs() < 5., "volume {v}");
+    let s = assert_levels(&m, &[0., 1., 2.]);
+
+    // Rim = footprints carrying both offset levels.
+    let at = |h: f32| -> Vec<[u32; 2]> {
+      m.vertices
+        .values()
+        .filter(|v| (v.position.y - s * h).abs() < 1e-5)
+        .map(|v| [v.position.x.to_bits(), v.position.z.to_bits()])
+        .collect()
+    };
+    let deep = at(2.);
+    let rim: Vec<[u32; 2]> = at(1.).into_iter().filter(|k| deep.contains(k)).collect();
+    let g = |k: &[u32; 2]| {
+      let (x, z) = (f32::from_bits(k[0]), f32::from_bits(k[1]));
+      (x - 15. - (z * 0.2).sin() * 2.).abs() - 2.
+    };
+    assert!(rim.len() >= 8);
+    assert!(
+      rim.iter().all(|k| g(k).abs() < 0.3),
+      "rim off the band edge"
+    );
+    let exact = rim.iter().filter(|k| g(k).abs() < 1e-4).count();
+    assert!(
+      exact * 2 > rim.len(),
+      "{exact} of {} rim verts on the curve",
+      rim.len()
+    );
+  }
+
+  const SQUARE: &str = "path=[vec2(-15, -15), vec2(15, -15), vec2(15, 15), vec2(-15, 15)]";
+
+  // Crossed ridge bands: the `abs` centrelines and the `min` switch cross but are flat across, so
+  // only the four L-shaped band outlines are borders, and each L's corner (on the `min` switch,
+  // where `d` is rebound) is an exact vertex.
+  #[test]
+  fn embed_path_region_split_crossed_ridges() {
+    let m = eval_mesh(
+      &format!(
+        r#"
+mesh = embed_path({SQUARE}, embed=|uv| uv.x0y,
+  thickness=|p, uv| {{
+    b = 1
+    d = abs(uv.x - sin(uv.y * 0.2) * 2)
+    d = d | min(abs(uv.y - sin(uv.x * 0.2) * 2))
+    b = b + if d < 2. {{ 1. }} else {{ 0. }}
+    b
+  }}, tolerance=0.1)
+"#
+      ),
+      true,
+    );
+    m.check_is_manifold::<true>().expect("watertight");
+    assert!(consistent_winding(&m));
+    assert!(m.vertices.len() < 250, "got {} verts", m.vertices.len());
+    assert_levels(&m, &[0., 1., 2.]);
+    let on = |a: f32, b: f32| ((a - (b * 0.2).sin() * 2.).abs() - 2.).abs() < 1e-4;
+    let corners: fxhash::FxHashSet<[u32; 2]> = m
+      .vertices
+      .values()
+      .map(|v| v.position)
+      .filter(|p| on(p.x, p.z) && on(p.z, p.x))
+      .map(|p| [p.x.to_bits(), p.z.to_bits()])
+      .collect();
+    assert_eq!(corners.len(), 4);
+  }
+
+  // A kinked `embed` (roof y = −0.2|x|) under the ridge band: the kink is no border; it stays a
+  // rung-1 crease inside the band region (a chain of sharp roof vertices), and off the offset's
+  // convex gap every offset vertex sits exactly on its level's offset plane.
+  #[test]
+  fn embed_path_region_split_kinked_embed() {
+    let m = eval_mesh(
+      &format!(
+        r#"
+mesh = embed_path({SQUARE}, embed=|uv| uv.x0y + v3(0, -0.2 * abs(uv.x), 0),
+  thickness=|p, uv| {{
+    b = 1
+    d = abs(uv.x - sin(uv.y * 0.2) * 2)
+    b = b + if d < 2. {{ 1. }} else {{ 0. }}
+    b
+  }}, tolerance=0.1)
+"#
+      ),
+      true,
+    );
+    m.check_is_manifold::<true>().expect("watertight");
+    assert!(consistent_winding(&m));
+    let level = |p: mesh::linked_mesh::Vec3| (p.y + 0.2 * p.x.abs()) / 1.04f32.sqrt();
+    let roof = |p: mesh::linked_mesh::Vec3| p.x.abs() < 1e-4 && level(p).abs() < 1e-4;
+    let pos = |vk| m.vertices[vk].position;
+    let roof_sharp = m
+      .edges
+      .values()
+      .filter(|e| e.sharp && e.vertices.iter().all(|&v| roof(pos(v))))
+      .count();
+    assert!(roof_sharp >= 20, "{roof_sharp} sharp roof edges");
+    for v in m.vertices.values() {
+      let (p, l) = (v.position, level(v.position));
+      assert!(
+        p.x.abs() < 0.5 || [0., 1., 2.].iter().any(|h| (l - h).abs() < 1e-4),
+        "{p:?} off its level"
+      );
+    }
+  }
+
+  // `&&` folds into one switching function, traced as one L-shaped curve and pinned by its sign;
+  // a guard over a name rebound later reads the value its construct saw.
+  #[test]
+  fn embed_path_region_split_compound_and_rebound_conditions() {
+    for t in [
+      "|pos, uv| if uv.x > 1 && !(uv.y < 0.3) { 0.6 } else { 0.3 }",
+      "|pos, uv| { d = uv.x - 1 - 0.1 * sin(uv.y * 3)\n t = if d > 0 { 0.6 } else { 0.3 }\n d = \
+       uv.y - 0.5\n t }",
+    ] {
+      let m = eval_mesh(
+        &format!(
+          "mesh = embed_path(path=[vec2(0, 0), vec2(2, 0), vec2(2, 1), vec2(0, 1)], embed=|p| \
+           v3(p.x, 0, p.y), thickness={t}, tolerance=0.02)"
+        ),
+        true,
+      );
+      m.check_is_manifold::<true>().expect("watertight");
+      assert!(consistent_winding(&m));
+      assert!(m.vertices.len() < 200, "{t}: {} verts", m.vertices.len());
+      assert_levels(&m, &[0., 0.3, 0.6]);
+    }
+  }
+
+  // Kinks aren't borders: kink-only thickness fields skip the split and reproduce the unsplit
+  // output bit for bit.
+  #[test]
+  fn embed_path_region_split_leaves_kinks_alone() {
+    for t in [
+      "|pos, uv| 0.5 + 0.4 * abs(uv.x - 1 - 0.15 * sin(uv.y * 4))",
+      "|pos, uv| 0.3 + 0.4 * abs(uv.x - 1) + 0.4 * abs(uv.y - 0.75)",
+      "|pos, uv| 0.3 + 0.2 * abs(fract(uv.x * 2) - 0.5)",
+    ] {
+      let src = format!(
+        "mesh = embed_path(path=[vec2(0, 0), vec2(2, 0), vec2(2, 1.5), vec2(0, 1.5)], embed=|p| \
+         v3(p.x, 0, p.y), thickness={t}, tolerance=0.01)"
+      );
+      assert!(
+        fingerprint(&eval_mesh(&src, true)) == fingerprint(&eval_mesh(&src, false)),
+        "{t}: split engaged or output changed"
+      );
+    }
+  }
+
+  // Jumps the split can't take fall back to the unsplit path unchanged.  The jumps sit between
+  // `tolerance` and twice it, so the split wants them but the unsplit path still converges cheaply.
+  #[test]
+  fn embed_path_region_split_fallbacks() {
+    for (t, why) in [
+      (
+        "|pos, uv| 0.3 + (if uv.x > 1 + 0.4 * (uv.y - 0.125) { 0.08 } else { 0. }) + (if uv.x > 1 \
+         - 0.4 * (uv.y - 0.125) { 0.08 } else { 0. })",
+        "cross",
+      ),
+      (
+        "|pos, uv| 0.3 + 0.01 * floor(uv.x * 60)",
+        "a step lattice has too many lines",
+      ),
+      (
+        "|pos, uv| if uv.x > 1 || uv.y == 0.1 { 0.38 } else { 0.3 }",
+        "can't be pinned",
+      ),
+      (
+        "|pos, uv| if uv.x > 1 { 0.38 } else { 0.3 + randf() * 0.001 }",
+        "random",
+      ),
+    ] {
+      let src = format!(
+        "mesh = embed_path(path=[vec2(0, 0), vec2(2, 0), vec2(2, 0.25), vec2(0, 0.25)], embed=|p| \
+         v3(p.x, 0, p.y), thickness={t}, tolerance=0.05)"
+      );
+      super::embed_regions::LAST_SKIP.with(|c| c.set(None));
+      let split = eval_mesh(&src, true);
+      let skip = super::embed_regions::LAST_SKIP
+        .with(|c| c.get())
+        .unwrap_or_default();
+      assert!(skip.contains(why), "{t}: skipped because {skip:?}");
+      // RNG draws make even two unsplit runs differ.
+      assert!(
+        why == "random" || fingerprint(&split) == fingerprint(&eval_mesh(&src, false)),
+        "{t}: output changed"
+      );
+    }
+  }
+
+  // When the fallback then stops short of tolerance, the warning says why the split was skipped.
+  #[test]
+  fn embed_path_region_split_skip_reason_is_reported() {
+    let ctx = parse_and_eval_program(
+      "mesh = embed_path(path=[vec2(0, 0), vec2(2, 0), vec2(2, 0.25), vec2(0, 0.25)], embed=|p| \
+       v3(p.x, 0, p.y), thickness=|pos, uv| if uv.x + uv.y > 2.2 { 0.6 } else { 0.3 }, \
+       tolerance=0.05, split_seams=true)",
+    )
+    .unwrap();
+    assert!(
+      ctx.prints.borrow().iter().any(|msg| msg
+        .contains("refinement stopped before reaching tolerance")
+        && msg.ends_with("; region split skipped: split_seams=true")),
+      "prints: {:?}",
+      ctx.prints.borrow()
+    );
+  }
+
+  /// Watertight, consistently wound, every face flat or vertical, and every offset vertex at the
+  /// height `t` takes at its footprint or near it (riser chords stray up to `tol` off the curve).
+  fn assert_terraced(m: &mesh::LinkedMesh<()>, tol: f32, t: impl Fn(f32, f32) -> f32) {
+    m.check_is_manifold::<true>().expect("watertight");
+    assert!(consistent_winding(m));
+    let s = flat_or_vertical(m);
+    for v in m.vertices.values() {
+      let p = v.position;
+      if p.y == 0. {
+        continue;
+      }
+      assert!(
+        (0..=8).any(|i| {
+          let a = i as f32 * std::f32::consts::FRAC_PI_4;
+          let r = if i == 8 { 0. } else { 1.5 * tol };
+          (s * p.y - t(p.x + r * a.cos(), p.z + r * a.sin())).abs() < 1e-5
+        }),
+        "{p:?} is not at its tread's level"
+      );
+    }
+  }
+
+  // Step lattices: each tread pinned to its constant, risers vertical.  Rings well inside the
+  // square are closed loops nested in each other; the outer ones are cut by the boundary.
+  #[test]
+  fn embed_path_region_split_step_terraces() {
+    for (t, f, max_verts) in [
+      (
+        "2.5 + 0.3 * floor(uv.x * 0.5 + 0.25)",
+        &(|x: f32, _: f32| 2.5 + 0.3 * (x * 0.5 + 0.25).floor()) as &dyn Fn(f32, f32) -> f32,
+        800,
+      ),
+      (
+        "1 + 0.3 * floor(len(uv - v2(1.3, -0.7)) * 0.4)",
+        &|x: f32, z: f32| 1. + 0.3 * (Vec2::new(x - 1.3, z + 0.7).norm() * 0.4).floor(),
+        1000,
+      ),
+    ] {
+      let m = eval_mesh(
+        &format!(
+          "mesh = embed_path({SQUARE}, embed=|uv| uv.x0y, thickness=|p, uv| {t}, tolerance=0.1)"
+        ),
+        true,
+      );
+      assert!(
+        m.vertices.len() < max_verts,
+        "{t}: {} verts",
+        m.vertices.len()
+      );
+      assert_terraced(&m, 0.1, f);
+    }
+  }
+
+  // Closed jump curves: islands become columns, also inside a path with a hole, and a band
+  // crossing the hole splits into pieces running path to hole.  A feature narrower than the
+  // tolerance is still split as long as the scan sees it.
+  #[test]
+  fn embed_path_region_split_islands() {
+    let disc = |x: f32, z: f32, cx: f32, cz: f32, r: f32| {
+      (Vec2::new(x - cx, z - cz).norm() < r) as u8 as f32
+    };
+    let holed = "path=[rect(v2(0), v2(30)), circle(v2(5, 4), 3)] | join";
+    let cases: [(&str, &str, &dyn Fn(f32, f32) -> f32); 4] = [
+      (
+        SQUARE,
+        "1 + if len(uv - v2(3, 2)) < 3 { 1 } else { 0 }",
+        &|x, z| 1. + disc(x, z, 3., 2., 3.),
+      ),
+      (
+        SQUARE,
+        "1 + if len(uv - v2(3, 2)) < 3 || len(uv - v2(-6, -5)) < 4 { 1 } else { 0 }",
+        &|x, z| 1. + disc(x, z, 3., 2., 3.).max(disc(x, z, -6., -5., 4.)),
+      ),
+      (
+        holed,
+        "1 + if len(uv - v2(-6, -5)) < 4 { 1 } else { 0 }",
+        &|x, z| 1. + disc(x, z, -6., -5., 4.),
+      ),
+      (
+        holed,
+        "1 + if abs(uv.y - 4) < 1.5 { 1 } else { 0 }",
+        &|_, z| 1. + ((z - 4.).abs() < 1.5) as u8 as f32,
+      ),
+    ];
+    for (path, t, f) in cases {
+      let src = format!(
+        "mesh = embed_path({path}, embed=|uv| uv.x0y, thickness=|p, uv| {t}, tolerance=0.1)"
+      );
+      super::embed_regions::LAST_SKIP.with(|c| c.set(None));
+      let m = eval_mesh(&src, true);
+      let skip = super::embed_regions::LAST_SKIP.with(|c| c.get());
+      assert!(skip.is_none(), "{t}: skipped because {skip:?}");
+      assert!(m.vertices.len() < 2000, "{t}: {} verts", m.vertices.len());
+      assert_terraced(&m, 0.1, f);
+    }
+
+    let m = eval_mesh(
+      "mesh = embed_path(path=[vec2(0, 0), vec2(2, 0), vec2(2, 0.25), vec2(0, 0.25)], embed=|p| \
+       v3(p.x, 0, p.y), thickness=|pos, uv| if len(uv - v2(1, 0.125)) < 0.03 { 0.38 } else { 0.3 \
+       }, tolerance=0.05)",
+      true,
+    );
+    assert!(m.vertices.len() < 100, "{} verts", m.vertices.len());
+    m.check_is_manifold::<true>().expect("watertight");
+    assert!(consistent_winding(&m));
+    assert_levels(&m, &[0., 0.3, 0.38]);
+  }
+
+  // A pinned `sqrt` branch probed in the sliver between chord and curve goes NaN; the unpinned
+  // value takes over there.
+  #[test]
+  fn embed_path_region_split_nan_branch_falls_back() {
+    let m = eval_mesh(
+      r#"
+mesh = embed_path(
+  path=[vec2(0, 0), vec2(2, 0), vec2(2, 1), vec2(0, 1)],
+  embed=|p| v3(p.x, 0, p.y),
+  thickness=|pos, uv| { d = uv.x - 1 - 0.2 * sin(uv.y * 3)
+    if d > 0 { 0.3 + sqrt(d) } else { 0.3 } },
+  tolerance=0.02
+)
+"#,
+      true,
+    );
+    m.check_is_manifold::<true>().expect("watertight");
+    assert!(m
+      .vertices
+      .values()
+      .all(|v| v.position.iter().all(|c| c.is_finite())));
   }
 }
 

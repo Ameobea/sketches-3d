@@ -230,9 +230,10 @@ pub(crate) fn set_attr_impl(
         &out,
         &keys,
         refine.is_none(),
-        |i, k| match i {
-          0 => out.vertices[k].position,
-          _ => out.displacement_normal(k).unwrap_or_default(),
+        &[3, 3],
+        |i, j| match i {
+          0 => out.vertices[keys[j]].position,
+          _ => out.displacement_normal(keys[j]).unwrap_or_default(),
         },
         &check,
         |err| err.wrap("error calling `set_attr` callback"),
@@ -251,8 +252,8 @@ pub(crate) fn set_attr_impl(
           Some(
             cb.eval_probes(ctx, m, probes)?
               .map_err(wrap_err)
-              .and_then(|(n, vals)| {
-                check(lanes_value(n, vals[0]))?;
+              .and_then(|(n, int, vals)| {
+                check(lanes_value(n, int, vals[0]))?;
                 Ok(vals)
               }),
           )
@@ -709,10 +710,36 @@ impl<'a> FieldSrc<'a> {
     ctx: &EvalCtx,
     m: &LinkedMesh<()>,
   ) -> Result<FxHashMap<VertexKey, f32>, ErrorStack> {
-    let Src::Mesh(bvh) = &self.src else {
-      return (m.vertices.keys())
-        .map(|k| Ok((k, self.at_vertex(ctx, m, k)?)))
-        .collect();
+    let bvh = match &self.src {
+      Src::Mesh(bvh) => bvh,
+      Src::Cb(cb) => {
+        let keys: Vec<VertexKey> = m.vertices.keys().collect();
+        let fixed = |i, j| match i {
+          0 => self.point(m.vertices[keys[j]].position),
+          _ => self.normal(m.displacement_normal(keys[j]).unwrap_or_default()),
+        };
+        let vals = cb.eval_all(
+          ctx,
+          m,
+          &keys,
+          true,
+          &[3, 3],
+          fixed,
+          |v| Ok([self.scalar(v)?, 0., 0., 0.]),
+          |e| e,
+        )?;
+        return Ok(
+          keys
+            .into_iter()
+            .zip(vals.into_iter().map(|[v, ..]| v))
+            .collect(),
+        );
+      }
+      Src::Path(_) => {
+        return (m.vertices.keys())
+          .map(|k| Ok((k, self.at_vertex(ctx, m, k)?)))
+          .collect()
+      }
     };
     let points: Vec<Vec3> = (m.vertices.values())
       .map(|v| self.point(v.position))
@@ -782,7 +809,7 @@ impl<'a> FieldSrc<'a> {
       .map(|(p, site)| [self.point(*p), self.normal(site.normal(m))])
       .collect();
     let planes = cb.eval_points(ctx, pts.len(), &[3, 3], |i, j| pts[j][i])?;
-    Some(planes.and_then(|planes| match &planes[..] {
+    Some(planes.and_then(|(planes, _)| match &planes[..] {
       [vals] => Ok(vals.to_vec()),
       _ => self.scalar(Value::Nil).map(|v| vec![v]),
     }))
@@ -793,7 +820,7 @@ impl<'a> FieldSrc<'a> {
       Src::Mesh(_) => true,
       Src::Cb(cb) => matches!(
         cb.eval_points(ctx, MIN_TEXELS, &[3, 3], |_, _| Vec3::y()),
-        Some(Ok(planes)) if planes.len() == 1
+        Some(Ok((planes, _))) if planes.len() == 1
       ),
       Src::Path(_) => false,
     }

@@ -1,0 +1,662 @@
+//! Level sets of black-box `vec2 -> num` fields (design: docs/field-region-split-design.md).
+//!
+//! Scan → polish → chain → clip → fidelity.  The scan is a quadtree over the bounds' bbox; a cell
+//! subdivides only when a crossing could hide in it (zero within ~slope·radius of its centre, and
+//! the field visibly non-linear or the corner signs ambiguous), down to a floor tied to the bbox
+//! diagonal.  Leaves are contoured over their full boundary cycle, including smaller neighbours'
+//! corners, so every crossing is shared by both sides of its lattice edge and levels can't crack.
+
+use std::{cell::RefCell, f32::consts::FRAC_1_SQRT_2, rc::Rc};
+
+use fxhash::{FxHashMap, FxHashSet};
+
+use crate::{
+  builtins::discretize_fillable_paths, mesh_ops::rail_sweep::point_in_polygon2d, path::Path,
+  ArgRef, ErrorStack, EvalCtx, Sym, Value, Vec2, EMPTY_KWARGS,
+};
+
+const BASE_CELLS: f32 = 64.;
+/// Matches the embedded refiner's rung-0 split floor: nothing finer is resolvable downstream.
+const FLOOR_FRAC: f32 = 3e-4;
+const BISECT_ITERS: u32 = 24;
+const MAX_FIDELITY_DEPTH: u32 = 12;
+
+#[derive(Debug)]
+pub(crate) enum ContourError {
+  Eval,
+  Budget,
+}
+
+pub(crate) struct Contour {
+  pub pts: Vec<Vec2>,
+  pub closed: bool,
+  /// `(loop, edge)` of the bounds edge each end of an open contour lies on.
+  pub ends: [(usize, usize); 2],
+}
+
+pub(crate) type Field<'a> = &'a dyn Fn(Vec2) -> Option<f32>;
+type Lat = (i32, i32);
+type Key = (Lat, Lat);
+
+fn cross(a: Vec2, b: Vec2) -> f32 {
+  a.x * b.y - a.y * b.x
+}
+
+struct Scan<'a> {
+  f: Field<'a>,
+  origin: Vec2,
+  unit: f32,
+  vals: FxHashMap<Lat, f32>,
+  budget: usize,
+}
+
+impl Scan<'_> {
+  fn at(&self, p: Lat) -> Vec2 {
+    self.origin + Vec2::new(p.0 as f32, p.1 as f32) * self.unit
+  }
+
+  fn eval(&mut self, p: Vec2) -> Result<f32, ContourError> {
+    self.budget = self.budget.checked_sub(1).ok_or(ContourError::Budget)?;
+    (self.f)(p)
+      .filter(|v| v.is_finite())
+      .ok_or(ContourError::Eval)
+  }
+
+  fn val(&mut self, p: Lat) -> Result<f32, ContourError> {
+    if let Some(&v) = self.vals.get(&p) {
+      return Ok(v);
+    }
+    let v = self.eval(self.at(p))?;
+    self.vals.insert(p, v);
+    Ok(v)
+  }
+
+  fn build(
+    &mut self,
+    x: i32,
+    y: i32,
+    s: i32,
+    leaves: &mut Vec<(i32, i32, i32)>,
+  ) -> Result<(), ContourError> {
+    let h = s / 2;
+    let g = [
+      self.val((x, y))?,
+      self.val((x + s, y))?,
+      self.val((x + s, y + s))?,
+      self.val((x, y + s))?,
+    ];
+    let gc = self.val((x + h, y + h))?;
+    if s > 2 {
+      let r = s as f32 * self.unit * FRAC_1_SQRT_2;
+      let slope = g.iter().map(|v| (v - gc).abs()).fold(0., f32::max) / r;
+      let pos = g.map(|v| v >= 0.);
+      let ambiguous = pos[0] == pos[2] && pos[1] == pos[3] && pos[0] != pos[1];
+      let curved = (gc - g.iter().sum::<f32>() * 0.25).abs() > 0.05 * slope * r;
+      if gc.abs() <= 1.5 * slope * r && (curved || ambiguous) {
+        for (dx, dy) in [(0, 0), (h, 0), (0, h), (h, h)] {
+          self.build(x + dx, y + dy, h, leaves)?;
+        }
+        return Ok(());
+      }
+    }
+    leaves.push((x, y, s));
+    Ok(())
+  }
+
+  /// Boundary cycle (CCW) of a leaf: its corners plus every smaller neighbour's corner on its
+  /// sides.
+  fn cycle(&self, (x, y, s): (i32, i32, i32)) -> Vec<Lat> {
+    let mut c = Vec::with_capacity(8);
+    for ((sx, sy), (dx, dy)) in [
+      ((x, y), (2, 0)),
+      ((x + s, y), (0, 2)),
+      ((x + s, y + s), (-2, 0)),
+      ((x, y + s), (0, -2)),
+    ] {
+      c.push((sx, sy));
+      for k in 1..s / 2 {
+        let p = (sx + dx * k, sy + dy * k);
+        if self.vals.contains_key(&p) {
+          c.push(p);
+        }
+      }
+    }
+    c
+  }
+}
+
+/// Root of `f` on the segment `a→b` given `ga = f(a)` (opposite in sign to `f(b)`).
+pub(crate) fn bisect(f: Field, a: Vec2, b: Vec2, ga: f32) -> Option<Vec2> {
+  let (mut lo, mut hi) = (0f32, 1f32);
+  let pos = ga >= 0.;
+  for _ in 0..BISECT_ITERS {
+    let mid = (lo + hi) * 0.5;
+    if (f(a + (b - a) * mid)? >= 0.) == pos {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  Some(a + (b - a) * ((lo + hi) * 0.5))
+}
+
+/// Newton-projects `p0` onto the zero set along the field gradient; `None` if it doesn't settle
+/// within `reach`.
+pub(crate) fn project(f: Field, p0: Vec2, reach: f32) -> Option<Vec2> {
+  let h = reach * 1e-3;
+  let mut p = p0;
+  for _ in 0..6 {
+    let g = f(p)?;
+    let grad = Vec2::new(
+      f(p + Vec2::new(h, 0.))? - f(p - Vec2::new(h, 0.))?,
+      f(p + Vec2::new(0., h))? - f(p - Vec2::new(0., h))?,
+    ) / (2. * h);
+    let n2 = grad.norm_squared();
+    if !(n2 > 1e-24) {
+      return None;
+    }
+    let step = grad * (g / n2);
+    p -= step;
+    if step.norm() <= 1e-6 * reach {
+      break;
+    }
+  }
+  ((p - p0).norm() <= reach).then_some(p)
+}
+
+fn refine_span(f: Field, a: Vec2, b: Vec2, tol: f32, depth: u32, out: &mut Vec<Vec2>) {
+  let len = (b - a).norm();
+  if depth == 0 || len <= tol {
+    return;
+  }
+  let mid = (a + b) * 0.5;
+  let Some(p) = project(f, mid, 0.5 * len) else {
+    return;
+  };
+  if (p - mid).norm() <= tol || cross(b - a, p - a).abs() > len * len {
+    return;
+  }
+  refine_span(f, a, p, tol, depth - 1, out);
+  out.push(p);
+  refine_span(f, p, b, tol, depth - 1, out);
+}
+
+/// Ramer–Douglas–Peucker over the scan-resolution points (all on the curve), endpoints kept.
+fn decimate(pts: &[Vec2], tol: f32) -> Vec<Vec2> {
+  let mut keep = vec![false; pts.len()];
+  keep[0] = true;
+  keep[pts.len() - 1] = true;
+  let mut stack = vec![(0, pts.len() - 1)];
+  while let Some((a, b)) = stack.pop() {
+    let (pa, d) = (pts[a], pts[b] - pts[a]);
+    let len = d.norm().max(1e-30);
+    let far = (a + 1..b)
+      .map(|i| (i, cross(d, pts[i] - pa).abs() / len))
+      .max_by(|x, y| x.1.total_cmp(&y.1));
+    if let Some((i, _)) = far.filter(|&(_, dist)| dist > tol) {
+      keep[i] = true;
+      stack.push((a, i));
+      stack.push((i, b));
+    }
+  }
+  pts
+    .iter()
+    .zip(keep)
+    .filter(|(_, k)| *k)
+    .map(|(p, _)| *p)
+    .collect()
+}
+
+pub(crate) fn inside(p: Vec2, bounds: &[Vec<Vec2>]) -> bool {
+  bounds.iter().filter(|l| point_in_polygon2d(p, l)).count() % 2 == 1
+}
+
+struct Hit {
+  s: f32,
+  at: Vec2,
+  edge: (usize, usize),
+}
+
+/// Crossings of `p→q` with the bounds edges, sorted along the segment and polished onto the zero
+/// set along the bounds edge when the field brackets a root near the linear hit.
+fn hits(f: Field, p: Vec2, q: Vec2, bounds: &[Vec<Vec2>]) -> Vec<Hit> {
+  let d = q - p;
+  let mut out = Vec::new();
+  for (li, l) in bounds.iter().enumerate() {
+    for ei in 0..l.len() {
+      let (u, v) = (l[ei], l[(ei + 1) % l.len()]);
+      let e = v - u;
+      let den = cross(d, e);
+      if den.abs() <= 1e-20 {
+        continue;
+      }
+      let s = cross(u - p, e) / den;
+      let t = cross(u - p, d) / den;
+      if !(0. ..1.).contains(&s) || !(0. ..1.).contains(&t) {
+        continue;
+      }
+      let dt = (d.norm() / e.norm()).max(1e-6);
+      let (a, b) = (u + e * (t - dt).max(0.), u + e * (t + dt).min(1.));
+      let at = match (f(a), f(b)) {
+        (Some(ga), Some(gb)) if (ga >= 0.) != (gb >= 0.) => bisect(f, a, b, ga),
+        _ => None,
+      }
+      .unwrap_or(u + e * t);
+      out.push(Hit {
+        s,
+        at,
+        edge: (li, ei),
+      });
+    }
+  }
+  out.sort_by(|a, b| a.s.total_cmp(&b.s));
+  out
+}
+
+/// Splits a traced chain at the bounds, keeping the inside runs.
+fn clip(f: Field, mut chain: Vec<Vec2>, closed: bool, bounds: &[Vec<Vec2>]) -> Vec<Contour> {
+  if closed {
+    chain.push(chain[0]);
+  }
+  let start_in = inside(chain[0], bounds);
+  let mut runs: Vec<(Vec<Vec2>, Option<(usize, usize)>, Option<(usize, usize)>)> = Vec::new();
+  let mut cur: Option<(Vec<Vec2>, Option<(usize, usize)>)> =
+    start_in.then(|| (vec![chain[0]], None));
+  for w in chain.windows(2) {
+    for h in hits(f, w[0], w[1], bounds) {
+      match cur.take() {
+        Some((mut pts, from)) => {
+          pts.push(h.at);
+          runs.push((pts, from, Some(h.edge)));
+        }
+        None => cur = Some((vec![h.at], Some(h.edge))),
+      }
+    }
+    if let Some((pts, _)) = &mut cur {
+      pts.push(w[1]);
+    }
+  }
+  if let Some((pts, from)) = cur {
+    if closed && runs.is_empty() && from.is_none() {
+      let mut pts = pts;
+      pts.pop();
+      return vec![Contour {
+        pts,
+        closed: true,
+        ends: [(0, 0); 2],
+      }];
+    }
+    match (closed, runs.first_mut()) {
+      (true, Some(first)) if first.1.is_none() => {
+        let mut merged = pts;
+        merged.extend_from_slice(&first.0[1..]);
+        *first = (merged, from, first.2);
+      }
+      _ => runs.push((pts, from, None)),
+    }
+  }
+  runs
+    .into_iter()
+    .filter_map(|(pts, a, b)| {
+      Some(Contour {
+        pts,
+        closed: false,
+        ends: [a?, b?],
+      })
+    })
+    .collect()
+}
+
+/// Traces `f == 0` inside `bounds` (even-odd loops).  `tol` is the max domain distance between
+/// the returned polylines and the true curve; `budget` caps field evaluations.
+pub(crate) fn trace_contours(
+  f: Field,
+  bounds: &[Vec<Vec2>],
+  tol: f32,
+  budget: usize,
+) -> Result<Vec<Contour>, ContourError> {
+  let (mut lo, mut hi) = (Vec2::repeat(f32::INFINITY), Vec2::repeat(f32::NEG_INFINITY));
+  for p in bounds.iter().flatten() {
+    lo = lo.inf(p);
+    hi = hi.sup(p);
+  }
+  let diag = (hi - lo).norm();
+  if !(diag > 0.) {
+    return Ok(Vec::new());
+  }
+  // The margin keeps bounds edges off grid lines, so every exit is a transversal crossing.
+  lo -= Vec2::repeat(diag * 0.01);
+  hi += Vec2::repeat(diag * 0.01);
+  let ext = hi - lo;
+  let cell = ext.max() / BASE_CELLS;
+  let depth = (cell / (diag * FLOOR_FRAC)).log2().ceil().max(0.) as u32;
+  let s0 = 2i32 << depth;
+  let mut scan = Scan {
+    f,
+    origin: lo,
+    unit: cell / s0 as f32,
+    vals: FxHashMap::default(),
+    budget,
+  };
+  let (nx, ny) = ((ext.x / cell).ceil() as i32, (ext.y / cell).ceil() as i32);
+  let mut leaves = Vec::new();
+  for j in 0..ny {
+    for i in 0..nx {
+      scan.build(i * s0, j * s0, s0, &mut leaves)?;
+    }
+  }
+
+  let key = |a: Lat, b: Lat| if a < b { (a, b) } else { (b, a) };
+  let mut adj: FxHashMap<Key, Vec<Key>> = FxHashMap::default();
+  let mut link = |a: Key, b: Key| {
+    adj.entry(a).or_default().push(b);
+    adj.entry(b).or_default().push(a);
+  };
+  for &leaf in &leaves {
+    let cyc = scan.cycle(leaf);
+    let n = cyc.len();
+    let sg: Vec<bool> = cyc.iter().map(|p| scan.vals[p] >= 0.).collect();
+    let cr: Vec<(Key, bool)> = (0..n)
+      .filter(|&e| sg[e] != sg[(e + 1) % n])
+      .map(|e| (key(cyc[e], cyc[(e + 1) % n]), sg[(e + 1) % n]))
+      .collect();
+    match cr.len() {
+      0 => {}
+      2 => link(cr[0].0, cr[1].0),
+      m => {
+        // Arcs of the centre's sign connect through the middle; cut off each opposite arc.
+        let (x, y, s) = leaf;
+        let c = scan.vals[&(x + s / 2, y + s / 2)] >= 0.;
+        for i in 0..m {
+          if cr[i].1 != c {
+            link(cr[i].0, cr[(i + 1) % m].0);
+          }
+        }
+      }
+    }
+  }
+
+  let mut pos: FxHashMap<Key, Vec2> = FxHashMap::default();
+  let mut point = |scan: &mut Scan, k: Key| -> Result<Vec2, ContourError> {
+    if let Some(&p) = pos.get(&k) {
+      return Ok(p);
+    }
+    let (a, b) = (scan.at(k.0), scan.at(k.1));
+    scan.budget = scan.budget.saturating_sub(BISECT_ITERS as usize);
+    let p = bisect(f, a, b, scan.vals[&k.0]).ok_or(ContourError::Eval)?;
+    pos.insert(k, p);
+    Ok(p)
+  };
+
+  let mut seen: FxHashSet<Key> = FxHashSet::default();
+  let mut starts: Vec<(Key, bool)> = adj
+    .iter()
+    .filter(|(_, n)| n.len() == 1)
+    .map(|(&k, _)| (k, false))
+    .collect();
+  starts.sort();
+  let mut rest: Vec<Key> = adj.keys().copied().collect();
+  rest.sort();
+  starts.extend(rest.into_iter().map(|k| (k, true)));
+  let mut out = Vec::new();
+  for (start, closed) in starts {
+    if !seen.insert(start) {
+      continue;
+    }
+    let mut chain = vec![point(&mut scan, start)?];
+    let (mut prev, mut cur) = (start, start);
+    while let Some(&next) = adj[&cur].iter().find(|&&n| n != prev && !seen.contains(&n)) {
+      seen.insert(next);
+      chain.push(point(&mut scan, next)?);
+      (prev, cur) = (cur, next);
+    }
+    if chain.len() < 2 {
+      continue;
+    }
+    if scan.budget == 0 {
+      return Err(ContourError::Budget);
+    }
+    for mut c in clip(f, chain, closed, bounds) {
+      if c.closed {
+        let p0 = c.pts[0];
+        let m = (0..c.pts.len())
+          .max_by(|&i, &j| (c.pts[i] - p0).norm().total_cmp(&(c.pts[j] - p0).norm()))
+          .unwrap();
+        c.pts.push(p0);
+        let mut pts = decimate(&c.pts[..=m], tol);
+        pts.extend_from_slice(&decimate(&c.pts[m..], tol)[1..]);
+        pts.pop();
+        let n = c.pts.len() - 1;
+        if pts.len() < 3 && n >= 3 {
+          // A loop within `tol` of a chord still bounds a real feature: keep it as a triangle.
+          pts = (0..3).map(|i| c.pts[i * n / 3]).collect();
+        }
+        if pts.len() < 3 {
+          continue;
+        }
+        c.pts = pts;
+      } else {
+        c.pts = decimate(&c.pts, tol);
+      }
+      let n = c.pts.len();
+      let mut refined = Vec::with_capacity(n * 2);
+      for i in 0..if c.closed { n } else { n - 1 } {
+        let (a, b) = (c.pts[i], c.pts[(i + 1) % n]);
+        refined.push(a);
+        refine_span(f, a, b, tol, MAX_FIDELITY_DEPTH, &mut refined);
+      }
+      if !c.closed {
+        refined.push(c.pts[n - 1]);
+      }
+      c.pts = refined;
+      out.push(c);
+    }
+  }
+  Ok(out)
+}
+
+pub(crate) fn contour_impl(
+  ctx: &EvalCtx,
+  def_ix: usize,
+  arg_refs: &[ArgRef],
+  args: &[Value],
+  kwargs: &FxHashMap<Sym, Value>,
+) -> Result<Value, ErrorStack> {
+  let (field_ix, bounds_ix) = if def_ix == 0 { (0, 1) } else { (1, 0) };
+  let cb = arg_refs[field_ix]
+    .resolve(args, kwargs)
+    .as_callable()
+    .unwrap()
+    .clone();
+  let angle = ctx.resolve_curve_angle_degrees(&Value::Nil).to_radians();
+  let bounds = discretize_fillable_paths(
+    ctx,
+    arg_refs[bounds_ix].resolve(args, kwargs),
+    angle,
+    64,
+    "contour",
+  )?;
+  let level = arg_refs[2].resolve(args, kwargs).as_float().unwrap();
+  let tol = match arg_refs[3].resolve(args, kwargs) {
+    Value::Nil => {
+      let (mut lo, mut hi) = (Vec2::repeat(f32::INFINITY), Vec2::repeat(f32::NEG_INFINITY));
+      for p in bounds.iter().flatten() {
+        lo = lo.inf(p);
+        hi = hi.sup(p);
+      }
+      (hi - lo).norm() * 1e-3
+    }
+    v => v.as_float().filter(|t| *t > 0.).ok_or_else(|| {
+      ErrorStack::new(format!(
+        "Invalid tolerance for `contour`; expected a positive number or nil, found: {v:?}"
+      ))
+    })?,
+  };
+
+  let err: RefCell<Option<ErrorStack>> = RefCell::new(None);
+  let f = |p: Vec2| -> Option<f32> {
+    let res = ctx
+      .invoke_callable(&cb, &[Value::Vec2(p)], EMPTY_KWARGS)
+      .and_then(|v| {
+        v.as_float().ok_or_else(|| {
+          ErrorStack::new(format!(
+            "Expected number from `field` in `contour`, found: {v:?}"
+          ))
+        })
+      });
+    match res {
+      Ok(v) => Some(v - level),
+      Err(e) => {
+        err.borrow_mut().get_or_insert(e);
+        None
+      }
+    }
+  };
+  match trace_contours(&f, &bounds, tol, 4_000_000) {
+    Ok(cs) => Ok(Value::Path(Rc::new(Path::from_polylines(
+      cs.into_iter().map(|c| (c.pts, c.closed)).collect(),
+      None,
+    )))),
+    Err(ContourError::Eval) => Err(err.take().unwrap_or_else(|| {
+      ErrorStack::new("`contour`: the field returned a non-finite value inside the bounds")
+    })),
+    Err(ContourError::Budget) => Err(ErrorStack::new(
+      "`contour`: the field is too intricate to trace within the evaluation budget",
+    )),
+  }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+  use super::*;
+
+  fn sq(lo: f32, hi: f32) -> Vec<Vec<Vec2>> {
+    vec![vec![
+      Vec2::new(lo, lo),
+      Vec2::new(hi, lo),
+      Vec2::new(hi, hi),
+      Vec2::new(lo, hi),
+    ]]
+  }
+
+  fn trace(f: impl Fn(Vec2) -> f32, bounds: &[Vec<Vec2>], tol: f32) -> Vec<Contour> {
+    trace_contours(&|p| Some(f(p)), bounds, tol, 4_000_000).unwrap()
+  }
+
+  /// Every vertex on the curve, every chord within `tol` of it (probed at chord quarter points by
+  /// projecting along the gradient of a distance-like field).
+  fn assert_on_curve(cs: &[Contour], f: &impl Fn(Vec2) -> f32, vert_eps: f32, tol: f32) {
+    for c in cs {
+      let n = c.pts.len();
+      for i in 0..if c.closed { n } else { n - 1 } {
+        let (a, b) = (c.pts[i], c.pts[(i + 1) % n]);
+        assert!(f(a).abs() < vert_eps, "vertex off curve: {a:?} -> {}", f(a));
+        for t in [0.25, 0.5, 0.75] {
+          let p = a + (b - a) * t;
+          assert!(f(p).abs() < tol * 1.5, "chord off curve at {p:?}: {}", f(p));
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn ridge_edges_run_boundary_to_boundary() {
+    let g = |p: Vec2| (p.x - 15. - (p.y * 0.2).sin() * 2.).abs() - 2.;
+    let cs = trace(g, &sq(0., 30.), 0.01);
+    assert_eq!(cs.len(), 2);
+    for c in &cs {
+      assert!(!c.closed);
+      let (a, b) = (c.pts[0], *c.pts.last().unwrap());
+      assert!(a.y.min(b.y).abs() < 1e-4 && (a.y.max(b.y) - 30.).abs() < 1e-4);
+      assert_eq!(c.ends[0].0, 0);
+    }
+    assert_on_curve(&cs, &g, 1e-4, 0.01);
+  }
+
+  #[test]
+  fn circles_rings_and_lattice() {
+    let circle = |p: Vec2| (p - Vec2::new(5., 5.)).norm() - 3.;
+    let cs = trace(circle, &sq(0., 10.), 0.005);
+    assert_eq!(cs.len(), 1);
+    assert!(cs[0].closed);
+    assert_on_curve(&cs, &circle, 1e-4, 0.005);
+
+    // Overhanging circle: leaves and re-enters through all four sides.
+    let big = |p: Vec2| (p - Vec2::new(5., 5.)).norm() - 6.;
+    let cs = trace(big, &sq(0., 10.), 0.005);
+    assert_eq!(cs.len(), 4);
+    assert!(cs.iter().all(|c| !c.closed));
+    assert_on_curve(&cs, &big, 1e-4, 0.005);
+
+    let rings = |p: Vec2| ((p - Vec2::new(5., 5.)).norm() * 2.).cos();
+    let cs = trace(rings, &sq(1., 9.), 0.01);
+    // r = π/4·(2k+1): 0.79, 2.36, 3.93 inside; 5.50 leaves four corner arcs (corners at 5.66).
+    assert_eq!(cs.iter().filter(|c| c.closed).count(), 3);
+    assert_eq!(cs.iter().filter(|c| !c.closed).count(), 4);
+
+    let lattice = |p: Vec2| (std::f32::consts::PI * p.x * 1.5).sin();
+    let cs = trace(lattice, &sq(0.1, 9.9), 0.01);
+    // zeros at x = 2k/3 in (0.1, 9.9): 0.67 .. 9.33
+    assert_eq!(cs.len(), 14);
+    for c in &cs {
+      let x = c.pts[0].x;
+      assert!(
+        c.pts.iter().all(|p| (p.x - x).abs() < 1e-4),
+        "lattice line not straight"
+      );
+      assert_eq!(c.pts.len(), 2, "straight lines need no fidelity points");
+    }
+  }
+
+  // A cone-like field funnels the scan into its apex (slope never vanishes), so a loop far
+  // smaller than a base cell is still found; a narrow bump on a flat field is invisible to the
+  // sampled slope and is missed — the documented black-box limit.
+  #[test]
+  fn sub_cell_features() {
+    let c = Vec2::new(3.37, 6.21);
+    let cone = |p: Vec2| (p - c).norm() - 0.02;
+    let cs = trace(cone, &sq(0., 10.), 0.001);
+    assert_eq!(cs.len(), 1);
+    assert!(cs[0].closed && cs[0].pts.len() >= 3);
+    assert_on_curve(&cs, &cone, 1e-4, 0.001);
+
+    let bump = |p: Vec2| 1. - 2. * (-(p - c).norm_squared() / 1e-4).exp();
+    assert!(trace(bump, &sq(0., 10.), 0.001).is_empty());
+  }
+
+  #[test]
+  fn empty_and_plateau_fields() {
+    assert!(trace(|p| p.x + 100., &sq(0., 10.), 0.01).is_empty());
+    let d = |p: Vec2| (p - Vec2::new(5., 5.)).norm() - 2.;
+    // The exactly-zero area counts as the non-negative side: only its border with `< 0` traces.
+    let cs = trace(|p| d(p).min(0.), &sq(0., 10.), 0.01);
+    assert_eq!(cs.len(), 1);
+    assert!(cs[0].closed);
+    assert_on_curve(&cs, &d, 1e-3, 0.01);
+    assert!(trace(|p| d(p).max(0.), &sq(0., 10.), 0.01).is_empty());
+  }
+
+  #[test]
+  fn contour_builtin() {
+    let ctx = crate::parse_and_eval_program(
+      r#"
+a = contour(|uv| len(uv - v2(5)), rect(v2(5), v2(10)), level=3, tolerance=0.01)
+b = rect(v2(5), v2(10)) | contour(|uv| uv.x - 4)
+"#,
+    )
+    .unwrap();
+    let leaves = |name: &str| {
+      let v = ctx.get_global(name).unwrap();
+      v.as_path()
+        .unwrap()
+        .leaves()
+        .iter()
+        .map(|sp| (sp.closed, sp.segments.len()))
+        .collect::<Vec<_>>()
+    };
+    let a = leaves("a");
+    assert_eq!(a.len(), 1);
+    assert!(a[0].0 && a[0].1 > 20);
+    assert_eq!(leaves("b"), vec![(false, 1)]);
+  }
+}

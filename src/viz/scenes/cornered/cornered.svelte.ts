@@ -35,7 +35,8 @@ const setupScene = (viz: Viz, loadedWorld: THREE.Group, vizConf: VizConfig) => {
     [GraphicsQuality.High]: 4096,
   }[vizConf.graphics.quality];
   sunLight.castShadow = true;
-  // sunLight.shadow.bias = 0.01;
+  // the ridge panels' self-shadow acne doesn't scale with texel size, so the auto normalBias can't clear it
+  sunLight.shadow.bias = -0.0005;
   sunLight.shadow.mapSize.width = shadowMapSize;
   sunLight.shadow.mapSize.height = shadowMapSize;
   sunLight.shadow.camera.near = 0.1;

@@ -114,6 +114,41 @@ impl<'a> Height<'a> {
     }
   }
 
+  /// `at_vertex` at each of `keys` with normal `ns[j]` (and `dists[j]`), as one vectorized pass
+  /// where the callback allows it, else in order.
+  fn at_vertices(
+    &self,
+    ctx: &EvalCtx,
+    m: &LinkedMesh<()>,
+    keys: &[VertexKey],
+    ns: &[Vec3],
+    dists: Option<&[f32]>,
+    wrap_err: impl Fn(ErrorStack) -> ErrorStack,
+  ) -> Result<Vec<f32>, ErrorStack> {
+    let cb = match self {
+      Self::Const(h) => return Ok(vec![*h; keys.len()]),
+      Self::Cb(cb) => cb,
+    };
+    let num = |v| Self::num(v).map_err(&wrap_err);
+    let arities: &[u8] = if dists.is_some() { &[3, 3, 1] } else { &[3, 3] };
+    let fixed = |i, j| match i {
+      0 => m.vertices[keys[j]].position,
+      1 => ns[j],
+      _ => Vec3::new(dists.unwrap()[j], 0., 0.),
+    };
+    let hs = cb.eval_all(
+      ctx,
+      m,
+      keys,
+      true,
+      arities,
+      fixed,
+      |v| Ok([num(v)?, 0., 0., 0.]),
+      &wrap_err,
+    )?;
+    hs.into_iter().map(|[h, ..]| num(Value::Float(h))).collect()
+  }
+
   fn reads_normal(&self) -> bool {
     matches!(self, Self::Cb(cb) if cb.reads_fixed(1))
   }
@@ -131,7 +166,7 @@ impl Height<'_> {
     let Self::Cb(cb) = self else { return false };
     let arities: &[u8] = if dist { &[3, 3, 1] } else { &[3, 3] };
     let trial = cb.eval_points(ctx, MIN_TEXELS, arities, |_, _| Vec3::y());
-    matches!(trial, Some(Ok(planes)) if planes.len() == 1)
+    matches!(trial, Some(Ok((planes, _))) if planes.len() == 1)
   }
 
   /// `at` over many `(pos, normal)` points (and their `dist`s) in one vectorized pass, where the
@@ -149,7 +184,7 @@ impl Height<'_> {
       1 => pts[j].1,
       _ => Vec3::new(dist.unwrap()[j], 0., 0.),
     })?;
-    Some(planes.and_then(|planes| match &planes[..] {
+    Some(planes.and_then(|(planes, _)| match &planes[..] {
       [hs] => hs.iter().map(|&h| Self::num(Value::Float(h))).collect(),
       _ => Err(ErrorStack::new(
         "height callback must return a finite number",
@@ -1031,15 +1066,21 @@ fn height_offsets<'a>(
   let height = Height::new(ctx, builtin, height_val, &out)?;
   let wrap_err = |err: ErrorStack| err.wrap(format!("error calling `{builtin}` height callback"));
 
-  let mut vals: FxHashMap<VertexKey, Lanes> = FxHashMap::default();
+  let (mut keys, mut ns) = (Vec::new(), Vec::new());
   for group in coincident_groups(&out) {
     let n = unit(group_dir(&out, &group, |_| true));
-    for &k in &group {
-      let d = dist.map(|d| d.at_vertex(ctx, &out, k)).transpose()?;
-      let h = height.at_vertex(ctx, &out, k, n, d).map_err(wrap_err)?;
-      vals.insert(k, [h, 0., 0., 0.]);
-    }
+    keys.extend_from_slice(&group);
+    ns.resize(keys.len(), n);
   }
+  let ds: Option<Vec<f32>> = dist
+    .map(|d| keys.iter().map(|&k| d.at_vertex(ctx, &out, k)).collect())
+    .transpose()?;
+  let hs = height.at_vertices(ctx, &out, &keys, &ns, ds.as_deref(), wrap_err)?;
+  let mut vals: FxHashMap<VertexKey, Lanes> = keys
+    .into_iter()
+    .zip(hs)
+    .map(|(k, h)| (k, [h, 0., 0., 0.]))
+    .collect();
   let mut creases = Creases::default();
   if let Some(r) = refine {
     if matches!(&height, Height::Cb(cb) if cb.reads_vertex_data()) {
@@ -1076,7 +1117,7 @@ fn field_normals(ctx: &EvalCtx, o: &Offsets) -> Result<Vec<(VertexKey, Vec3)>, E
   let out = &o.mesh;
   let aabb = out.compute_aabb(&Matrix4::identity());
   let min_eps = (aabb.maxs - aabb.mins).norm() * 2.5e-4;
-  let mut normals = Vec::with_capacity(out.vertices.len());
+  let (mut verts, mut pts) = (Vec::new(), Vec::new());
   for (k, v) in out.vertices.iter() {
     let p = v.position;
     let Some(n) = out.shading_normals[k].try_normalize(1e-6) else {
@@ -1106,14 +1147,32 @@ fn field_normals(ctx: &EvalCtx, o: &Offsets) -> Result<Vec<(VertexKey, Vec3)>, E
       Vec3::y()
     };
     let t = n.cross(&axis).normalize();
-    let mut tilted = n;
-    for t in [t, n.cross(&t)] {
-      let d = o.height.at(ctx, p + t * eps, n, None)? - o.height.at(ctx, p - t * eps, n, None)?;
-      tilted -= t * (d / (2. * eps));
+    let ts = [t, n.cross(&t)];
+    for t in ts {
+      pts.extend([(p + t * eps, n), (p - t * eps, n)]);
     }
-    normals.push((k, tilted.normalize()));
+    verts.push((k, n, ts, eps));
   }
-  Ok(normals)
+  let batch = (o.height.vectorizes(ctx, false))
+    .then(|| o.height.at_all(ctx, &pts, None))
+    .flatten();
+  let hs = match batch {
+    Some(hs) => hs?,
+    None => (pts.iter())
+      .map(|&(p, n)| o.height.at(ctx, p, n, None))
+      .collect::<Result<_, _>>()?,
+  };
+  Ok(
+    (verts.into_iter().zip(hs.as_chunks::<4>().0))
+      .map(|((k, n, ts, eps), h)| {
+        let mut tilted = n;
+        for (t, d) in ts.into_iter().zip([h[0] - h[1], h[2] - h[3]]) {
+          tilted -= t * (d / (2. * eps));
+        }
+        (k, tilted.normalize())
+      })
+      .collect(),
+  )
 }
 
 fn displaced(
@@ -1274,9 +1333,10 @@ pub(crate) fn warp_impl(
     &out,
     &keys,
     refine.is_none(),
-    |i, k| match i {
-      0 => out.vertices[k].position,
-      _ => out.displacement_normal(k).unwrap_or_default(),
+    &[3, 3],
+    |i, j| match i {
+      0 => out.vertices[keys[j]].position,
+      _ => out.displacement_normal(keys[j]).unwrap_or_default(),
     },
     pos,
     wrap_err,
@@ -1300,8 +1360,8 @@ pub(crate) fn warp_impl(
     Some(
       cb.eval_probes(ctx, m, probes)?
         .map_err(wrap_err)
-        .and_then(|(n, vals)| {
-          pos(lanes_value(n, vals[0]))?;
+        .and_then(|(n, int, vals)| {
+          pos(lanes_value(n, int, vals[0]))?;
           Ok(vals)
         }),
     )
@@ -1567,20 +1627,21 @@ pub(crate) fn emboss_impl(
     .filter(|(_, f)| f.vertices.iter().any(|k| field[k] < thr))
     .map(|(k, _)| k)
     .collect();
-  let mut vals: FxHashMap<VertexKey, Lanes> = FxHashMap::default();
-  for &f in &region {
-    for k in out.faces[f].vertices {
-      if vals.contains_key(&k) {
-        continue;
-      }
-      let n = unit(group_dir(&out, &[k], |f| region.contains(&f)));
-      let d = field[&k] - thr;
-      let h = height_cb
-        .at_vertex(ctx, &out, k, n, Some(d))
-        .map_err(wrap_err)?;
-      vals.insert(k, [h, 0., 0., 0.]);
-    }
-  }
+  let mut seen = FxHashSet::default();
+  let keys: Vec<VertexKey> = (region.iter())
+    .flat_map(|&f| out.faces[f].vertices)
+    .filter(|&k| seen.insert(k))
+    .collect();
+  let ns: Vec<Vec3> = (keys.iter())
+    .map(|&k| unit(group_dir(&out, &[k], |f| region.contains(&f))))
+    .collect();
+  let ds: Vec<f32> = keys.iter().map(|k| field[k] - thr).collect();
+  let hs = height_cb.at_vertices(ctx, &out, &keys, &ns, Some(&ds), wrap_err)?;
+  let mut vals: FxHashMap<VertexKey, Lanes> = keys
+    .into_iter()
+    .zip(hs)
+    .map(|(k, h)| (k, [h, 0., 0., 0.]))
+    .collect();
   let free = matches!(&height_cb, Height::Cb(cb) if !cb.reads_vertex_data());
   let dist = Dist::Field(&src, thr);
   let dist = src.probes_freely().then_some(&dist);

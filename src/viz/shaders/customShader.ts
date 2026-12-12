@@ -83,7 +83,7 @@ const splice = (src: string, pattern: string | RegExp, replacement: string): str
   return out;
 };
 
-const spliceChunk = (chunk: keyof typeof THREE.ShaderChunk, pattern: string, replacement: string) =>
+const spliceChunk = (chunk: keyof typeof THREE.ShaderChunk, pattern: string | RegExp, replacement: string) =>
   splice(THREE.ShaderChunk[chunk] as string, pattern, replacement);
 
 const STACK_HELPERS_GLSL = /* glsl */ `
@@ -365,6 +365,20 @@ const CSM_LIGHT_FRAGMENT = /* glsl */ `
 			}
 		}
 		#endif`;
+
+// three's 5-tap IGN-rotated PCF speckles visibly across wide penumbrae, so take 16 taps, then add a faint R2
+// low-discrepancy pattern to the visible part of the falloff. Weighting in a gamma-4 encoding lands the band on
+// the dark side of the edge as it appears after tone mapping; additive, so texel steps in `p` can't flip cells.
+const PCF_SHADOW_PARS = spliceChunk(
+  'shadowmap_pars_fragment',
+  /shadow = \([^;]*vogelDiskSample\( 0, 5, phi \)[^;]*\) \* 0\.2;/g,
+  /* glsl */ `shadow = 0.;
+  for ( int i = 0; i < 16; i ++ )
+    shadow += texture( shadowMap, vec3( shadowCoord.xy + vogelDiskSample( i, 16, phi ) * radius, shadowCoord.z ) );
+  float p = pow( shadow / 16., 0.25 );
+  p += ( fract( dot( floor( gl_FragCoord.xy ), vec2( 0.7548776662, 0.5698402910 ) ) ) - 0.5 ) * 0.3 * ( 1. - smoothstep( 0., 0.2, abs( p - 0.4 ) ) );
+  shadow = pow( clamp( p, 0., 1. ), 4. );`
+);
 
 // Geometric specular AA via Tokuyoshi & Kaplanyan's variance kernel, fed by view-independent curvature (dN/dP) ×
 // the analytic pixel footprint; stock three's raw `dFdx(normal)` saturates on foreshortened silhouette triangles.
@@ -1916,7 +1930,7 @@ ${enableFog ? '#include <fog_pars_fragment>' : ''}
 #include <normal_pars_fragment>
 ${buildPhysicalParsFragment(useOrenNayarDiffuse)}
 #include <transmission_pars_fragment>
-#include <shadowmap_pars_fragment>
+${PCF_SHADOW_PARS}
 // #include <bumpmap_pars_fragment>
 ${stackNormalMap ? spliceChunk('normalmap_pars_fragment', 'uniform sampler2D normalMap;', 'uniform highp sampler2DArray normalMap;') : '#include <normalmap_pars_fragment>'}
 #include <clearcoat_pars_fragment>

@@ -4,8 +4,12 @@
  * three, GC, …), per composition and corpus-wide. Writes `<dir>/trace-analysis.json` and prints
  * the top functions.
  *
- *   bun scripts/geotoy-bench-trace.ts <bench-dir> [--top 40] [--ids 100-136] [--thread worker|main|all]
- *       [--inclusive] [--per-comp 8]
+ *   bun scripts/geotoy-bench-trace.ts <bench-dir> [--top 40] [--ids 100-136]
+ *       [--thread worker|owner|helper|main|all] [--inclusive] [--per-comp 8]
+ *
+ * `owner` is the worker threads minus the kernel helpers and `helper` only those: a helper's
+ * `park`/`now`/`scan` self time is its post-region spin (a parked helper samples as idle), while
+ * `wakeHelpers` and futex waits on an owner are wall time.
  */
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'fs';
 import { gunzipSync } from 'zlib';
@@ -115,6 +119,8 @@ const analyzeTrace = (path: string): Analysis => {
     if (thread === 'main') return name === 'CrRendererMain';
     return name === 'DedicatedWorker thread';
   };
+  const isHelper = (nodes: Map<number, { cf: CallFrame }>) =>
+    [...nodes.values()].some(n => n.cf.url?.includes('kernelHelper.worker'));
 
   // `Profile` is emitted on the sampled thread; its chunks arrive on V8's profiler thread and
   // link back through `id`. Nodes accumulate across a profile's chunks.
@@ -185,6 +191,9 @@ const analyzeTrace = (path: string): Analysis => {
   const buckets: Record<string, number> = {};
   let totalMs = 0;
   for (const p of profiles.values()) {
+    if ((thread === 'helper' || thread === 'owner') && isHelper(p.nodes) !== (thread === 'helper')) {
+      continue;
+    }
     const nameCache = new Map<number, string>();
     const nameOf = (id: number) => {
       let n = nameCache.get(id);

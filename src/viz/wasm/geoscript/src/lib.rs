@@ -68,6 +68,7 @@ pub mod builtins;
 pub mod call_binding;
 pub mod call_infer;
 pub mod color;
+mod contour;
 pub mod desugar;
 pub mod dmath;
 mod fit;

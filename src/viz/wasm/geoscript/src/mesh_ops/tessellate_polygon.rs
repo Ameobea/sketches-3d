@@ -500,12 +500,17 @@ fn run_triangulation_with_holes(
 ) -> Result<(Vec<f32>, Vec<u32>, Vec<i32>), ErrorStack> {
   // Native builds only support the single-subpath, non-refining case, matching the legacy
   // fan-fill fallback that backed `tessellate_2d_paths`.  Real CDT, Delaunay refinement, and
-  // interior-point insertion live in the CGAL wasm — except under `cargo test`, where a single
-  // subpath's refine/interior case is served by `spade` so the embed_path refinement path is
-  // exercisable natively.
+  // interior-point insertion live in the CGAL wasm — except under `cargo test`, where the
+  // refine/interior case is served by `spade` so the embed_path refinement path is exercisable
+  // natively.
   #[cfg(test)]
-  if subpath_lengths.len() == 1 && (options.refine() || !interior_points.is_empty()) {
-    return native_tests::spade_refined_triangulation(vertices, options, interior_points);
+  if options.refine() || !interior_points.is_empty() {
+    return native_tests::spade_refined_triangulation(
+      vertices,
+      subpath_lengths,
+      options,
+      interior_points,
+    );
   }
   if subpath_lengths.len() != 1 || options.refine() || !interior_points.is_empty() {
     return Err(ErrorStack::new(
@@ -537,7 +542,7 @@ pub fn tessellate_2d_paths_multi(
 
 /// Validates (>= 3 points per subpath) and flattens `paths` into the flat coord + subpath-length
 /// buffers CGAL's multi-subpath CDT consumes.
-fn flatten_paths(paths: &[Vec<Vec2>]) -> Result<(Vec<f32>, Vec<u32>), ErrorStack> {
+pub(super) fn flatten_paths(paths: &[Vec<Vec2>]) -> Result<(Vec<f32>, Vec<u32>), ErrorStack> {
   let mut coords: Vec<f32> = Vec::with_capacity(paths.iter().map(Vec::len).sum::<usize>() * 2);
   let mut subpath_lengths: Vec<u32> = Vec::with_capacity(paths.len());
   for (ix, path) in paths.iter().enumerate() {
@@ -608,9 +613,9 @@ const DENSIFY_MAX_DEPTH: u32 = 12;
 /// offset cap φ(uv) ∓ t·N(uv).  When no offset surface is tracked `off == top`, so every deviation
 /// test degenerates to single-surface behavior for free.
 #[derive(Clone, Copy)]
-struct SurfPt {
-  top: Vec3,
-  off: Vec3,
+pub(super) struct SurfPt {
+  pub top: Vec3,
+  pub off: Vec3,
 }
 
 /// Which probed surface a refinement pass measures (and which one positions its mesh).  `Both`
@@ -672,7 +677,7 @@ impl std::ops::Mul<f32> for SurfPt {
 /// break is consumed as an exact vertex rather than chased as curvature; recursion then continues
 /// on the smooth halves.  Standard midpoint flattening applies otherwise.
 #[allow(clippy::too_many_arguments)]
-fn densify_segment_under_embed(
+pub(super) fn densify_segment_under_embed(
   a: Vec2,
   b: Vec2,
   ea: SurfPt,
@@ -971,42 +976,53 @@ fn insert_boundary_guard_roots(
   let n = loop_2d.len();
   let mut out = Vec::with_capacity(n * 2);
   for k in 0..n {
-    let (a, b) = (loop_2d[k], loop_2d[(k + 1) % n]);
-    out.push(a);
-    let mut roots: Vec<(f32, usize)> = Vec::new();
-    let mut prev = guards(a)?;
-    for i in 1..=GUARD_BOUNDARY_SCAN_SAMPLES {
-      let t = i as f32 / GUARD_BOUNDARY_SCAN_SAMPLES as f32;
-      let cur = guards(a + (b - a) * t)?;
-      for g in 0..prev.len().min(cur.len()) {
-        if clear_straddle(prev[g], cur[g]) {
-          if let Some(root) = bisect_guard_root(
-            a,
-            b,
-            t - 1. / GUARD_BOUNDARY_SCAN_SAMPLES as f32,
-            t,
-            g,
-            guards,
-          ) {
-            let rt = (root - a).norm() / (b - a).norm().max(1e-12);
-            roots.push((rt, g));
-          }
-        }
-      }
-      prev = cur;
-    }
-    roots.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
-    let mut last = 0f32;
-    for (rt, g) in roots {
-      if rt > last + 1e-3 && rt < 1. - 1e-3 {
-        let p = a + (b - a) * rt;
-        record_crease(crease, p, g);
-        out.push(p);
-        last = rt;
-      }
-    }
+    out.push(loop_2d[k]);
+    segment_guard_roots(loop_2d[k], loop_2d[(k + 1) % n], guards, crease, &mut out)?;
   }
   Some(out)
+}
+
+/// Appends the guard roots strictly inside `a→b`, in order (see [`insert_boundary_guard_roots`]).
+pub(super) fn segment_guard_roots(
+  a: Vec2,
+  b: Vec2,
+  guards: GuardEval,
+  crease: &mut CreaseUvs,
+  out: &mut Vec<Vec2>,
+) -> Option<()> {
+  let mut roots: Vec<(f32, usize)> = Vec::new();
+  let mut prev = guards(a)?;
+  for i in 1..=GUARD_BOUNDARY_SCAN_SAMPLES {
+    let t = i as f32 / GUARD_BOUNDARY_SCAN_SAMPLES as f32;
+    let cur = guards(a + (b - a) * t)?;
+    for g in 0..prev.len().min(cur.len()) {
+      if clear_straddle(prev[g], cur[g]) {
+        if let Some(root) = bisect_guard_root(
+          a,
+          b,
+          t - 1. / GUARD_BOUNDARY_SCAN_SAMPLES as f32,
+          t,
+          g,
+          guards,
+        ) {
+          let rt = (root - a).norm() / (b - a).norm().max(1e-12);
+          roots.push((rt, g));
+        }
+      }
+    }
+    prev = cur;
+  }
+  roots.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
+  let mut last = 0f32;
+  for (rt, g) in roots {
+    if rt > last + 1e-3 && rt < 1. - 1e-3 {
+      let p = a + (b - a) * rt;
+      record_crease(crease, p, g);
+      out.push(p);
+      last = rt;
+    }
+  }
+  Some(())
 }
 
 /// Min-angle quality floor for the refined cap's CDT (squared sine).  The deviation-only refiner
@@ -1093,7 +1109,7 @@ pub fn tessellate_2d_paths_embedded_refined(
 }
 
 /// Rung-0 floor + dedup radius derived from the densified boundary's bbox diagonal.
-fn domain_scales(coords: &[f32]) -> (f32, f32) {
+pub(super) fn domain_scales(coords: &[f32]) -> (f32, f32) {
   let (mut lo, mut hi) = (Vec2::repeat(f32::INFINITY), Vec2::repeat(f32::NEG_INFINITY));
   for c in coords.chunks_exact(2) {
     let p = Vec2::new(c[0], c[1]);
@@ -1107,25 +1123,25 @@ fn domain_scales(coords: &[f32]) -> (f32, f32) {
   )
 }
 
-type Probe<'a> = &'a dyn Fn(Vec2) -> Result<SurfPt, ErrorStack>;
+pub(super) type Probe<'a> = &'a dyn Fn(Vec2) -> Result<SurfPt, ErrorStack>;
 
 /// Everything shared between the refinement passes of one tessellation: the (memoizing) surface
 /// probe and the densified boundary.
-struct RefineEnv<'a> {
-  probe: Probe<'a>,
-  coords: &'a [f32],
-  subpath_lengths: &'a [u32],
-  flipped: bool,
-  tol: f32,
-  min_split_edge: f32,
-  dedup_radius: f32,
+pub(super) struct RefineEnv<'a> {
+  pub probe: Probe<'a>,
+  pub coords: &'a [f32],
+  pub subpath_lengths: &'a [u32],
+  pub flipped: bool,
+  pub tol: f32,
+  pub min_split_edge: f32,
+  pub dedup_radius: f32,
 }
 
 /// One a-posteriori interior refinement pass over the shared boundary (see
 /// [`tessellate_2d_paths_embedded_refined`]'s docs for the loop's semantics), measuring the
 /// surface(s) selected by `sel` and positioning the returned mesh on `sel`'s primary surface.
 /// Includes the crease-alignment post-pass.
-fn refine_cap(
+pub(super) fn refine_cap(
   env: &RefineEnv,
   sel: SurfSel,
   guards: Option<GuardEval>,
@@ -1398,12 +1414,12 @@ pub struct TwoCapSolid {
   pub stats: RefineStats,
 }
 
-struct CapBorder {
+pub(super) struct CapBorder {
   adj: FxHashMap<usize, Vec<usize>>,
   ix_by_uv: FxHashMap<[u32; 2], usize>,
 }
 
-fn cap_border(mesh: &LinkedMesh<()>, uvs: &[Vec2]) -> CapBorder {
+pub(super) fn cap_border(mesh: &LinkedMesh<()>, uvs: &[Vec2]) -> CapBorder {
   let mut adj: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
   for edge in mesh.edges.values() {
     if edge.faces.len() != 1 {
@@ -1422,7 +1438,7 @@ fn cap_border(mesh: &LinkedMesh<()>, uvs: &[Vec2]) -> CapBorder {
   CapBorder { adj, ix_by_uv }
 }
 
-fn uv_bits(uv: Vec2) -> [u32; 2] {
+pub(super) fn uv_bits(uv: Vec2) -> [u32; 2] {
   [uv.x.to_bits(), uv.y.to_bits()]
 }
 
@@ -1430,7 +1446,7 @@ fn uv_bits(uv: Vec2) -> [u32; 2] {
 /// vertices), returning its vertex indices starting at `dense_ring[0]` and oriented to the dense
 /// ring's direction.  `None` when the loop structure is unexpected (e.g. loops touching at a
 /// vertex, where a border vertex has more than 2 border neighbors).
-fn walk_boundary_ring(border: &CapBorder, dense_ring: &[Vec2]) -> Option<Vec<usize>> {
+pub(super) fn walk_boundary_ring(border: &CapBorder, dense_ring: &[Vec2]) -> Option<Vec<usize>> {
   let start = *border.ix_by_uv.get(&uv_bits(dense_ring[0]))?;
   let mut ring = vec![start];
   let nbrs = border.adj.get(&start)?;
@@ -1465,13 +1481,13 @@ fn walk_boundary_ring(border: &CapBorder, dense_ring: &[Vec2]) -> Option<Vec<usi
 
 /// Slot-merge tolerance along a dense boundary segment: points from the two caps within this
 /// parametric distance are treated as one shared rail slot instead of split into sliver rungs.
-const RING_SNAP_T: f32 = 1e-4;
+pub(super) const RING_SNAP_T: f32 = 1e-4;
 
 /// Splices each cap's missing boundary vertices into the other's rail (via `split_edge` on the
 /// bracketing border edge, positioned on that cap's own surface) so both rails carry the same
 /// domain point sequence.  Needed because the min-angle mesher (encroachment) and the crease
 /// post-pass each split border edges independently per cap.
-fn conform_ring_pair(
+pub(super) fn conform_ring_pair(
   dense_ring: &[Vec2],
   ring_a: &[usize],
   mesh_a: &mut LinkedMesh<()>,
@@ -2062,13 +2078,14 @@ pub fn tessellate_2d_paths_with_lyon(
 mod native_tests {
   use super::*;
 
-  /// Native stand-in for CGAL's constrained-Delaunay triangulation of a single loop, so the
-  /// otherwise-wasm-only embed_path refinement path is exercisable under `cargo test`.  Mirrors the
-  /// CGAL semantics: quality-refines iff `options.refine()`, so the "no slivers" regression test
-  /// still fails if the min-angle floor is ever dropped.  The mapping is unused by the refine
+  /// Native stand-in for CGAL's constrained-Delaunay triangulation of even-odd nested loops, so
+  /// the otherwise-wasm-only embed_path refinement path is exercisable under `cargo test`.  Mirrors
+  /// the CGAL semantics: quality-refines iff `options.refine()`, so the "no slivers" regression
+  /// test still fails if the min-angle floor is ever dropped.  The mapping is unused by the refine
   /// caller.
   pub(super) fn spade_refined_triangulation(
     vertices: &[f32],
+    subpath_lengths: &[u32],
     options: CgalCdtOptions,
     interior_points: &[f32],
   ) -> Result<(Vec<f32>, Vec<u32>, Vec<i32>), ErrorStack> {
@@ -2076,17 +2093,17 @@ mod native_tests {
       AngleLimit, ConstrainedDelaunayTriangulation, Point2, RefinementParameters, Triangulation,
     };
 
-    let boundary: Vec<Vec2> = vertices
-      .chunks_exact(2)
-      .map(|c| Vec2::new(c[0], c[1]))
+    let mut pts = vertices.chunks_exact(2).map(|c| Vec2::new(c[0], c[1]));
+    let loops: Vec<Vec<Vec2>> = subpath_lengths
+      .iter()
+      .map(|&n| pts.by_ref().take(n as usize).collect())
       .collect();
     let mut cdt = ConstrainedDelaunayTriangulation::<Point2<f64>>::new();
-    cdt
-      .add_constraint_edges(
-        boundary.iter().map(|p| Point2::new(p.x as f64, p.y as f64)),
-        true,
-      )
-      .map_err(|e| ErrorStack::new(format!("spade constraint insertion failed: {e:?}")))?;
+    for l in &loops {
+      cdt
+        .add_constraint_edges(l.iter().map(|p| Point2::new(p.x as f64, p.y as f64)), true)
+        .map_err(|e| ErrorStack::new(format!("spade constraint insertion failed: {e:?}")))?;
+    }
     for c in interior_points.chunks_exact(2) {
       cdt
         .insert(Point2::new(c[0] as f64, c[1] as f64))
@@ -2118,7 +2135,7 @@ mod native_tests {
         ((a.x + b.x + c.x) / 3.) as f32,
         ((a.y + b.y + c.y) / 3.) as f32,
       );
-      if crate::mesh_ops::rail_sweep::point_in_polygon2d(centroid, &boundary) {
+      if crate::contour::inside(centroid, &loops) {
         for v in vs {
           indices.push(v.fix().index() as u32);
         }

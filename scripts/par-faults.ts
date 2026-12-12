@@ -71,15 +71,14 @@ try {
       const refs = (slot: number) => Atomics.load(w.ctl, 1 + slot * 3 + 1);
       const settled = async (slot: number) => {
         const t0 = performance.now();
-        while ((held() || inside(slot) || refs(slot)) && performance.now() - t0 < 5000) {
+        // A scanning helper raises `refs` for a moment, so report the sample that ended the wait.
+        for (;;) {
+          const now = { held: held(), inside: inside(slot), refs: refs(slot) };
+          if (!(now.held || now.inside || now.refs) || performance.now() - t0 >= 5000) {
+            return { ms: Math.round(performance.now() - t0), ...now };
+          }
           await sleep(1);
         }
-        return {
-          ms: Math.round(performance.now() - t0),
-          held: held(),
-          inside: inside(slot),
-          refs: refs(slot),
-        };
       };
       /** Past the reaper's 200 ms: nothing may stay held, posted or counted anywhere. */
       const idle = async () => {

@@ -281,12 +281,14 @@ mod host {
 
     #[wasm_bindgen(module = "src/geoscript/kernelHost")]
     extern "C" {
-      /// Offers the region to the helpers; false when none are attached.
-      pub fn geoscript_par_begin(region: *const u8) -> bool;
+      /// Offers the region to the helpers, waking up to `seats` parked ones; false when none are
+      /// attached.
+      pub fn geoscript_par_begin(region: *const u8, seats: u32) -> bool;
       /// Withdraws the region and blocks until every helper has left it; true if one trapped.
       pub fn geoscript_par_end() -> bool;
-      /// Has parked helpers look at the open regions again. Callable from helpers too.
-      pub fn geoscript_par_wake();
+      /// Has up to `seats` parked helpers look at the open regions again. Callable from helpers
+      /// too.
+      pub fn geoscript_par_wake(seats: u32);
     }
   }
 
@@ -295,19 +297,19 @@ mod host {
   mod js {
     mod raw {
       extern "C" {
-        pub fn geoscript_par_begin(region: *const u8) -> bool;
+        pub fn geoscript_par_begin(region: *const u8, seats: u32) -> bool;
         pub fn geoscript_par_end() -> bool;
-        pub fn geoscript_par_wake();
+        pub fn geoscript_par_wake(seats: u32);
       }
     }
-    pub fn geoscript_par_begin(region: *const u8) -> bool {
-      unsafe { raw::geoscript_par_begin(region) }
+    pub fn geoscript_par_begin(region: *const u8, seats: u32) -> bool {
+      unsafe { raw::geoscript_par_begin(region, seats) }
     }
     pub fn geoscript_par_end() -> bool {
       unsafe { raw::geoscript_par_end() }
     }
-    pub fn geoscript_par_wake() {
-      unsafe { raw::geoscript_par_wake() }
+    pub fn geoscript_par_wake(seats: u32) {
+      unsafe { raw::geoscript_par_wake(seats) }
     }
   }
   use js::*;
@@ -316,7 +318,10 @@ mod host {
     let region = Region::new();
     let posted = Cell::new(false);
     region.run_root(job, || {
-      posted.set(geoscript_par_begin(&region as *const Region as *const u8))
+      posted.set(geoscript_par_begin(
+        &region as *const Region as *const u8,
+        region.demand.load(SeqCst),
+      ))
     });
     if posted.get() && geoscript_par_end() {
       panic!(
@@ -330,8 +335,9 @@ mod host {
   }
 
   pub fn published(region: &Region) {
-    if region.demand.load(SeqCst) > region.inside.load(SeqCst) {
-      geoscript_par_wake();
+    let (demand, inside) = (region.demand.load(SeqCst), region.inside.load(SeqCst));
+    if demand > inside {
+      geoscript_par_wake(demand - inside);
     }
   }
 

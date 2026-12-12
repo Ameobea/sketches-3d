@@ -120,21 +120,31 @@ fn compute_area_weighted_vertex_normals(
   accumulators
 }
 
+fn component_vertices<'a>(
+  mesh: &'a LinkedMesh<()>,
+  faces: &'a [FaceKey],
+) -> impl Iterator<Item = VertexKey> + 'a {
+  let mut seen = FxHashSet::default();
+  (faces.iter())
+    .flat_map(|&f| mesh.faces[f].vertices)
+    .filter(move |&k| seen.insert(k))
+}
+
 fn build_offsets_per_vertex(
   mesh: &LinkedMesh<()>,
   faces: &[FaceKey],
   mut compute: impl FnMut(VertexKey, Vec3) -> Result<Vec3, ErrorStack>,
 ) -> Result<FxHashMap<VertexKey, Vec3>, ErrorStack> {
-  let mut offsets: FxHashMap<VertexKey, Vec3> = FxHashMap::default();
-  for &face_key in faces {
-    for &vtx_key in &mesh.faces[face_key].vertices {
-      if let Entry::Vacant(v) = offsets.entry(vtx_key) {
-        let pos = mesh.vertices[vtx_key].position;
-        v.insert(compute(vtx_key, pos)?);
-      }
-    }
-  }
-  Ok(offsets)
+  component_vertices(mesh, faces)
+    .map(|k| Ok((k, compute(k, mesh.vertices[k].position)?)))
+    .collect()
+}
+
+/// The vertices `extrude` and `extrude_along_normals` call their callback at, in call order.
+pub fn extruded_vertices(mesh: &LinkedMesh<()>) -> Vec<VertexKey> {
+  (mesh.connected_components().iter())
+    .flat_map(|faces| component_vertices(mesh, faces))
+    .collect()
 }
 
 pub fn extrude(

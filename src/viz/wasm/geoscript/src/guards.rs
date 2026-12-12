@@ -26,6 +26,58 @@ use crate::{
 
 pub(crate) const MAX_GUARDS: usize = 16;
 
+/// Which construct a guard was lifted from, so a region split can pin it to one branch.
+/// `Opaque` constructs (else-if chains, conditions with `==`) can't be pinned.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum SiteKind {
+  Abs,
+  Min,
+  Max,
+  ClampLo,
+  ClampHi,
+  Cmp(BinOp),
+  /// Compound condition folded into one switching function: holds iff the guard is positive.
+  Cond,
+  Floor,
+  Ceil,
+  Fract,
+  Round,
+  Opaque,
+}
+
+impl SiteKind {
+  pub fn is_step(self) -> bool {
+    matches!(self, Self::Floor | Self::Ceil | Self::Fract | Self::Round)
+  }
+}
+
+/// `ord` numbers `Call`/`Conditional` nodes in visit pre-order; [`specialise`] walks the same
+/// order.  `stmt` is the top-level statement the construct sits in.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GuardSite {
+  pub ord: usize,
+  pub kind: SiteKind,
+  pub stmt: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Pin {
+  Arg(usize),
+  NegArg(usize),
+  Then,
+  Else,
+  Const(f32),
+  /// `arg − k`
+  ArgMinus(f32),
+}
+
+fn lit(v: f32, loc: SourceLoc) -> Expr {
+  Expr::Literal {
+    value: Value::Float(v),
+    loc,
+  }
+}
+
 fn sub(lhs: Expr, rhs: Expr, loc: SourceLoc) -> Expr {
   Expr::BinOp {
     op: BinOp::Sub,
@@ -36,28 +88,61 @@ fn sub(lhs: Expr, rhs: Expr, loc: SourceLoc) -> Expr {
   }
 }
 
+fn call(ctx: &EvalCtx, name: &str, args: Vec<Expr>, loc: SourceLoc) -> Expr {
+  Expr::Call {
+    call: FunctionCall {
+      target_res: VarRes::Unresolved,
+      target: FunctionCallTarget::Name(ctx.interned_symbols.intern(name)),
+      args,
+      kwargs: FxHashMap::default(),
+    },
+    loc,
+  }
+}
+
 /// `trig(π·arg)`: a single evaluable guard whose sign flips at every threshold of a step-lattice
 /// builtin — `sin` vanishes at all integers of `arg` (floor/ceil/fract), `cos` at all
 /// half-integers (round).
 fn lattice_guard(ctx: &EvalCtx, trig: &str, arg: Expr, loc: SourceLoc) -> Expr {
   let scaled = Expr::BinOp {
     op: BinOp::Mul,
-    lhs: Box::new(Expr::Literal {
-      value: Value::Float(std::f32::consts::PI),
-      loc,
-    }),
+    lhs: Box::new(lit(std::f32::consts::PI, loc)),
     rhs: Box::new(arg),
     pre_resolved_def_ix: None,
     loc,
   };
-  Expr::Call {
-    call: FunctionCall {
-      target_res: VarRes::Unresolved,
-      target: FunctionCallTarget::Name(ctx.interned_symbols.intern(trig)),
-      args: vec![scaled],
-      kwargs: FxHashMap::default(),
+  call(ctx, trig, vec![scaled], loc)
+}
+
+/// A function positive exactly where `cond` holds (up to the zero set's boundary convention).
+fn switch_fn(ctx: &EvalCtx, cond: &Expr) -> Option<Expr> {
+  match cond {
+    Expr::BinOp {
+      op, lhs, rhs, loc, ..
+    } => match op {
+      BinOp::Gt | BinOp::Gte => Some(sub((**lhs).clone(), (**rhs).clone(), *loc)),
+      BinOp::Lt | BinOp::Lte => Some(sub((**rhs).clone(), (**lhs).clone(), *loc)),
+      BinOp::And | BinOp::Or => {
+        let f = if *op == BinOp::And { "min" } else { "max" };
+        Some(call(
+          ctx,
+          f,
+          vec![switch_fn(ctx, lhs)?, switch_fn(ctx, rhs)?],
+          *loc,
+        ))
+      }
+      _ => None,
     },
-    loc,
+    Expr::PrefixOp {
+      op: crate::ast::PrefixOp::Not,
+      expr,
+      loc,
+    } => Some(Expr::PrefixOp {
+      op: crate::ast::PrefixOp::Neg,
+      expr: Box::new(switch_fn(ctx, expr)?),
+      loc: *loc,
+    }),
+    _ => None,
   }
 }
 
@@ -66,6 +151,12 @@ struct GuardCtx<'a> {
   captures: Rc<Scope>,
   bindable: FxHashSet<Sym>,
   guards: Vec<Expr>,
+  /// Per guard, the step builtin's argument for lattice sites, else the guard itself.
+  raw: Vec<Expr>,
+  sites: Vec<GuardSite>,
+  stmt: usize,
+  ord: usize,
+  opaque_calls: bool,
 }
 
 impl GuardCtx<'_> {
@@ -134,33 +225,63 @@ impl GuardCtx<'_> {
     }
   }
 
-  fn push_guard(&mut self, e: Expr) {
+  fn push_guard(&mut self, e: Expr, ord: usize, kind: SiteKind) {
+    self.push_guard_raw(e, None, ord, kind)
+  }
+
+  fn push_guard_raw(&mut self, e: Expr, raw: Option<Expr>, ord: usize, kind: SiteKind) {
     if self.guards.len() < MAX_GUARDS && self.liftable(&e) {
+      self.raw.push(raw.unwrap_or_else(|| e.clone()));
       self.guards.push(e);
+      self.sites.push(GuardSite {
+        ord,
+        kind,
+        stmt: self.stmt,
+      });
     }
   }
 
-  /// Guards hiding in a boolean condition: each ordered comparison contributes `lhs − rhs`.
-  fn collect_cond_guards(&mut self, cond: &Expr) {
+  /// Guards hiding in a boolean condition: a comparison contributes `lhs − rhs`, a compound of
+  /// comparisons one [`switch_fn`]; anything else falls back to one guard per comparison.
+  fn collect_cond_guards(&mut self, cond: &Expr, ord: usize, pinnable: bool) {
+    let pin = |k| if pinnable { k } else { SiteKind::Opaque };
+    if let Expr::BinOp {
+      op: op @ (BinOp::Gt | BinOp::Gte | BinOp::Lt | BinOp::Lte),
+      lhs,
+      rhs,
+      loc,
+      ..
+    } = cond
+    {
+      return self.push_guard(
+        sub((**lhs).clone(), (**rhs).clone(), *loc),
+        ord,
+        pin(SiteKind::Cmp(*op)),
+      );
+    }
+    if let Some(g) = switch_fn(self.ctx, cond) {
+      return self.push_guard(g, ord, pin(SiteKind::Cond));
+    }
     match cond {
-      Expr::BinOp {
-        op, lhs, rhs, loc, ..
-      } => match op {
-        BinOp::Gt | BinOp::Gte | BinOp::Lt | BinOp::Lte => {
-          self.push_guard(sub((**lhs).clone(), (**rhs).clone(), *loc));
-        }
+      Expr::BinOp { op, lhs, rhs, .. } => match op {
         BinOp::And | BinOp::Or => {
-          self.collect_cond_guards(lhs);
-          self.collect_cond_guards(rhs);
+          self.collect_cond_guards(lhs, ord, false);
+          self.collect_cond_guards(rhs, ord, false);
         }
         _ => (),
       },
-      Expr::PrefixOp { expr, .. } => self.collect_cond_guards(expr),
+      Expr::PrefixOp { expr, .. } => self.collect_cond_guards(expr, ord, false),
       _ => (),
     }
   }
 
-  fn collect_call_guards(&mut self, target: &FunctionCallTarget, args: &[Expr], loc: SourceLoc) {
+  fn collect_call_guards(
+    &mut self,
+    target: &FunctionCallTarget,
+    args: &[Expr],
+    loc: SourceLoc,
+    ord: usize,
+  ) {
     let canonical = match target {
       FunctionCallTarget::Name(sym) => {
         if self.bindable.contains(sym) || self.captures.get(*sym).is_some() {
@@ -186,30 +307,100 @@ impl GuardCtx<'_> {
       },
     };
     match (canonical.as_str(), args.len()) {
-      ("abs", 1) => self.push_guard(args[0].clone()),
-      ("min" | "max", 2) => self.push_guard(sub(args[0].clone(), args[1].clone(), loc)),
+      ("abs", 1) => self.push_guard(args[0].clone(), ord, SiteKind::Abs),
+      ("min" | "max", 2) => {
+        let kind = if canonical == "min" {
+          SiteKind::Min
+        } else {
+          SiteKind::Max
+        };
+        self.push_guard(sub(args[0].clone(), args[1].clone(), loc), ord, kind)
+      }
       // clamp(lo, hi, x): kinks where x crosses either edge
       ("clamp", 3) => {
-        self.push_guard(sub(args[2].clone(), args[0].clone(), loc));
-        self.push_guard(sub(args[2].clone(), args[1].clone(), loc));
+        self.push_guard(
+          sub(args[2].clone(), args[0].clone(), loc),
+          ord,
+          SiteKind::ClampLo,
+        );
+        self.push_guard(
+          sub(args[2].clone(), args[1].clone(), loc),
+          ord,
+          SiteKind::ClampHi,
+        );
       }
       // Step lattices: discontinuous at every integer (or half-integer for round) of the arg.
       // Note the *value* generally jumps there — alignment bounds and cleans up the jump line but
       // convergence still stalls unless the composite is continuous (e.g. `abs(fract(x) − 0.5)`).
-      ("floor" | "ceil" | "fract", 1) => {
-        let g = lattice_guard(self.ctx, "sin", args[0].clone(), loc);
-        self.push_guard(g);
-      }
-      ("round", 1) => {
-        let g = lattice_guard(self.ctx, "cos", args[0].clone(), loc);
-        self.push_guard(g);
+      ("floor" | "ceil" | "fract" | "round", 1) => {
+        let (trig, kind) = match canonical.as_str() {
+          "floor" => ("sin", SiteKind::Floor),
+          "ceil" => ("sin", SiteKind::Ceil),
+          "fract" => ("sin", SiteKind::Fract),
+          _ => ("cos", SiteKind::Round),
+        };
+        let g = lattice_guard(self.ctx, trig, args[0].clone(), loc);
+        self.push_guard_raw(g, Some(args[0].clone()), ord, kind);
       }
       _ => (),
     }
   }
 
+  /// Calls whose purity can't be vouched for: user callables, nested closures, effectful or
+  /// RNG builtins.
+  fn opaque_call(&self, target: &FunctionCallTarget) -> bool {
+    let effectful = |c: &crate::Callable| c.is_side_effectful() || c.is_rng_dependent();
+    match target {
+      FunctionCallTarget::Literal(c) => {
+        !matches!(&**c, crate::Callable::Builtin { .. }) || effectful(c)
+      }
+      FunctionCallTarget::Name(sym) => {
+        if self.bindable.contains(sym) || self.captures.get(*sym).is_some() {
+          return true;
+        }
+        self.ctx.with_resolved_sym(*sym, |s| {
+          let name = FUNCTION_ALIASES.get(s).copied().unwrap_or(s);
+          get_builtin_fn_sig_entry_ix(name).is_none_or(|ix| {
+            effectful(&crate::Callable::Builtin {
+              fn_entry_ix: ix,
+              fn_impl: crate::builtins::resolve_builtin_impl(name),
+              pre_resolved_signature: None,
+              sig_cache: Default::default(),
+            })
+          })
+        })
+      }
+    }
+  }
+
+  fn next_ord(&mut self) -> usize {
+    self.ord += 1;
+    self.ord - 1
+  }
+
+  fn visit_call(&mut self, call: &FunctionCall, args: &[Expr], loc: SourceLoc) {
+    let ord = self.next_ord();
+    self.opaque_calls |= self.opaque_call(&call.target);
+    for a in call.args.iter().chain(call.kwargs.values()) {
+      self.visit_expr(a);
+    }
+    self.collect_call_guards(&call.target, args, loc, ord);
+  }
+
   fn visit_expr(&mut self, e: &Expr) {
     match e {
+      Expr::BinOp {
+        op: BinOp::Pipeline,
+        lhs,
+        rhs,
+        ..
+      } if matches!(**rhs, Expr::Call { .. }) => {
+        let Expr::Call { call, loc } = &**rhs else {
+          unreachable!()
+        };
+        self.visit_expr(lhs);
+        self.visit_call(call, &piped_args(call, lhs), *loc);
+      }
       Expr::BinOp { lhs, rhs, .. } => {
         self.visit_expr(lhs);
         self.visit_expr(rhs);
@@ -231,15 +422,7 @@ impl GuardCtx<'_> {
           self.visit_expr(f2);
         }
       }
-      Expr::Call { call, loc } => {
-        for a in &call.args {
-          self.visit_expr(a);
-        }
-        for a in call.kwargs.values() {
-          self.visit_expr(a);
-        }
-        self.collect_call_guards(&call.target, &call.args, *loc);
-      }
+      Expr::Call { call, loc } => self.visit_call(call, &call.args, *loc),
       Expr::Conditional {
         cond,
         then,
@@ -247,11 +430,12 @@ impl GuardCtx<'_> {
         else_expr,
         ..
       } => {
-        self.collect_cond_guards(cond);
+        let ord = self.next_ord();
+        self.collect_cond_guards(cond, ord, else_if_exprs.is_empty() && else_expr.is_some());
         self.visit_expr(cond);
         self.visit_expr(then);
         for (c, e) in else_if_exprs {
-          self.collect_cond_guards(c);
+          self.collect_cond_guards(c, ord, false);
           self.visit_expr(c);
           self.visit_expr(e);
         }
@@ -282,7 +466,7 @@ impl GuardCtx<'_> {
         }
       }
       // Nested closures' bodies reference their own params; guards inside can't be lifted.
-      Expr::Closure { .. } => (),
+      Expr::Closure { .. } => self.opaque_calls = true,
       Expr::Ident { .. } | Expr::Literal { .. } => (),
     }
   }
@@ -315,40 +499,308 @@ impl GuardCtx<'_> {
 /// captured scope whose body re-runs the original top-level statements and returns all guards as
 /// an array of scalars.  `None` when the closure has no liftable guards.
 pub(crate) fn extract_guards(ctx: &EvalCtx, input: &Closure) -> Option<Closure> {
-  let captured = input.captured_env_scope();
+  extract_guard_sites(ctx, input).map(|g| g.closure)
+}
+
+pub(crate) struct Guards {
+  pub closure: Closure,
+  /// The construct each guard came from, aligned with the guard array.
+  pub sites: Vec<GuardSite>,
+  /// Same array with each step lattice's argument in place of its guard; `None` without lattices
+  /// (or if it fails to build, which leaves the guards themselves unaffected).
+  pub raw: Option<Closure>,
+}
+
+fn scan<'a>(ctx: &'a EvalCtx, input: &Closure) -> GuardCtx<'a> {
   let mut gcx = GuardCtx {
     ctx,
-    captures: Rc::clone(&captured),
+    captures: input.captured_env_scope(),
     bindable: FxHashSet::default(),
     guards: Vec::new(),
+    raw: Vec::new(),
+    sites: Vec::new(),
+    stmt: 0,
+    ord: 0,
+    opaque_calls: false,
   };
   for param in input.params.iter() {
     param.ident.visit_idents(&mut |sym| {
       gcx.bindable.insert(sym);
     });
   }
-  for stmt in &input.body.0 {
+  for (i, stmt) in input.body.0.iter().enumerate() {
+    gcx.stmt = i;
     gcx.visit_stmt(stmt, true);
   }
+  gcx
+}
+
+/// Whether evaluating `input` could reach anything but pure builtins.
+pub(crate) fn has_opaque_calls(ctx: &EvalCtx, input: &Closure) -> bool {
+  scan(ctx, input).opaque_calls
+    || input
+      .captures
+      .iter()
+      .any(|v| matches!(v, Value::Callable(_)))
+}
+
+pub(crate) fn extract_guard_sites(ctx: &EvalCtx, input: &Closure) -> Option<Guards> {
+  let gcx = scan(ctx, input);
   if gcx.guards.is_empty() {
     return None;
   }
+  let stmt_of: Vec<usize> = gcx.sites.iter().map(|s| s.stmt).collect();
+  let raw = gcx
+    .sites
+    .iter()
+    .any(|s| s.kind.is_step())
+    .then(|| returning(ctx, input, gcx.raw, &stmt_of))
+    .flatten();
+  Some(Guards {
+    closure: returning(ctx, input, gcx.guards, &stmt_of)?,
+    sites: gcx.sites,
+    raw,
+  })
+}
 
-  // Keep every statement except a trailing bare result expression (its value is unused), then
-  // return the guard array.
-  let mut stmts = input.body.0.clone();
-  if matches!(stmts.last(), Some(Statement::Expr(_))) {
-    stmts.pop();
+/// `input`'s body returning `exprs` as an array instead of its result.  Each is bound just before
+/// the statement it was lifted from, so it reads the names its construct saw even when a later
+/// statement rebinds them.  A trailing bare result expression is dropped (its value is unused).
+fn returning(
+  ctx: &EvalCtx,
+  input: &Closure,
+  exprs: Vec<Expr>,
+  stmt_of: &[usize],
+) -> Option<Closure> {
+  let body = &input.body.0;
+  let trailing = matches!(body.last(), Some(Statement::Expr(_)));
+  let mut stmts = Vec::with_capacity(body.len() + exprs.len() + 1);
+  let mut elements = Vec::with_capacity(exprs.len());
+  let mut pending = exprs.into_iter().zip(stmt_of.iter().copied()).peekable();
+  for (i, s) in body.iter().enumerate() {
+    while let Some((expr, _)) = pending.next_if(|(_, si)| *si == i) {
+      let name = ctx
+        .interned_symbols
+        .intern(&format!("__guard{}", elements.len()));
+      let loc = SourceLoc::default();
+      stmts.push(Statement::Assignment {
+        name,
+        name_loc: loc,
+        expr,
+        type_hint: None,
+        slot: None,
+      });
+      elements.push(ArrayLiteralElem {
+        expr: Expr::Ident {
+          name,
+          res: VarRes::Unresolved,
+          loc,
+        },
+        splat: false,
+      });
+    }
+    if !(trailing && i + 1 == body.len()) {
+      stmts.push(s.clone());
+    }
   }
   stmts.push(Statement::Expr(Expr::ArrayLiteral {
-    elements: gcx
-      .guards
-      .into_iter()
-      .map(|expr| ArrayLiteralElem { expr, splat: false })
-      .collect(),
+    elements,
     loc: SourceLoc::default(),
   }));
+  synthesize(ctx, input, stmts)
+}
 
+/// `input` with each pinned construct (keyed by [`GuardSite::ord`]) replaced by the branch named,
+/// plus which top-level statements can still reach its result.
+pub(crate) fn specialise(
+  ctx: &EvalCtx,
+  input: &Closure,
+  pins: &FxHashMap<usize, Pin>,
+) -> Option<(Closure, Vec<bool>)> {
+  let mut stmts = input.body.0.clone();
+  let mut ord = 0;
+  for s in &mut stmts {
+    pin_stmt(s, &mut ord, pins);
+  }
+  let live = live_stmts(&stmts);
+  Some((synthesize(ctx, input, stmts)?, live))
+}
+
+/// Backward liveness at statement granularity; reads inside nested blocks are over-approximated
+/// as reads of the enclosing statement.
+fn live_stmts(stmts: &[Statement]) -> Vec<bool> {
+  let mut need: FxHashSet<Sym> = FxHashSet::default();
+  let mut live = vec![false; stmts.len()];
+  for (i, s) in stmts.iter().enumerate().rev() {
+    live[i] = match s {
+      Statement::Assignment { name, .. } => need.remove(name),
+      Statement::DestructureAssignment { lhs, .. } => {
+        let mut any = false;
+        lhs.visit_idents(&mut |sym| any |= need.remove(&sym));
+        any
+      }
+      Statement::Expr(_) => i + 1 == stmts.len(),
+      Statement::Return { .. } | Statement::Break { .. } => {
+        unreachable!("exits are desugared in `optimize_ast`")
+      }
+    };
+    if live[i] {
+      crate::tex_vectorize::walk_stmt_shallow(s, &mut |e| {
+        if let Expr::Ident { name, .. } = e {
+          need.insert(*name);
+        }
+      });
+    }
+  }
+  live
+}
+
+fn pin_stmt(s: &mut Statement, ord: &mut usize, pins: &FxHashMap<usize, Pin>) {
+  match s {
+    Statement::Assignment { expr, .. } | Statement::Expr(expr) => pin_expr(expr, ord, pins),
+    Statement::DestructureAssignment { rhs, .. } => pin_expr(rhs, ord, pins),
+    Statement::Return { .. } | Statement::Break { .. } => {
+      unreachable!("exits are desugared in `optimize_ast`")
+    }
+  }
+}
+
+/// `x | f(a, b)` calls `f(a, b, x)` (the pipeline appends to a partial application).
+fn piped_args(call: &FunctionCall, lhs: &Expr) -> Vec<Expr> {
+  call.args.iter().chain([lhs]).cloned().collect()
+}
+
+fn pin_call(
+  call: &mut FunctionCall,
+  piped: Option<&Expr>,
+  loc: SourceLoc,
+  ord: &mut usize,
+  pins: &FxHashMap<usize, Pin>,
+) -> Option<Expr> {
+  let o = *ord;
+  *ord += 1;
+  for a in call.args.iter_mut().chain(call.kwargs.values_mut()) {
+    pin_expr(a, ord, pins);
+  }
+  let pick = |i: usize| call.args.iter().chain(piped).nth(i).cloned();
+  match pins.get(&o) {
+    Some(Pin::Arg(i)) => pick(*i),
+    Some(Pin::NegArg(i)) => pick(*i).map(|a| Expr::PrefixOp {
+      op: crate::ast::PrefixOp::Neg,
+      expr: Box::new(a),
+      loc,
+    }),
+    Some(Pin::Const(k)) => Some(lit(*k, loc)),
+    Some(Pin::ArgMinus(k)) => pick(0).map(|a| sub(a, lit(*k, loc), loc)),
+    _ => None,
+  }
+}
+
+/// Mirrors [`GuardCtx::visit_expr`]'s traversal so pre-order numbering agrees.
+fn pin_expr(e: &mut Expr, ord: &mut usize, pins: &FxHashMap<usize, Pin>) {
+  let mut walk = |e: &mut Expr| pin_expr(e, ord, pins);
+  let replacement = match e {
+    Expr::BinOp {
+      op: BinOp::Pipeline,
+      lhs,
+      rhs,
+      ..
+    } if matches!(**rhs, Expr::Call { .. }) => {
+      walk(lhs);
+      let Expr::Call { call, loc } = &mut **rhs else {
+        unreachable!()
+      };
+      pin_call(call, Some(lhs), *loc, ord, pins)
+    }
+    Expr::BinOp { lhs, rhs, .. } => {
+      walk(lhs);
+      walk(rhs);
+      None
+    }
+    Expr::PrefixOp { expr, .. } => {
+      walk(expr);
+      None
+    }
+    Expr::Range { start, end, .. } => {
+      walk(start);
+      if let Some(end) = end {
+        walk(end);
+      }
+      None
+    }
+    Expr::StaticFieldAccess { lhs, .. } => {
+      walk(lhs);
+      None
+    }
+    Expr::FieldAccess {
+      lhs, field, field2, ..
+    } => {
+      walk(lhs);
+      walk(field);
+      if let Some(f2) = field2 {
+        walk(f2);
+      }
+      None
+    }
+    Expr::Call { call, loc } => pin_call(call, None, *loc, ord, pins),
+    Expr::Conditional {
+      cond,
+      then,
+      else_if_exprs,
+      else_expr,
+      ..
+    } => {
+      let o = *ord;
+      *ord += 1;
+      pin_expr(cond, ord, pins);
+      pin_expr(then, ord, pins);
+      for (c, x) in else_if_exprs.iter_mut() {
+        pin_expr(c, ord, pins);
+        pin_expr(x, ord, pins);
+      }
+      if let Some(x) = else_expr {
+        pin_expr(x, ord, pins);
+      }
+      match pins.get(&o) {
+        Some(Pin::Then) => Some((**then).clone()),
+        Some(Pin::Else) => else_expr.as_deref().cloned(),
+        _ => None,
+      }
+    }
+    Expr::Block { statements, .. } => {
+      for s in statements {
+        pin_stmt(s, ord, pins);
+      }
+      None
+    }
+    Expr::ArrayLiteral { elements, .. } => {
+      for el in elements {
+        walk(&mut el.expr);
+      }
+      None
+    }
+    Expr::MapLiteral { entries, .. } => {
+      for entry in entries {
+        match entry {
+          MapLiteralEntry::KeyValue { value, .. } => walk(value),
+          MapLiteralEntry::Computed { key, value } => {
+            walk(key);
+            walk(value);
+          }
+          MapLiteralEntry::Splat { expr } => walk(expr),
+        }
+      }
+      None
+    }
+    Expr::Closure { .. } | Expr::Ident { .. } | Expr::Literal { .. } => None,
+  };
+  if let Some(r) = replacement {
+    *e = r;
+  }
+}
+
+fn synthesize(ctx: &EvalCtx, input: &Closure, mut stmts: Vec<Statement>) -> Option<Closure> {
+  let captured = input.captured_env_scope();
   // Resolves builtin call targets to literals (synthesized calls like the lattice guards' `sin`
   // would otherwise not resolve at eval) and const-folds, same as autodiff.
   let captured_consts = captured.own_bindings();
@@ -557,6 +1009,31 @@ rnd = |p: vec2| round(p.x)
     let v = eval_guards_at(&ctx, &g, &[Value::Vec2(Vec2::new(1.5, 0.))]);
     assert_eq!(v.len(), 1);
     assert!(v[0].abs() < 1e-5, "cos(π·1.5) should vanish, got {}", v[0]);
+  }
+
+  #[test]
+  fn guards_see_their_site_and_fold_compound_conditions() {
+    let src = r#"
+f = |p: vec2| { d = p.x - 1
+  t = abs(d)
+  d = p.y
+  t + d }
+g = |p: vec2| if p.x > 1 && !(p.y < 2) { 1 } else { 0 }
+"#;
+    let ctx = parse_and_eval_program(src).unwrap();
+    let at = |name: &str, x: f32, y: f32| {
+      let Callable::Closure(c) = &*get_closure(&ctx, name) else {
+        panic!()
+      };
+      let g = extract_guard_sites(&ctx, c).unwrap();
+      (
+        eval_guards_at(&ctx, &g.closure, &[Value::Vec2(Vec2::new(x, y))]),
+        g.sites.iter().map(|s| s.kind).collect::<Vec<_>>(),
+      )
+    };
+    assert_eq!(at("f", 3., 7.).0, vec![2.]);
+    assert_eq!(at("g", 3., 5.), (vec![2.], vec![SiteKind::Cond]));
+    assert_eq!(at("g", 3., 1.).0, vec![-1.]);
   }
 
   #[test]

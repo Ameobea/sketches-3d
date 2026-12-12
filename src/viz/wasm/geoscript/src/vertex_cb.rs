@@ -20,13 +20,22 @@ use crate::{
   ErrorStack, EvalCtx, Plane, Value, EMPTY_KWARGS,
 };
 
-/// The value a vectorized result's lanes stand for, given its plane count.
-pub fn lanes_value(planes: usize, [x, y, z, w]: [f32; 4]) -> Value {
+/// The value a vectorized result's lanes stand for, given its plane count and int-ness.
+pub fn lanes_value(planes: usize, int: bool, [x, y, z, w]: [f32; 4]) -> Value {
   match planes {
+    1 if int => Value::Int(x as i64),
     1 => Value::Float(x),
     2 => Value::Vec2(Vector2::new(x, y)),
     3 => Value::Vec3(Vec3::new(x, y, z)),
     _ => Value::Vec4(Rc::new(Vector4::new(x, y, z, w))),
+  }
+}
+
+fn fixed_value(arity: u8, v: Vec3) -> Value {
+  match arity {
+    1 => Value::Float(v.x),
+    2 => Value::Vec2(Vector2::new(v.x, v.y)),
+    _ => Value::Vec3(v),
   }
 }
 
@@ -183,15 +192,16 @@ impl<'a> VertexCb<'a> {
   }
 
   /// The callback at `n` arbitrary surface points as one vectorized pass (a plane per output
-  /// channel), `fixed(i, j)` being fixed param `i` (of `arities[i]` components) at point `j`;
-  /// `None` where the vectorizer can't run it. Requires `!reads_vertex_data()`.
+  /// channel, and whether it's an int), `fixed(i, j)` being fixed param `i` (of `arities[i]`
+  /// components) at point `j`; `None` where the vectorizer can't run it. Requires
+  /// `!reads_vertex_data()`.
   pub fn eval_points(
     &self,
     ctx: &EvalCtx,
     n: usize,
     arities: &[u8],
     fixed: impl Fn(usize, usize) -> Vec3,
-  ) -> Option<Result<Vec<Rc<Plane>>, ErrorStack>> {
+  ) -> Option<Result<(Vec<Rc<Plane>>, bool), ErrorStack>> {
     let plan = self.plan.as_ref()?;
     let bag: Vec<_> = (plan.bag.iter())
       .map(|(slot, src)| match src {
@@ -213,14 +223,15 @@ impl<'a> VertexCb<'a> {
       &arities[..plan.n_fixed],
       plan.n_fixed,
       &bag,
+      None,
       n,
       pack,
     )?;
-    Some(planes.and_then(|planes| {
+    Some(planes.and_then(|(planes, int)| {
       if ctx.tex_vectorize.verify.get() {
         self.verify_points(ctx, n, arities, &fixed, &planes)?;
       }
-      Ok(planes)
+      Ok((planes, int))
     }))
   }
 
@@ -236,14 +247,7 @@ impl<'a> VertexCb<'a> {
     let same = |a: f32, b: f32| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan();
     for j in 0..n {
       let args: SmallVec<[Value; 3]> = (arities.iter().enumerate())
-        .map(|(i, &ar)| {
-          let v = fixed(i, j);
-          match ar {
-            1 => Value::Float(v.x),
-            2 => Value::Vec2(Vector2::new(v.x, v.y)),
-            _ => Value::Vec3(v),
-          }
-        })
+        .map(|(i, &ar)| fixed_value(ar, fixed(i, j)))
         .collect();
       let lanes: SmallVec<[f32; 4]> = match self.invoke_fixed(ctx, &args)? {
         Value::Float(x) => [x].into_iter().collect(),
@@ -289,43 +293,46 @@ impl<'a> VertexCb<'a> {
     ctx.invoke_closure_prefilled(self.callable, closure, &fixed[..plan.n_fixed], prefilled)
   }
 
-  /// The callback's value at every vertex in `keys`, each passed through `lanes`; `fixed(i, k)`
-  /// is fixed param `i` at `k`. With `vectorize`, bodies the vectorizer supports run as
-  /// whole-mesh kernel passes and `lanes` only sees the first vertex's value.
+  /// The callback's value at every vertex in `keys`, in order, each passed through `lanes`;
+  /// `fixed(i, j)` is fixed param `i` (of `arities[i]` components) at `keys[j]`. With
+  /// `vectorize`, bodies the vectorizer supports run as whole-mesh kernel passes and `lanes` only
+  /// sees the first vertex's value.
+  #[allow(clippy::too_many_arguments)]
   pub fn eval_all(
     &self,
     ctx: &EvalCtx,
     attrs_from: &LinkedMesh<()>,
     keys: &[VertexKey],
     vectorize: bool,
-    fixed: impl Fn(usize, VertexKey) -> Vec3,
+    arities: &[u8],
+    fixed: impl Fn(usize, usize) -> Vec3,
     mut lanes: impl FnMut(Value) -> Result<[f32; 4], ErrorStack>,
     wrap_err: impl Fn(ErrorStack) -> ErrorStack,
   ) -> Result<Vec<[f32; 4]>, ErrorStack> {
     let fast = match vectorize {
       true => self
-        .try_vectorized(ctx, attrs_from, keys, &fixed)
+        .try_vectorized(ctx, attrs_from, keys, arities, &fixed)
         .transpose()?,
       false => None,
     };
     let mut vals = Vec::new();
     if fast.is_none() || ctx.tex_vectorize.verify.get() {
       vals.reserve(keys.len());
-      for &k in keys {
+      for (j, &k) in keys.iter().enumerate() {
         let args: SmallVec<[Value; 3]> = (0..self.n_fixed)
-          .map(|i| Value::Vec3(fixed(i, k)))
+          .map(|i| fixed_value(arities[i], fixed(i, j)))
           .collect();
         let v = self.invoke(ctx, &args, attrs_from, k).map_err(&wrap_err)?;
         vals.push(lanes(v)?);
       }
     }
-    let Some(planes) = fast else {
+    let Some((planes, int)) = fast else {
       return Ok(vals);
     };
     let fast_vals: Vec<[f32; 4]> = (0..keys.len())
       .map(|i| std::array::from_fn(|c| planes.get(c).map_or(0., |p| p[i])))
       .collect();
-    lanes(lanes_value(planes.len(), fast_vals[0]))?;
+    lanes(lanes_value(planes.len(), int, fast_vals[0]))?;
     let same = |(a, b): (&f32, &f32)| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan();
     if !vals.is_empty()
       && !vals
@@ -341,18 +348,19 @@ impl<'a> VertexCb<'a> {
     Ok(fast_vals)
   }
 
-  /// `eval_points` at refinement probes as `(pos, normal)`: per-probe lanes and the plane count.
+  /// `eval_points` at refinement probes as `(pos, normal)`: per-probe lanes, the plane count
+  /// and int-ness.
   pub fn eval_probes(
     &self,
     ctx: &EvalCtx,
     m: &LinkedMesh<()>,
     probes: &[(Vec3, Site)],
-  ) -> Option<Result<(usize, Vec<[f32; 4]>), ErrorStack>> {
+  ) -> Option<Result<(usize, bool, Vec<[f32; 4]>), ErrorStack>> {
     let pts: Vec<[Vec3; 2]> = probes.iter().map(|(p, s)| [*p, s.normal(m)]).collect();
     let planes = self.eval_points(ctx, pts.len(), &[3, 3], |i, j| pts[j][i])?;
-    Some(planes.map(|planes| {
+    Some(planes.map(|(planes, int)| {
       let at = |i| std::array::from_fn(|c| planes.get(c).map_or(0., |p: &Rc<Plane>| p[i]));
-      (planes.len(), (0..pts.len()).map(at).collect())
+      (planes.len(), int, (0..pts.len()).map(at).collect())
     }))
   }
 
@@ -361,17 +369,24 @@ impl<'a> VertexCb<'a> {
     ctx: &EvalCtx,
     attrs_from: &LinkedMesh<()>,
     keys: &[VertexKey],
-    fixed: impl Fn(usize, VertexKey) -> Vec3,
-  ) -> Option<Result<Vec<Rc<Plane>>, ErrorStack>> {
+    fixed_arities: &[u8],
+    fixed: impl Fn(usize, usize) -> Vec3,
+  ) -> Option<Result<(Vec<Rc<Plane>>, bool), ErrorStack>> {
     let plan = self.plan.as_ref()?;
     // A bag only follows a full set of fixed params, so `Source::Fixed` never indexes past these.
-    let mut arities = vec![3u8; plan.n_fixed];
+    let mut arities = fixed_arities[..plan.n_fixed].to_vec();
     let mut chans = Vec::new();
     let mut bag = Vec::with_capacity(plan.bag.len());
+    let mut ix = None;
     for (slot, src) in &plan.bag {
       let input = match src {
         Source::Fixed(i) => *i,
-        Source::Ix => return None,
+        // The vectorizer bounds `ix` by the element count.
+        Source::Ix if plan.ix_of.as_ref().unwrap().len() != keys.len() => return None,
+        Source::Ix => *ix.get_or_insert_with(|| {
+          arities.push(1);
+          arities.len() - 1
+        }),
         Source::Attr(name) => {
           let ch = &attrs_from.vertex_channels[name];
           arities.push(ch.store.arity() as u8);
@@ -383,10 +398,10 @@ impl<'a> VertexCb<'a> {
     }
     let pack = || {
       let mut planes = Vec::new();
-      let mut push = |arity: usize, at: &dyn Fn(VertexKey) -> Option<[f32; 4]>| {
+      let mut push = |arity: usize, at: &dyn Fn(usize, VertexKey) -> Option<[f32; 4]>| {
         let mut chs = vec![Vec::with_capacity(keys.len()); arity];
-        for &k in keys {
-          let v = at(k)?;
+        for (j, &k) in keys.iter().enumerate() {
+          let v = at(j, k)?;
           for (c, ch) in chs.iter_mut().enumerate() {
             ch.push(v[c]);
           }
@@ -395,13 +410,20 @@ impl<'a> VertexCb<'a> {
         Some(())
       };
       for i in 0..plan.n_fixed {
-        push(3, &|k| {
-          let v = fixed(i, k);
+        push(fixed_arities[i] as usize, &|j, _| {
+          let v = fixed(i, j);
           Some([v.x, v.y, v.z, 0.])
         })?;
       }
-      for ch in &chans {
-        push(ch.store.arity(), &|k| ch.get(k))?;
+      // Inputs are packed in `arities` order; `ix` and attrs interleave in bag order.
+      let (mut chans, ix_of) = (chans.iter(), plan.ix_of.as_ref());
+      for input in plan.n_fixed..arities.len() {
+        if Some(input) == ix {
+          push(1, &|_, k| Some([ix_of.unwrap()[&k] as f32, 0., 0., 0.]))?;
+        } else {
+          let ch = chans.next().unwrap();
+          push(ch.store.arity(), &|_, k| ch.get(k))?;
+        }
       }
       Some(planes)
     };
@@ -411,6 +433,7 @@ impl<'a> VertexCb<'a> {
       &arities,
       plan.n_fixed,
       &bag,
+      ix.map(|i| i as u8),
       keys.len(),
       pack,
     )

@@ -55,29 +55,30 @@ export const setKernelHost = (helperCtl: HelperCtl, slot: number) => {
   base = slotBase(slot);
 };
 
-export const geoscript_par_begin = (job: number): boolean => {
+export const geoscript_par_begin = (job: number, seats: number): boolean => {
   if (!ctl) {
     return false;
   }
   Atomics.store(ctl, base + TRAPPED, 0);
   Atomics.store(ctl, base + JOB, job);
-  wakeHelpers(ctl, tokens);
+  wakeHelpers(ctl, tokens, seats);
   return true;
 };
 
 /**
  * With `coreTokens`, parked helpers are only notified if one could get a core; awake ones still
  * see the bump. Whoever frees a core other than a helper (which rescans by itself) then has to
- * wake them without it.
+ * wake them without it. `seats` is how many helpers the caller's region can still take: each
+ * parked helper notified costs the caller a few µs, and one that finds no seat parks again.
  */
-export const wakeHelpers = (helperCtl: HelperCtl, coreTokens?: CoreTokens) => {
+export const wakeHelpers = (helperCtl: HelperCtl, coreTokens?: CoreTokens, seats = Infinity) => {
   Atomics.add(helperCtl, 0, 1);
   if (!coreTokens || anyCoreFree(coreTokens)) {
-    Atomics.notify(helperCtl, 0);
+    Atomics.notify(helperCtl, 0, seats);
   }
 };
 
-export const geoscript_par_wake = () => wakeHelpers(ctl!, tokens);
+export const geoscript_par_wake = (seats: number) => wakeHelpers(ctl!, tokens, seats);
 
 export const coreFreed = () => {
   if (ctl) {

@@ -6,12 +6,26 @@ use nalgebra::{Vector2, Vector3};
 use crate::Vec2;
 
 /// Worley distance metric (local port of the dropped `noise` crate's `RangeFunction`).
+#[derive(Clone, Copy)]
 pub enum RangeFunction {
   Euclidean,
   EuclideanSquared,
   Manhattan,
   Chebyshev,
   Quadratic,
+}
+
+impl RangeFunction {
+  pub(crate) fn from_str(name: &str) -> Option<Self> {
+    Some(match name {
+      "euclidean" => RangeFunction::Euclidean,
+      "euclidean_squared" => RangeFunction::EuclideanSquared,
+      "manhattan" => RangeFunction::Manhattan,
+      "chebyshev" => RangeFunction::Chebyshev,
+      "quadratic" => RangeFunction::Quadratic,
+      _ => return None,
+    })
+  }
 }
 
 pub(crate) const PERLIN_PERM_TABLE: [u8; 256] = [
@@ -485,6 +499,7 @@ pub fn ridged_2d(
 
 // The following is adapted from: https://github.com/Razaekel/noise-rs/blob/develop/src/core/worley.rs
 
+#[derive(Clone, Copy)]
 pub enum WorleyReturnType {
   Distance,
   Value,

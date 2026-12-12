@@ -60,7 +60,7 @@ if (ENVIRONMENT_IS_NODE) {
 
 // --pre-jses are emitted after the Module integration code, so that they can
 // refer to Module (if they choose; they can also define Module)
-// include: /home/casey/dream-stackguard/src/viz/wasm/manifold-build/source/bindings/wasm/bindings.js
+// include: /home/casey/dream/src/viz/wasm/manifold-build/source/bindings/wasm/bindings.js
 // Copyright 2022 The Manifold Authors.
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -769,7 +769,7 @@ Module.setup = function() {
   };
 };
 
-// end include: /home/casey/dream-stackguard/src/viz/wasm/manifold-build/source/bindings/wasm/bindings.js
+// end include: /home/casey/dream/src/viz/wasm/manifold-build/source/bindings/wasm/bindings.js
 var programArgs = [];
 
 var thisProgram = "./this.program";
@@ -7293,7 +7293,7 @@ function _fd_write(fd, iov, iovcnt, pnum) {
   }
 }
 
-var _geoscript_par_wake = () => Module["parHost"]?.wake();
+var _geoscript_par_wake = seats => Module["parHost"]?.wake(seats);
 
 var parHelperExports = () => (({
   init: __emscripten_wasm_worker_initialize,
@@ -7309,11 +7309,11 @@ var parHelperExports = () => (({
   }
 }));
 
-var _geoscript_par_begin = region => {
+var _geoscript_par_begin = (region, seats) => {
   const host = Module["parHost"];
   if (!host) return false;
   _par_helper_pool(host.helpers);
-  return host.begin(region);
+  return host.begin(region, seats);
 };
 
 var _geoscript_par_end = () => {

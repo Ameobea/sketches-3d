@@ -29,4 +29,5 @@ pub mod split_field;
 pub mod stitch_contours;
 pub mod surface_chart;
 pub mod tessellate_polygon;
+pub mod tessellate_regions;
 pub mod voxels;

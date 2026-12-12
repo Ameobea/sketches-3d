@@ -205,6 +205,7 @@ export const startRenderHarness = ({
       asyncDeps: bs.asyncDeps,
       // What a save would record per tab, for backfilling comps saved before deps were recorded.
       tabAsyncDeps: Object.fromEntries(getTabs().map(t => [t.id, t.asyncDeps])),
+      vectorizeReports: boot.result.vectorizeReports,
       userAgent: navigator.userAgent,
       build: __GIT_HEAD__,
       renderCallers,

@@ -40,7 +40,7 @@ const loadManifoldWasm = async (compiled?: WebAssembly.Module) => {
     let module!: WebAssembly.Module;
     let imports!: WebAssembly.Imports;
     const parHost = {
-      begin: (region: number) => geoscript_par_begin(region | 1),
+      begin: (region: number, seats: number) => geoscript_par_begin(region | 1, seats),
       end: geoscript_par_end,
       wake: geoscript_par_wake,
       helpers: navigator.hardwareConcurrency - 1,

@@ -1025,6 +1025,49 @@ pub const DEFS: &[FnDef] = &[
         ]
       ),
     ]),
+  def("contour")
+    .imp(imp!(contour::contour_impl(
+      ctx, def_ix, arg_refs, args, kwargs
+    )))
+    .sigs(sigs![
+      sig(
+        "path",
+        "Traces the level set `field(uv) == level` inside `bounds` as polylines: closed loops \
+         where the curve stays inside, open runs ending exactly on the bounds where it leaves.  \
+         The field is a black box sampled on an adaptive grid (64 cells across the bounds, \
+         subdivided where a crossing could hide, down to ~0.03% of the bounds' diagonal); \
+         features thinner than that, or invisible to the sampled slope (e.g. a spike between \
+         samples), can be missed.  Crossings are bisected onto the curve, so every vertex lies on \
+         it to float precision.  Where the field is exactly `level` over an area, the boundary of \
+         that area (seen from the `< level` side) is traced.",
+        args![
+          arg("field", "|uv: vec2|: num").doc("Scalar field over the plane."),
+          arg("bounds", "path | seq<vec2 | seq<vec2>>")
+            .doc("Closed region to trace inside (subpaths combine even-odd)."),
+          arg("level", "num")
+            .default(|| Value::Float(0.))
+            .doc("Iso-value to trace."),
+          arg("tolerance", "num | nil").default(|| Value::Nil).doc(
+            "Max distance between the polylines and the true curve; segments are subdivided onto \
+             the curve until within it.  Defaults to 0.1% of the bounds' diagonal."
+          ),
+        ]
+      ),
+      sig(
+        "path",
+        "Bounds-first form for pipelines: `rect(v2(0), v2(1)) | contour(|p| len(p) - 0.5)`.",
+        args![
+          arg("bounds", "path | seq<vec2 | seq<vec2>>").doc("Closed region to trace inside."),
+          arg("field", "|uv: vec2|: num").doc("Scalar field over the plane."),
+          arg("level", "num")
+            .default(|| Value::Float(0.))
+            .doc("Iso-value to trace."),
+          arg("tolerance", "num | nil")
+            .default(|| Value::Nil)
+            .doc("Max distance between the polylines and the true curve."),
+        ]
+      ),
+    ]),
   def("discretize_path")
     .imp(imp!(trace_path::discretize_path_impl(
       ctx, def_ix, arg_refs, args, kwargs

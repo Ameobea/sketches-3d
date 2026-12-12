@@ -55,7 +55,7 @@ const instantiate = ({ module, memory }: HelperInstance): Run => {
         : name === '__wbindgen_init_externref_table'
           ? () => {}
           : name.includes('geoscript_par_wake')
-            ? () => wakeHelpers(ctl, tokens)
+            ? (seats: number) => wakeHelpers(ctl, tokens, seats)
             : () => {
                 throw new Error(`kernel helper called import ${name}`);
               };
@@ -100,7 +100,7 @@ const instantiateDep = (dep: Dep): Run | undefined => {
     emscripten_resize_heap: grow,
     emscripten_get_now: () => performance.now(),
     emscripten_date_now: () => Date.now(),
-    geoscript_par_wake: () => wakeHelpers(ctl, tokens),
+    geoscript_par_wake: (seats: number) => wakeHelpers(ctl, tokens, seats),
   };
   const imports: Record<string, Record<string, WebAssembly.ImportValue>> = {};
   for (const { module: ns, name, kind } of WebAssembly.Module.imports(dep.module)) {

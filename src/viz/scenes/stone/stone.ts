@@ -145,8 +145,6 @@ export const processLoadedScene = async (
   sun.shadow.camera.right = 500;
   sun.shadow.camera.top = 200;
   sun.shadow.camera.bottom = -100;
-  sun.shadow.bias = 0.0002;
-  // sun.shadow.normalBias = 0.2;
   sun.position.set(-330, 110, 330);
   sun.shadow.camera.position.copy(sun.position);
   sun.target.position.set(100, 0, 0);

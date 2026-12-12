@@ -603,7 +603,7 @@ impl Sdf2d {
   }
 }
 
-struct SdfFn(Sdf2d);
+pub(crate) struct SdfFn(pub(crate) Sdf2d);
 
 impl DynamicCallable for SdfFn {
   fn as_any(&self) -> &dyn std::any::Any {
