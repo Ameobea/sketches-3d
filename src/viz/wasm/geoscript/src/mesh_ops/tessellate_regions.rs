@@ -46,6 +46,8 @@ pub struct CapVert {
   pub uv: Vec2,
   /// The region whose offset cap it belongs to; `None` on the top cap.
   pub region: Option<usize>,
+  /// A region whose cap holds it.
+  pub owner: usize,
   pub crease: u16,
 }
 
@@ -70,6 +72,9 @@ pub struct RegionSolid {
   pub rail_slot: FxHashMap<(usize, VertexKey), usize>,
   /// Offset-cap vertex → frame of its region's offset surface; filled by the caller.
   pub psi: FxHashMap<VertexKey, EmbedFrame>,
+  /// Top-cap vertex → frame of its region's own top sheet, where that isn't the embed's; filled
+  /// by the caller.
+  pub phi: FxHashMap<VertexKey, EmbedFrame>,
 }
 
 struct RegionProbe<'a> {
@@ -216,6 +221,9 @@ fn add_oriented(mesh: &mut LinkedMesh<()>, l: &[VertexKey], r: &[VertexKey]) -> 
 /// `regions` are an outer loop plus hole loops each, of indices into `pts`; neighbouring regions
 /// share edges (same index pairs), outer edges belong to one region.  `offsets[r]` is region `r`'s
 /// offset surface, and `quiet[r]` flags the guards to ignore inside it.
+/// `tops[r]` is its top surface: the regions either side of a border agree on it unless the
+/// embed is torn there, and then the caller has cut the border in two (a copy of its points per
+/// side).  `torn` flags the guards switching such a tear, which stay quiet on the top cap too.
 /// `Ok(None)` when a topology precondition fails; the caller falls back to the unsplit path.
 pub fn tessellate_regions_two_caps(
   pts: &[Vec2],
@@ -223,18 +231,26 @@ pub fn tessellate_regions_two_caps(
   chains: &[(Vec<usize>, bool)],
   flipped: bool,
   tol: f32,
-  embed: Surf,
+  tops: &[Surf],
   offsets: &[Surf],
   cr: &Creases,
   quiet: &[Vec<bool>],
+  torn: &[bool],
   join: Join,
 ) -> Result<Option<RegionSolid>, ErrorStack> {
-  let top_guards = |uv: Vec2| {
-    let mut v = (cr.guards)(uv)?;
-    v.truncate(cr.n_embed);
-    Some(v)
+  let top_masked = |q: Vec<bool>| {
+    move |uv: Vec2| {
+      let mut v = (cr.guards)(uv)?;
+      v.truncate(cr.n_embed);
+      for (x, _) in v.iter_mut().zip(&q).filter(|(_, &q)| q) {
+        *x = 1.;
+      }
+      Some(v)
+    }
   };
-  let top_guards: Option<GuardEval> = (cr.n_embed > 0).then_some(&top_guards);
+  let top_guards: Vec<_> = (quiet.iter())
+    .map(|q| top_masked(q.iter().zip(torn).map(|(q, t)| *q && *t).collect()))
+    .collect();
   let masked = |q: Vec<bool>| {
     move |uv: Vec2| {
       let mut v = (cr.guards)(uv)?;
@@ -247,7 +263,8 @@ pub fn tessellate_regions_two_caps(
   let region_guards: Vec<_> = quiet.iter().map(|q| masked(q.clone())).collect();
   let probes: Vec<RegionProbe> = offsets
     .iter()
-    .map(|&off| RegionProbe {
+    .zip(tops)
+    .map(|(&off, &embed)| RegionProbe {
       embed,
       off,
       cache: RefCell::default(),
@@ -367,7 +384,12 @@ pub fn tessellate_regions_two_caps(
       dedup_radius,
     };
     let (mut top_crease, mut off_crease) = (edge_crease.clone(), edge_crease.clone());
-    let (mut top, mut top_uvs, st) = refine_cap(&env, SurfSel::Top, top_guards, &mut top_crease)?;
+    let (mut top, mut top_uvs, st) = refine_cap(
+      &env,
+      SurfSel::Top,
+      (cr.n_embed > 0).then_some(&top_guards[r]),
+      &mut top_crease,
+    )?;
     let (mut off, mut off_uvs, so) =
       refine_cap(&env, SurfSel::Off, Some(&region_guards[r]), &mut off_crease)?;
     for s in [st, so] {
@@ -595,6 +617,27 @@ pub fn tessellate_regions_two_caps(
     incident.entry(e.a).or_default().push(ei);
     incident.entry(e.b).or_default().push(ei);
   }
+  // Regions around a point share an offset vertex only through borders both run along: two that
+  // merely touch there (either side of a curve tangent to the path) stay apart.
+  let mut linked: FxHashMap<(usize, usize), usize> = FxHashMap::default();
+  for (&p, col) in &at_pt {
+    let mut class: Vec<usize> = (0..col.len()).collect();
+    for &ei in &incident[&p] {
+      let &[a, b] = &edges[ei].regions[..] else {
+        continue;
+      };
+      let ix = |r: usize| col.iter().position(|c| c.0 == r);
+      if let (Some(a), Some(b)) = (ix(a), ix(b)) {
+        if (col[a].1 - col[b].1).norm() <= eps {
+          let (a, b) = (root(&mut class, a), root(&mut class, b));
+          class[a.max(b)] = a.min(b);
+        }
+      }
+    }
+    for (i, c) in col.iter().enumerate() {
+      linked.insert((p, c.0), root(&mut class, i));
+    }
+  }
   let mut junctions: FxHashMap<usize, Junction> = FxHashMap::default();
   // (point, the regions around it, the edges around it: `regions[k]` lies between `edges[k]` and
   // `edges[k + 1]`).
@@ -701,6 +744,7 @@ pub fn tessellate_regions_two_caps(
       let cap = CapVert {
         uv: pts[p],
         region: Some(at_pt[&p][0].0),
+        owner: at_pt[&p][0].0,
         crease: 0,
       };
       (vk, cap)
@@ -729,7 +773,8 @@ pub fn tessellate_regions_two_caps(
         let ov = match placed.or_else(|| {
           (list.iter())
             .find(|&&(r2, vk)| {
-              r2 != r && (force || (mesh.vertices[vk].position - op).norm() <= eps)
+              let apart = matches!(slot, Slot::Pt(p) if linked[&(p, r)] != linked[&(p, r2)]);
+              r2 != r && !apart && (force || (mesh.vertices[vk].position - op).norm() <= eps)
             })
             .map(|&(_, vk)| {
               let acc = fused.entry(vk).or_insert((mesh.vertices[vk].position, 1.));
@@ -782,6 +827,7 @@ pub fn tessellate_regions_two_caps(
         let cap = caps.entry(vk).or_insert(CapVert {
           uv: *uv,
           region: (!top).then_some(r),
+          owner: r,
           crease: 0,
         });
         if let Some(&b) = crease.get(&uv_bits(*uv)) {
@@ -871,9 +917,27 @@ pub fn tessellate_regions_two_caps(
   };
 
   let pos = |mesh: &LinkedMesh<()>, vk: VertexKey| mesh.vertices[vk].position;
+  let top_mask = ((1u32 << cr.n_embed.min(16)) - 1) as u16;
   let mut sharp: Vec<[VertexKey; 2]> = Vec::new();
   // Per (edge, slot) the join's rows, from the edge's first region to its second.
   let mut joins: FxHashMap<(usize, Slot), Vec<VertexKey>> = FxHashMap::default();
+  // A region that touches a point twice has a column per visit there: the one across an edge is
+  // the visit that runs along that edge.
+  let across = |other: usize, ei: usize, slot: Slot| -> Option<VertexKey> {
+    (regs[other]
+      .rings
+      .iter()
+      .zip(&rail_vk[other])
+      .zip(&keys[other]))
+    .find_map(|((g, vk), ks)| {
+      let m = g.anchors.len();
+      (0..m)
+        .find(|&s| {
+          ks[g.anchors[s]] == slot && (g.segs[s].0 == ei || g.segs[(s + m - 1) % m].0 == ei)
+        })
+        .map(|s| vk[g.anchors[s]].1)
+    })
+  };
   for (r, ring, rail_vk, keys) in regs.iter().enumerate().flat_map(|(r, reg)| {
     (reg.rings.iter().zip(&rail_vk[r]).zip(&keys[r])).map(move |((g, v), k)| (r, g, v, k))
   }) {
@@ -934,9 +998,13 @@ pub fn tessellate_regions_two_caps(
             return vs;
           }
           let (top, own) = rail_vk[i];
-          let theirs = (off_v[&keys[i]].iter())
-            .find(|&&(r2, _)| r2 == other)
-            .map_or(own, |&(_, vk)| vk);
+          let theirs = across(other, ei, keys[i])
+            .or_else(|| {
+              (off_v[&keys[i]].iter())
+                .find(|&&(r2, _)| r2 == other)
+                .map(|&(_, vk)| vk)
+            })
+            .unwrap_or(own);
           if theirs == own {
             return vec![own];
           }
@@ -986,7 +1054,13 @@ pub fn tessellate_regions_two_caps(
           a.cross(&b).norm() > 1e-3 * a.norm() * b.norm()
         };
         if bent(&l, i) || bent(&rr, k) {
-          sharp.push([rail_vk[i].0, rail_vk[k].0]);
+          let ends = [rail_vk[i].0, rail_vk[k].0];
+          sharp.push(ends);
+          // A crease's end points sit on no guard root of their own.
+          let bits = (cr.edge_bits)(caps[&ends[0]].uv, caps[&ends[1]].uv, top_mask);
+          for v in ends {
+            caps.get_mut(&v).unwrap().crease |= bits;
+          }
           if join == Join::Miter && l.len() == 3 && rr.len() == 3 {
             sharp.push([l[1], rr[1]]);
           }
@@ -1096,7 +1170,6 @@ pub fn tessellate_regions_two_caps(
       mesh.add_face([hole[0], hole[k], hole[k + 1]], ());
     }
   }
-  let top_mask = ((1u32 << cr.n_embed.min(16)) - 1) as u16;
   for ek in mesh.edges.keys().collect::<Vec<_>>() {
     let [a, b] = mesh.edges[ek].vertices;
     let (Some(&(ua, ba, ta)), Some(&(ub, bb, tb))) = (cv.get(&a), cv.get(&b)) else {
@@ -1122,5 +1195,6 @@ pub fn tessellate_regions_two_caps(
     rails,
     rail_slot,
     psi: FxHashMap::default(),
+    phi: FxHashMap::default(),
   }))
 }

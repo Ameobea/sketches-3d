@@ -3002,6 +3002,10 @@ fn embed_path_impl(
         .as_callable()
         .unwrap()
         .clone();
+      let warn_loc = match &*embed_cb {
+        Callable::Closure(c) => ctx.resolve_loc(crate::tex_vectorize::body_loc(c)),
+        _ => (0, 0),
+      };
       let thickness_val = arg_refs[1].resolve(args, kwargs).clone();
       let path_val = arg_refs[2].resolve(args, kwargs).clone();
       let flipped = arg_refs[3].resolve(args, kwargs).as_bool().unwrap();
@@ -3176,10 +3180,10 @@ fn embed_path_impl(
           along.is_ok_and(|a| a < 0.1)
         });
         if grazing {
-          ctx.push_print(
+          ctx.push_warning(
+            warn_loc,
             "embed_path: `direction` runs along or into the surface somewhere on the path; the \
-             solid is thin or inside out there (flip `direction` or set `flipped`)"
-              .to_owned(),
+             solid is thin or inside out there (flip `direction` or set `flipped`)",
           );
         }
       }
@@ -3299,14 +3303,13 @@ fn embed_path_impl(
         (embed_guards.is_some() || thick_guards.is_some()).then_some(&eval_guards);
 
       let finish = |mesh: LinkedMesh<()>| Value::Mesh(Rc::new(MeshHandle::new(Rc::new(mesh))));
-      let split_skip: std::cell::Cell<Option<&str>> = Default::default();
       let warn_unconverged = |stats: &RefineStats| {
         if stats.converged {
           return;
         }
         let msg = format!(
           "embed_path: refinement stopped before reaching tolerance{}{}; output may be \
-           under-refined near sharp features{}",
+           under-refined near sharp features",
           if stats.stalled > 0 {
             format!(" ({} triangles left unresolved)", stats.stalled)
           } else {
@@ -3317,12 +3320,8 @@ fn embed_path_impl(
           } else {
             ""
           },
-          split_skip
-            .get()
-            .map(|why| format!("; region split skipped: {why}"))
-            .unwrap_or_default(),
         );
-        ctx.push_print(msg);
+        ctx.push_warning(warn_loc, &msg);
       };
       // Vertex index -> bitmask of guards whose zero set the refiner pinned that vertex onto.
       let crease_bits_map = |uvs: &[Vec2], crease: &CreaseUvs| -> FxHashMap<usize, u16> {
@@ -3449,6 +3448,7 @@ fn embed_path_impl(
           rails,
           rail_slot,
           psi,
+          phi,
           stats: _,
         } = solid;
         if !split_seams {
@@ -3502,12 +3502,14 @@ fn embed_path_impl(
           })
           .collect();
 
-        // Normal splitting duplicates vertices in place, so the originals are found by position.
-        let mut by_pos: FxHashMap<[u32; 3], (VertexKey, EmbedFrame)> = FxHashMap::default();
+        let mut frames: FxHashMap<VertexKey, EmbedFrame> = FxHashMap::default();
         for (&vk, cap) in &caps {
-          let frame = embed_frame(cap.uv)?;
+          let frame = match phi.get(&vk) {
+            Some(f) => *f,
+            None => embed_frame(cap.uv)?,
+          };
           if frame.normal.norm() >= 1e-9 {
-            by_pos.insert(pos_key(mesh.vertices[vk].position), (vk, frame));
+            frames.insert(vk, frame);
           }
         }
         let mut seams: Vec<[Vec<Vec3>; 2]> = rails.iter().map(|_| Default::default()).collect();
@@ -3522,7 +3524,15 @@ fn embed_path_impl(
         }
 
         mesh.mark_edge_sharpness(ctx.read_sharp_angle_threshold_degrees().to_radians());
+        // Normal splitting duplicates vertices in place and keeps faces: a copy's original is the
+        // vertex its face had at that corner.  (Position can't tell two caps that touch apart.)
+        let corners: FxHashMap<FaceKey, [VertexKey; 3]> =
+          mesh.faces.iter().map(|(fk, f)| (fk, f.vertices)).collect();
         mesh.separate_vertices_and_compute_normals();
+        let mut origin: FxHashMap<VertexKey, VertexKey> = FxHashMap::default();
+        for (fk, f) in mesh.faces.iter() {
+          origin.extend(f.vertices.into_iter().zip(corners[&fk]));
+        }
 
         let classify = |mesh: &LinkedMesh<()>, vk: VertexKey| {
           classify_fan(mesh, vk, |fk| {
@@ -3545,7 +3555,8 @@ fn embed_path_impl(
         let mut tan_ch = tangent_channel().with_capacity(mesh.vertex_slots());
         for vk in mesh.vertices.keys().collect::<Vec<_>>() {
           let p = mesh.vertices[vk].position;
-          let Some(&(vk0, frame)) = by_pos.get(&pos_key(p)) else {
+          let Some((vk0, frame)) = origin.get(&vk).and_then(|&o| Some((o, *frames.get(&o)?)))
+          else {
             continue;
           };
           let cap = &caps[&vk0];
@@ -3623,9 +3634,7 @@ fn embed_path_impl(
           if !rail.closed || rail.top.len() < 2 {
             continue;
           }
-          let normal = by_pos
-            .get(&pos_key(rail_attrs[r].top[0]))
-            .map_or(Vec3::y(), |f| f.1.normal);
+          let normal = frames.get(&rail.top[0]).map_or(Vec3::y(), |f| f.normal);
           split_wall_wrap_seam(
             &mut mesh,
             &verts_by_pos,
@@ -3696,7 +3705,12 @@ fn embed_path_impl(
           Err(why) => {
             #[cfg(test)]
             embed_regions::LAST_SKIP.with(|c| c.set(Some(why)));
-            split_skip.set(Some(why));
+            if why != "disabled" && !embed_regions::UNNEEDED.contains(&why) {
+              ctx.push_warning(
+                warn_loc,
+                &format!("embed_path: region split skipped: {why}"),
+              );
+            }
             if varying {
               embed_regions::unsplit(&paths, flipped, tol, &embed, &offset_surface, &cr, psi_step)?
             } else {
@@ -10452,19 +10466,58 @@ mesh = embed_path({SQUARE}, embed=|uv| uv.x0y + v3(0, -0.2 * abs(uv.x), 0),
     }
   }
 
-  // A jump in `embed` tears the surface itself: not a border the split can take.
+  // A jump in `embed` tears the surface: the solid is cut there, each side closing with its own
+  // wall.  A plain step comes out as two boxes; a thickness jump crossing the tear, or touching it
+  // from one side, still closes.
   #[test]
-  fn embed_path_region_split_leaves_torn_embeds_alone() {
-    super::embed_regions::LAST_SKIP.with(|c| c.set(None));
-    let m = eval_mesh(
-      "mesh = embed_path(path=[vec2(0, 0), vec2(2, 0), vec2(2, 1), vec2(0, 1)], embed=|p: vec2| \
-       if p.x < 1.1 { v3(p.x, 0, p.y) } else { v3(p.x, -0.5 - 0.2 * abs(p.y - 0.4), p.y) }, \
-       thickness=0.3, tolerance=0.1)",
-      true,
-    );
-    let skip = super::embed_regions::LAST_SKIP.with(|c| c.get());
-    assert!(skip.is_some_and(|why| why.contains("torn")), "{skip:?}");
-    m.check_is_manifold::<true>().expect("watertight");
+  fn embed_path_region_split_cuts_torn_embeds() {
+    let square = "[vec2(-15, -15), vec2(15, -15), vec2(15, 15), vec2(-15, 15)]";
+    let step = "|uv: vec2| uv.x0y + (if uv.x < 2 { v3(0) } else { v3(0, 5, 0) })";
+    let slanted = "|uv: vec2| uv.x0y + (if uv.x < 2 { v3(0) } else { v3(0, -abs(uv.x * 0.5) - \
+                   abs(uv.y * 0.5), 0) })";
+    let touching = "|p, uv| 2 + (if uv.x > sin(uv.y * 0.5) * 2 { 1 } else { 0 })";
+    let crossing = "|p, uv| 2 + (if uv.y > uv.x * 0.5 { 1 } else { 0 })";
+    for (embed, t, verts) in [
+      (step, "2", 16),
+      (step, crossing, 28),
+      (step, touching, 1200),
+      (slanted, touching, 1400),
+    ] {
+      for seams in [false, true] {
+        let ctx = parse_and_eval_program(&format!(
+          "mesh = embed_path(path={square}, embed={embed}, thickness={t}, tolerance=0.01, \
+           split_seams={seams})"
+        ))
+        .unwrap();
+        assert!(ctx.prints.borrow().is_empty(), "{:?}", ctx.prints.borrow());
+        let handle = ctx.get_global("mesh").unwrap();
+        let m = &handle.as_mesh().unwrap().mesh;
+        assert!(consistent_winding(m));
+        if seams {
+          for (vk, n) in m.shading_normals.iter() {
+            assert!(
+              n.iter().all(|x| x.is_finite()),
+              "{:?}",
+              m.vertices[vk].position
+            );
+          }
+          continue;
+        }
+        m.check_is_manifold::<true>().expect("watertight");
+        assert!(m.vertices.len() <= verts, "{t}: {} verts", m.vertices.len());
+        if t == "2" && embed == step {
+          for v in m.vertices.values() {
+            let p = v.position;
+            let levels: &[f32] = match p.x {
+              x if x < 2. - 1e-3 => &[0., 2.],
+              x if x > 2. + 1e-3 => &[5., 7.],
+              _ => &[0., 2., 5., 7.],
+            };
+            assert!(levels.iter().any(|l| (p.y - l).abs() < 1e-4), "{p:?}");
+          }
+        }
+      }
+    }
   }
 
   // The concave side of a kink: the two sides' offsets stop where they cross instead of running
@@ -10558,6 +10611,99 @@ mesh = embed_path({SQUARE}, embed=|uv| uv.x0y + v3(0, -0.2 * abs(uv.x), 0),
         on_arc += ((near - 0.3).abs() < 3e-3) as usize;
       }
       assert!(on_arc >= 4, "{on_arc} arc vertices");
+    }
+  }
+
+  // One guard whose zero set crosses itself (the diagonals of a centred pyramid, the lines of a
+  // checkerboard) still splits into a region per sector, also when the branches leave through the
+  // path's corners.
+  #[test]
+  fn embed_path_region_split_self_crossing_guards() {
+    let pyramid = "|p: vec2| v3(p.x, -0.3 * max(abs(p.x - 1), abs(p.y - 1)), p.y)";
+    let flat = "|p: vec2| v3(p.x, 0, p.y)";
+    let checker = "|p, uv| if sin(uv.x * 3) * sin(uv.y * 3) > 0 { 0.3 } else { 0.2 }";
+    for (path, embed, t, tol, verts) in [
+      (
+        "vec2(0, 0), vec2(2, 0), vec2(2, 2), vec2(0, 2)",
+        pyramid,
+        "0.3",
+        "0.01",
+        60,
+      ),
+      (
+        "vec2(0, 0), vec2(3, 0), vec2(3, 2), vec2(0, 2)",
+        pyramid,
+        "0.3",
+        "0.0005",
+        500,
+      ),
+      (
+        "vec2(0.2, 0.3), vec2(3, 0.3), vec2(3, 2), vec2(0.2, 2)",
+        flat,
+        checker,
+        "0.001",
+        40,
+      ),
+    ] {
+      let ctx = parse_and_eval_program(&format!(
+        "mesh = embed_path(path=[{path}], embed={embed}, thickness={t}, tolerance={tol})"
+      ))
+      .unwrap();
+      assert!(ctx.prints.borrow().is_empty(), "{:?}", ctx.prints.borrow());
+      let handle = ctx.get_global("mesh").unwrap();
+      let m = &handle.as_mesh().unwrap().mesh;
+      m.check_is_manifold::<true>().expect("watertight");
+      assert!(consistent_winding(m));
+      assert!(
+        m.vertices.len() <= verts,
+        "{embed} {t}: {} verts",
+        m.vertices.len()
+      );
+    }
+  }
+
+  // Jump curves that end on a finely sampled hole land within a hair of one of its vertices;
+  // they snap onto it and the split goes through.
+  #[test]
+  fn embed_path_region_split_curves_ending_on_a_hole() {
+    let ctx = parse_and_eval_program(
+      "mesh = embed_path(path=path([rect(v2(0), v2(30)), circle(v2(0), 1.847) | reverse]), \
+       embed=|uv: v2| uv.x0y + v3(0, -0.2 * pow(uv.x * 0.4, 2), 0), thickness=|p, uv| 1.2 + (if \
+       uv.x > sin(uv.y * 0.5) * 2 { 1 } else { 0 }) + (if uv.y > cos(uv.x * 0.8) * 2 { 0.5 } else \
+       { 0 }), tolerance=0.05)",
+    )
+    .unwrap();
+    assert!(ctx.prints.borrow().is_empty(), "{:?}", ctx.prints.borrow());
+    let handle = ctx.get_global("mesh").unwrap();
+    let m = &handle.as_mesh().unwrap().mesh;
+    m.check_is_manifold::<true>().expect("watertight");
+    assert!(m.vertices.len() < 6000, "{} verts", m.vertices.len());
+  }
+
+  // With `split_seams`, a top-cap vertex and another region's offset vertex at the same point
+  // (a tear as tall as the thickness) each keep their own surface's normal.
+  #[test]
+  fn embed_path_split_seams_tells_touching_caps_apart() {
+    let ctx = parse_and_eval_program(
+      "mesh = embed_path(path=[vec2(-9, -9), vec2(9, -9), vec2(9, 9), vec2(-9, 9)], embed=|uv: \
+       vec2| uv.x0y + (if len(uv) < 6 { v3(0, 3 + 0.2 * uv.x, 0) } else { v3(0) }), thickness=3, \
+       tolerance=0.01, split_seams=true)",
+    )
+    .unwrap();
+    let handle = ctx.get_global("mesh").unwrap();
+    let m = &handle.as_mesh().unwrap().mesh;
+    for f in m.faces.values() {
+      let [a, b, c] = f.vertices.map(|v| m.vertices[v].position);
+      let n = (b - a).cross(&(c - a));
+      for v in f.vertices.into_iter().filter(|_| n.norm() > 1e-9) {
+        if let Some(sn) = m.shading_normals.get(v) {
+          assert!(
+            sn.dot(&n.normalize()) > 0.995,
+            "{:?}: {sn:?}",
+            m.vertices[v].position
+          );
+        }
+      }
     }
   }
 
@@ -10678,7 +10824,8 @@ mesh = embed_path({SQUARE}, embed=|uv| uv.x0y + v3(0, -0.2 * abs(uv.x), 0),
     }
   }
 
-  // When the fallback then stops short of tolerance, the warning says why the split was skipped.
+  // A split that was wanted but couldn't be done is a warning located at the embed closure,
+  // whether or not the fallback then converges.
   #[test]
   fn embed_path_region_split_skip_reason_is_reported() {
     let ctx = parse_and_eval_program(
@@ -10687,14 +10834,17 @@ mesh = embed_path({SQUARE}, embed=|uv| uv.x0y + v3(0, -0.2 * abs(uv.x), 0),
        0.001 }, tolerance=0.05)",
     )
     .unwrap();
-    assert!(
-      ctx.prints.borrow().iter().any(|msg| msg
-        .contains("refinement stopped before reaching tolerance")
-        && msg.contains("; region split skipped: ")
-        && msg.contains("random function")),
-      "prints: {:?}",
-      ctx.prints.borrow()
-    );
+    let prints = ctx.prints.borrow();
+    let warnings: Vec<_> = prints
+      .iter()
+      .filter_map(|p| crate::parse_warning(p))
+      .collect();
+    assert_eq!(warnings.len(), prints.len(), "{prints:?}");
+    assert!(warnings.iter().all(|w| (w.1, w.2) == (1, 90)), "{prints:?}");
+    assert!(warnings[0].3.contains("region split skipped") && warnings[0].3.contains("random"));
+    assert!(warnings[1]
+      .3
+      .contains("refinement stopped before reaching tolerance"));
   }
 
   // `split_seams=true` over regions: caps carry their surface's normal and domain UVs; walls,

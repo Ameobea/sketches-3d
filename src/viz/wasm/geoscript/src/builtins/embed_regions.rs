@@ -29,6 +29,11 @@ const TRACE_BUDGET: usize = 400_000;
 const MAX_CHECKS: usize = 64;
 const JUMP_SAMPLES: usize = 32;
 const MAX_REGIONS: usize = 512;
+/// Skips that aren't bails: nothing tears the offset, so there is nothing to split.
+pub(crate) const UNNEEDED: [&str; 2] = [
+  "no construct that could tear the offset: the thickness only kinks",
+  "found no thickness jump or embed kink",
+];
 
 #[cfg(test)]
 thread_local! {
@@ -632,7 +637,7 @@ pub(crate) fn try_region_split(
     })
     .collect();
   if can_jump.is_empty() {
-    return Err("no construct that could tear the offset: the thickness only kinks");
+    return Err(UNNEEDED[0]);
   }
   let eval_t = |cb: &Rc<Callable>, pos: Vec3, uv: Vec2| -> Option<f32> {
     ctx
@@ -764,6 +769,7 @@ pub(crate) fn try_region_split(
   let normal_at = |p: Vec2| frame(p).ok().map(|f| f.normal);
   let mut traced: Vec<(usize, Contour)> = Vec::new();
   let mut kept: FxHashSet<usize> = FxHashSet::default();
+  let mut torn_ords: FxHashSet<usize> = FxHashSet::default();
   // A lattice traces on a triangle wave of its argument: same zeros as the `sin` guard, but
   // linear between them, so the scan needn't subdivide around every line.
   let field = |k: usize, p: Vec2| {
@@ -784,14 +790,14 @@ pub(crate) fn try_region_split(
     for c in trace_contours(&f, &bounds, tol_dom, TRACE_BUDGET)
       .map_err(|_| "tracing a guard failed or ran out of budget")?
     {
-      // A torn surface needs its own cut (two shells); as a border it would leave each side's
-      // cap chasing the tear.
+      // A torn surface is always a border: each side gets its own top sheet.
       let torn = |axis: usize| {
         let phi = |p: Vec2| embed(p).ok().map(|v| v[axis]);
         jumps(&c, &f, &phi, tol_dom, diag * 1e-5, tol)
       };
       if k < n_e && (0..3).any(torn) {
-        return Err("`embed` itself jumps across a curve (a torn surface isn't supported yet)");
+        kept.insert(sites[k].ord);
+        torn_ords.insert(sites[k].ord);
       }
       let tears = || {
         if k < n_e {
@@ -811,7 +817,7 @@ pub(crate) fn try_region_split(
     .filter(|(k, _)| kept.contains(&sites[*k].ord))
     .collect();
   if curves.is_empty() {
-    return Err("found no thickness jump or embed kink");
+    return Err(UNNEEDED[1]);
   }
   if curves.len() > MAX_CURVES
     || curves.iter().map(|(_, c)| c.pts.len()).sum::<usize>() > MAX_CURVE_PTS
@@ -872,8 +878,11 @@ pub(crate) fn try_region_split(
     chains.push((ids, c.closed));
   }
   const CRAMPED: &str = "a feature curve ends too close to a path corner or another curve";
-  // An end within half a tolerance of a free path vertex moves onto it rather than leave a sliver.
-  let (min_gap, snap) = (diag * 1e-3, (diag * 1e-3).min(0.5 * tol_dom));
+  // An end within half a tolerance of a free path vertex moves onto it rather than leave a sliver,
+  // and so does one closer than the refiner's shortest edge (a finely sampled hole has a vertex
+  // that near almost any point): nothing downstream could keep the two apart.
+  let snap = (diag * 1e-3).min(0.5 * tol_dom);
+  let min_gap = snap.max(diag * 3e-4);
   let mut alias: FxHashMap<usize, usize> = FxHashMap::default();
   let mut base = 0;
   for (l, edges) in paths.iter().zip(&mut on_edge) {
@@ -887,11 +896,11 @@ pub(crate) fn try_region_split(
       for (i, &(_, id)) in ends.iter().enumerate() {
         let free = |v: usize| !alias.values().any(|&w| w == v);
         let gap = (pts[id] - pts[last.unwrap_or(v0)]).norm();
-        if last.is_none() && gap < snap && free(v0) {
+        if last.is_none() && gap < min_gap && free(v0) {
           alias.insert(id, v0);
-        } else if i + 1 == ends.len() && (pts[v1] - pts[id]).norm() < snap && free(v1) {
+        } else if i + 1 == ends.len() && (pts[v1] - pts[id]).norm() < min_gap && free(v1) {
           alias.insert(id, v1);
-        } else if let Some(l) = last.filter(|_| gap < snap) {
+        } else if let Some(l) = last.filter(|_| gap < min_gap) {
           alias.insert(id, l);
         } else if gap < min_gap || (i + 1 == ends.len() && (pts[v1] - pts[id]).norm() < min_gap) {
           return Err(CRAMPED);
@@ -1104,6 +1113,39 @@ pub(crate) fn try_region_split(
     return Err("the thickness is positive in some regions and zero or negative in others");
   }
 
+  // Where the embed itself jumps across a border the surface is cut there: each side keeps its
+  // own copy of the border's points and closes with its own wall, as at the path's edge.
+  let top_of = |r: usize, uv: Vec2| match &fields[r].embed {
+    Some(spec) => eval_e(spec, uv).or_else(|_| embed(uv)),
+    None => embed(uv),
+  };
+  let mut torn_edges: FxHashSet<(usize, usize)> = FxHashSet::default();
+  if !torn_ords.is_empty() {
+    for ((ids, closed), _) in chains.iter().zip(&curves).filter(|(_, c)| c.0 < n_e) {
+      let n = ids.len();
+      for e in (0..n - !*closed as usize).map(|i| key(ids[i], ids[(i + 1) % n])) {
+        let &[a, b] = &edge_regions[&e][..] else {
+          continue;
+        };
+        let mid = (pts[e.0] + pts[e.1]) * 0.5;
+        let apart = |p: Vec2| Some((top_of(a, p).ok()? - top_of(b, p).ok()?).norm() > tol * 1e-2);
+        if [pts[e.0], mid, pts[e.1]]
+          .into_iter()
+          .any(|p| apart(p) == Some(true))
+        {
+          torn_edges.insert(e);
+        }
+      }
+    }
+  }
+  let torn_bits: FxHashSet<[u32; 4]> = (torn_edges.iter())
+    .flat_map(|&(a, b)| [(a, b), (b, a)])
+    .map(|(a, b)| [pts[a].x, pts[a].y, pts[b].x, pts[b].y].map(f32::to_bits))
+    .collect();
+  let torn_at = |k: &Kink| {
+    torn_bits.contains(&[k.ends[0].x, k.ends[0].y, k.ends[1].x, k.ends[1].y].map(f32::to_bits))
+  };
+
   // The pinned closures are only needed near a border, where a sample can sit across it (the
   // chord-vs-curve sliver, a border vertex, a difference stencil): there they give the region's
   // own normal and thickness.  Away from one the closures run as written, so a piece of a feature
@@ -1182,7 +1224,7 @@ pub(crate) fn try_region_split(
   // straight kinks between planes, approximate under curvature, blind to any other collision.
   let slide = |r: usize, uv: Vec2| -> Option<(Vec2, Vec3)> {
     let mut nearest: Vec<(usize, f32, f32, &Kink)> = Vec::new();
-    for k in &fields[r].kinks {
+    for k in fields[r].kinks.iter().filter(|k| !torn_at(k)) {
       let [a, b] = k.ends;
       let u = ((uv - a).dot(&(b - a)) / (b - a).norm_squared().max(1e-30)).clamp(0., 1.);
       let d = (a + (b - a) * u - uv).norm();
@@ -1209,6 +1251,115 @@ pub(crate) fn try_region_split(
     (shift != Vec2::zeros()).then_some((shift, fix))
   };
   let (psi, slide, fields) = (&psi, &slide, &fields);
+
+  let mut torn_regions: FxHashSet<usize> = FxHashSet::default();
+  let (mut pts, mut regions, mut chains) = (pts, regions, chains);
+  if !torn_edges.is_empty() {
+    // Around a point, regions joined by an untorn border share its copy.
+    let mut occ: FxHashMap<usize, Vec<(usize, usize, usize)>> = FxHashMap::default();
+    for (r, region) in regions.iter().enumerate() {
+      for (li, l) in region.iter().enumerate() {
+        for (i, &p) in l.iter().enumerate() {
+          occ.entry(p).or_default().push((r, li, i));
+        }
+      }
+    }
+    let orig = regions.clone();
+    let on_tear: FxHashSet<usize> = torn_edges.iter().flat_map(|e| [e.0, e.1]).collect();
+    for &p in &on_tear {
+      let at = &occ[&p];
+      let nbrs = |&(r, li, i): &(usize, usize, usize)| {
+        let l = &orig[r][li];
+        [l[(i + l.len() - 1) % l.len()], l[(i + 1) % l.len()]]
+      };
+      let mut group: Vec<usize> = (0..at.len()).collect();
+      for x in 0..at.len() {
+        for y in 0..x {
+          let shared = nbrs(&at[x])
+            .into_iter()
+            .any(|q| nbrs(&at[y]).contains(&q) && !torn_edges.contains(&key(p, q)));
+          if shared {
+            let (gx, gy) = (root(&mut group, x), root(&mut group, y));
+            group[gx.max(gy)] = gx.min(gy);
+          }
+        }
+      }
+      let mut copies: FxHashMap<usize, usize> = FxHashMap::default();
+      for x in 0..at.len() {
+        let g = root(&mut group, x);
+        let id = *copies.entry(g).or_insert_with(|| {
+          if g == root(&mut group, 0) {
+            return p;
+          }
+          pts.push(pts[p]);
+          pts.len() - 1
+        });
+        let (r, li, i) = at[x];
+        regions[r][li][i] = id;
+      }
+    }
+    // Directed border edge as some region runs it → its points' copies there.
+    let mut cut: FxHashMap<(usize, usize), (usize, usize)> = FxHashMap::default();
+    for (region, was) in regions.iter().zip(&orig) {
+      for (l, w) in region.iter().zip(was) {
+        for i in 0..l.len() {
+          let k = (i + 1) % l.len();
+          cut.insert((w[i], w[k]), (l[i], l[k]));
+        }
+      }
+    }
+    let run = |ids: &[usize], closed: bool, back: bool| {
+      let n = ids.len();
+      let mut out: Vec<usize> = Vec::with_capacity(n + 1);
+      for i in 0..n - !closed as usize {
+        let (p, q) = (ids[i], ids[(i + 1) % n]);
+        let fwd = cut.get(&(p, q)).copied();
+        let rev = cut.get(&(q, p)).map(|&(b, a)| (a, b));
+        let Some((a, b)) = (if back { rev.or(fwd) } else { fwd.or(rev) }) else {
+          continue;
+        };
+        if out.last() != Some(&a) {
+          out.push(a);
+        }
+        out.push(b);
+      }
+      if closed && out.len() > 1 && out.first() == out.last() {
+        out.pop();
+      }
+      out
+    };
+    let mut extra = Vec::new();
+    for (ids, closed) in &mut chains {
+      let n = ids.len();
+      let is_torn =
+        (0..n - !*closed as usize).any(|i| torn_edges.contains(&key(ids[i], ids[(i + 1) % n])));
+      if is_torn {
+        extra.push((run(ids, *closed, true), *closed));
+      }
+      *ids = run(ids, *closed, false);
+    }
+    chains.extend(extra);
+    chains.retain(|(ids, _)| ids.len() >= 2);
+    for e in &torn_edges {
+      torn_regions.extend(&edge_regions[e]);
+    }
+  }
+  let tops: Vec<Box<dyn Fn(Vec2) -> Result<Vec3, ErrorStack> + '_>> = (0..fields.len())
+    .map(|r| {
+      let own = torn_regions.contains(&r);
+      Box::new(move |uv: Vec2| {
+        if own && fields[r].band.near(uv) {
+          top_of(r, uv)
+        } else {
+          embed(uv)
+        }
+      }) as Box<dyn Fn(Vec2) -> Result<Vec3, ErrorStack>>
+    })
+    .collect();
+  let top_refs: Vec<Surf> = tops.iter().map(|b| &**b as Surf).collect();
+  let torn_guards: Vec<bool> = std::iter::repeat_n(false, cr.n_embed - n_e)
+    .chain((0..n_e).map(|k| torn_ords.contains(&sites[k].ord)))
+    .collect();
   let offsets: Vec<Box<dyn Fn(Vec2) -> Result<Vec3, ErrorStack> + '_>> = (0..fields.len())
     .map(|r| {
       Box::new(move |uv: Vec2| -> Result<Vec3, ErrorStack> {
@@ -1226,10 +1377,11 @@ pub(crate) fn try_region_split(
     &chains,
     flipped,
     tol,
-    embed,
+    &top_refs,
     &offset_refs,
     cr,
     &quiet,
+    &torn_guards,
     join,
   )
   .map_err(|_| "region tessellation failed")?
@@ -1238,6 +1390,14 @@ pub(crate) fn try_region_split(
     return Err("the split mesh didn't come out as a closed manifold");
   }
   fill_psi(&mut solid, psi_step, &offset_refs);
+  for (&vk, cap) in &solid.caps {
+    let r = cap.owner;
+    if cap.region.is_none() && torn_regions.contains(&r) && fields[r].band.near(cap.uv) {
+      if let Ok(f) = estimate_embed_frame(cap.uv, fd_step, &|q| top_of(r, q)) {
+        solid.phi.insert(vk, f);
+      }
+    }
+  }
   Ok(solid)
 }
 
@@ -1279,6 +1439,7 @@ pub(crate) fn unsplit(
     return Ok(None);
   };
   let offsets = vec![offset; regions.len()];
+  let tops = vec![embed; regions.len()];
   let quiet = vec![Vec::new(); regions.len()];
   let solid = tessellate_regions_two_caps(
     &pts,
@@ -1286,10 +1447,11 @@ pub(crate) fn unsplit(
     &chains,
     flipped,
     tol,
-    embed,
+    &tops,
     &offsets,
     cr,
     &quiet,
+    &[],
     Join::Bevel,
   )?;
   Ok(solid.map(|mut solid| {

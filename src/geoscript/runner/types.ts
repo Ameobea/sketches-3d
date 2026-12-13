@@ -296,6 +296,15 @@ export interface VectorizeReport {
   plan: string | null;
 }
 
+/** A located diagnostic from a builtin (a skipped fast path, an unconverged refinement);
+ *  `line`/`col` are within `module`'s registered source. */
+export interface RunWarning {
+  module: string;
+  line: number;
+  col: number;
+  message: string;
+}
+
 export interface VectorizeFlags {
   /** Kill switch: every texel body runs the per-texel interpreter (A/B timing). */
   disabled: boolean;
@@ -326,6 +335,8 @@ export interface GeoscriptRunResult {
   controls: RenderedControl[];
   /** Empty on error. Bodies replayed from the const-eval cache don't run, so don't report. */
   vectorizeReports: VectorizeReport[];
+  /** Empty on error. */
+  warnings: RunWarning[];
   /** The wasm instance trapped; the worker must be recreated before further use. */
   wasmTrap?: boolean;
 }
@@ -442,6 +453,7 @@ export interface WorkerRunPayload {
   phases: Omit<RunPhases, 'eval'>;
   constEvalCache: ConstEvalCacheStats;
   vectorizeReports: VectorizeReport[];
+  warnings: RunWarning[];
   meshes: RenderedMeshPayload[];
   materials: RunMaterial[];
   paths: RenderedPathPayload[];

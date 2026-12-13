@@ -21,6 +21,7 @@
   import type { VectorizeRow, VectorizeSummary } from 'src/geotoy/panels/RunOutput.svelte';
   import type { VectorizeMarker } from 'src/geoscript/vectorizeMarkers';
   import type { VectorizeReport } from 'src/geoscript/runner/runner';
+  import type { RunWarning } from 'src/geoscript/runner/types';
   import Menubar, { type Menu } from 'src/geotoy/panels/Menubar.svelte';
   import EditorPane from 'src/geotoy/panels/EditorPane.svelte';
   import ExportModal from 'src/geotoy/panels/ExportModal.svelte';
@@ -438,6 +439,7 @@
     controls: RenderedControl[];
     moduleNameToNodeId: Record<string, string>;
     vectorizeReports: VectorizeReport[];
+    warnings: RunWarning[];
   } | null>(null);
   /** Gates the ghost-toggle menu item / controls panel. */
   const hasAnyGizmos = $derived((lastRun?.gizmos.length ?? 0) > 0);
@@ -949,6 +951,7 @@
         controls: result.controls,
         moduleNameToNodeId,
         vectorizeReports: result.vectorizeReports,
+        warnings: result.warnings,
       };
       mode.consume(result, tree, moduleNameToNodeId, preview);
     },
@@ -1129,22 +1132,43 @@
   );
   const editorVectorizeMarkers = $derived.by((): VectorizeMarker[] => {
     const sel = treeState.state.selectedId;
-    return vectorizeRows
+    const bails = vectorizeRows
       .filter(r => !r.vectorized && r.nodeId === sel && r.reason !== null)
-      .map(r => ({ line: r.line, col: r.col, reason: r.reason! }));
+      .map(r => ({ line: r.line, col: r.col, reason: `not vectorized: ${r.reason}` }));
+    if (!lastRun || !sel) return bails;
+    const { tree, moduleNameToNodeId } = lastRun;
+    const node = tree.nodes[sel];
+    const offset = node ? moduleSourceLineOffset(node, tree) : 0;
+    const warnings = lastRun.warnings
+      .filter(w => moduleNameToNodeId[w.module] === sel)
+      .map(w => ({ line: w.line - offset, col: w.col, reason: w.message }));
+    return [...bails, ...warnings];
   });
   const runMetrics = $derived.by((): StatusMetric[] | null => {
     if (!execution.runStats) return null;
     const metrics = mode.statusMetrics(execution.runStats);
     const scalar = vectorizeRows.filter(r => !r.vectorized).length;
-    if (scalar === 0) return metrics;
+    const warnings = lastRun?.warnings.length ?? 0;
     return [
       ...metrics,
-      {
-        label: 'Scalar texel bodies',
-        value: String(scalar),
-        short: `${scalar} scalar ${scalar === 1 ? 'body' : 'bodies'}`,
-      },
+      ...(scalar > 0
+        ? [
+            {
+              label: 'Scalar texel bodies',
+              value: String(scalar),
+              short: `${scalar} scalar ${scalar === 1 ? 'body' : 'bodies'}`,
+            },
+          ]
+        : []),
+      ...(warnings > 0
+        ? [
+            {
+              label: 'Warnings',
+              value: String(warnings),
+              short: `${warnings} ${warnings === 1 ? 'warning' : 'warnings'}`,
+            },
+          ]
+        : []),
     ];
   });
   /** An error force-opens the output without overwriting the user's preference; the

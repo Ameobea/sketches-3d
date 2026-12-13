@@ -92,7 +92,18 @@ impl Scan<'_> {
       let pos = g.map(|v| v >= 0.);
       let ambiguous = pos[0] == pos[2] && pos[1] == pos[3] && pos[0] != pos[1];
       let curved = (gc - g.iter().sum::<f32>() * 0.25).abs() > 0.05 * slope * r;
-      if gc.abs() <= 1.5 * slope * r && (curved || ambiguous) {
+      let near = gc.abs() <= 1.5 * slope * r;
+      // Where two branches of the zero set cross, the corners and centre can look like a single
+      // straight crossing; the field along the sides gives the kink or the second crossing away.
+      let mut bent = false;
+      if near && !(curved || ambiguous) {
+        for (i, (dx, dy)) in [(h, 0), (s, h), (h, s), (0, h)].into_iter().enumerate() {
+          let (a, b, m) = (g[i], g[(i + 1) % 4], self.val((x + dx, y + dy))?);
+          bent |= (m - 0.5 * (a + b)).abs() > 0.05 * slope * r
+            || ((a >= 0.) == (b >= 0.) && (m >= 0.) != (a >= 0.));
+        }
+      }
+      if near && (curved || ambiguous || bent) {
         for (dx, dy) in [(0, 0), (h, 0), (0, h), (h, h)] {
           self.build(x + dx, y + dy, h, leaves)?;
         }
@@ -174,6 +185,61 @@ fn refine_span(f: Field, a: Vec2, b: Vec2, tol: f32, depth: u32, out: &mut Vec<V
   refine_span(f, p, b, tol, depth - 1, out);
 }
 
+/// Two branches of a zero set that pass within a floor cell of each other cross, as far as
+/// anything downstream can resolve: where they come closest, both get the same point.
+fn weld(chains: &mut [(Vec<Vec2>, bool)], r: f32) {
+  let cell = |p: Vec2| ((p.x / r).floor() as i32, (p.y / r).floor() as i32);
+  let mut grid: FxHashMap<Lat, Vec<(usize, usize)>> = FxHashMap::default();
+  for (ci, (pts, _)) in chains.iter().enumerate() {
+    for (pi, &p) in pts.iter().enumerate() {
+      grid.entry(cell(p)).or_default().push((ci, pi));
+    }
+  }
+  let at = |c: usize, i: isize| -> Option<Vec2> {
+    let (pts, closed) = &chains[c];
+    let n = pts.len() as isize;
+    if *closed {
+      Some(pts[i.rem_euclid(n) as usize])
+    } else {
+      (0..n).contains(&i).then(|| pts[i as usize])
+    }
+  };
+  let mut pairs = Vec::new();
+  for (ci, (pts, closed)) in chains.iter().enumerate() {
+    for (pi, &p) in pts.iter().enumerate() {
+      let (cx, cy) = cell(p);
+      let around = (-1..=1).flat_map(|dx| (-1..=1).map(move |dy| (cx + dx, cy + dy)));
+      for &(cj, pj) in around.filter_map(|c| grid.get(&c)).flatten() {
+        let gap = pj.abs_diff(pi);
+        let along = if *closed {
+          gap.min(pts.len() - gap)
+        } else {
+          gap
+        };
+        if (cj, pj) <= (ci, pi) || (cj == ci && along <= 4) {
+          continue;
+        }
+        let q = chains[cj].0[pj];
+        let d = (q - p).norm();
+        // Closest approach only: branches running side by side stay apart.
+        let closer = |c: usize, i: usize, to: Vec2| {
+          [-1, 1]
+            .into_iter()
+            .any(|o| at(c, i as isize + o).is_some_and(|n| (n - to).norm() <= d))
+        };
+        if d <= r && !closer(ci, pi, q) && !closer(cj, pj, p) {
+          pairs.push(((ci, pi), (cj, pj)));
+        }
+      }
+    }
+  }
+  for ((ci, pi), (cj, pj)) in pairs {
+    let m = (chains[ci].0[pi] + chains[cj].0[pj]) * 0.5;
+    chains[ci].0[pi] = m;
+    chains[cj].0[pj] = m;
+  }
+}
+
 /// Ramer–Douglas–Peucker over the scan-resolution points (all on the curve), endpoints kept.
 fn decimate(pts: &[Vec2], tol: f32) -> Vec<Vec2> {
   let mut keep = vec![false; pts.len()];
@@ -225,7 +291,7 @@ fn hits(f: Field, p: Vec2, q: Vec2, bounds: &[Vec<Vec2>]) -> Vec<Hit> {
       }
       let s = cross(u - p, e) / den;
       let t = cross(u - p, d) / den;
-      if !(0. ..1.).contains(&s) || !(0. ..1.).contains(&t) {
+      if !(0. ..1.).contains(&s) || !(0. ..=1.).contains(&t) {
         continue;
       }
       let dt = (d.norm() / e.norm()).max(1e-6);
@@ -243,6 +309,8 @@ fn hits(f: Field, p: Vec2, q: Vec2, bounds: &[Vec<Vec2>]) -> Vec<Hit> {
     }
   }
   out.sort_by(|a, b| a.s.total_cmp(&b.s));
+  // Through a bounds vertex both of its edges report the crossing.
+  out.dedup_by(|b, a| b.s - a.s < 1e-5);
   out
 }
 
@@ -256,7 +324,15 @@ fn clip(f: Field, mut chain: Vec<Vec2>, closed: bool, bounds: &[Vec<Vec2>]) -> V
   let mut cur: Option<(Vec<Vec2>, Option<(usize, usize)>)> =
     start_in.then(|| (vec![chain[0]], None));
   for w in chain.windows(2) {
-    for h in hits(f, w[0], w[1], bounds) {
+    // Hits only say where the chain may change sides; whether it does is read off the piece
+    // after each one, so grazing a bounds vertex or passing exactly through one both come out
+    // right.
+    let hs = hits(f, w[0], w[1], bounds);
+    for (i, h) in hs.iter().enumerate() {
+      let until = hs.get(i + 1).map_or(1., |n| n.s);
+      if inside(w[0] + (w[1] - w[0]) * (0.5 * (h.s + until)), bounds) == cur.is_some() {
+        continue;
+      }
       match cur.take() {
         Some((mut pts, from)) => {
           pts.push(h.at);
@@ -391,7 +467,7 @@ pub(crate) fn trace_contours(
   let mut rest: Vec<Key> = adj.keys().copied().collect();
   rest.sort();
   starts.extend(rest.into_iter().map(|k| (k, true)));
-  let mut out = Vec::new();
+  let mut chains = Vec::new();
   for (start, closed) in starts {
     if !seen.insert(start) {
       continue;
@@ -403,12 +479,16 @@ pub(crate) fn trace_contours(
       chain.push(point(&mut scan, next)?);
       (prev, cur) = (cur, next);
     }
-    if chain.len() < 2 {
-      continue;
+    if chain.len() >= 2 {
+      chains.push((chain, closed));
     }
     if scan.budget == 0 {
       return Err(ContourError::Budget);
     }
+  }
+  weld(&mut chains, 3. * scan.unit);
+  let mut out = Vec::new();
+  for (chain, closed) in chains {
     for mut c in clip(f, chain, closed, bounds) {
       if c.closed {
         let p0 = c.pts[0];
@@ -548,6 +628,24 @@ mod tests {
           let p = a + (b - a) * t;
           assert!(f(p).abs() < tol * 1.5, "chord off curve at {p:?}: {}", f(p));
         }
+      }
+    }
+  }
+
+  // An X-shaped zero set comes back as two Vs meeting at the crossing, also when its arms leave
+  // exactly through the bounds' corners.
+  #[test]
+  fn crossing_zero_sets_through_corners() {
+    for c in [Vec2::new(1., 1.), Vec2::new(0.9, 1.13)] {
+      let cs = trace(
+        move |p| (p.x - c.x).abs() - (p.y - c.y).abs(),
+        &sq(0., 2.),
+        0.01,
+      );
+      assert_eq!(cs.len(), 2, "{c:?}");
+      for k in &cs {
+        assert!(!k.closed && k.pts.len() == 3, "{:?}", k.pts);
+        assert!((k.pts[1] - c).norm() < 1e-3, "{:?}", k.pts);
       }
     }
   }

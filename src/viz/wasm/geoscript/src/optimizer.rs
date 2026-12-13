@@ -53,6 +53,9 @@ pub(crate) struct ConstEvalCacheLookup {
   async_deps_clock: u64,
   /// Set by a miss: the cost clock the value's computation starts from.
   started: Cell<Option<(f64, f64)>>,
+  /// Where the folded call sits now: a hit's replayed warnings were located in an earlier
+  /// version of the source.
+  anchor: Cell<Option<(u32, u32)>>,
 }
 
 impl ConstEvalCacheLookup {
@@ -87,6 +90,7 @@ fn const_eval_cache_lookup_with(
     prints_start: ctx.prints.borrow().len(),
     async_deps_clock: crate::async_dep_clock(),
     started: Cell::new(None),
+    anchor: Cell::new(None),
   })
 }
 
@@ -109,7 +113,10 @@ pub(crate) fn const_eval_cache_get(ctx: &EvalCtx, lookup: &ConstEvalCacheLookup)
     ctx.set_rng_state(rng_end_state);
   }
   for msg in hit.prints {
-    ctx.push_print(msg);
+    match (lookup.anchor.get(), crate::parse_warning(&msg)) {
+      (Some(loc), Some((.., text))) => ctx.push_warning(loc, text),
+      _ => ctx.push_print(msg),
+    }
   }
   crate::or_async_dep_bit(hit.async_deps);
   Some(hit.value)
@@ -1317,6 +1324,11 @@ fn const_eval_call_value(
     return Ok(None);
   }
   if let Some(lookup) = &cache_lookup {
+    let locs = args
+      .iter()
+      .chain(kwargs.values())
+      .map(|e| ctx.resolve_loc(e.loc()));
+    lookup.anchor.set(locs.filter(|l| l.0 > 0).min());
     if let Some(cached) = const_eval_cache_get(ctx, lookup) {
       return Ok(Some(cached));
     }

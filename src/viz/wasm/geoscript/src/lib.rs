@@ -1771,6 +1771,16 @@ fn const_eval_headroom(_retained: usize) -> usize {
 const RUNTIME_MEMO_MIN_MS: f64 = 1.;
 const RUNTIME_MEMO_MAX_PER_RUN: u32 = 64;
 
+const WARNING_TAG: &str = "warning@";
+
+/// `(module, line, col, message)` of a print made by `EvalCtx::push_warning`.
+pub fn parse_warning(print: &str) -> Option<(&str, u32, u32, &str)> {
+  let (head, msg) = print.strip_prefix(WARNING_TAG)?.split_once(": ")?;
+  let mut parts = head.rsplitn(3, ':');
+  let (col, line, module) = (parts.next()?, parts.next()?, parts.next()?);
+  Some((module, line.parse().ok()?, col.parse().ok()?, msg))
+}
+
 pub(crate) struct ConstEvalCacheHit {
   pub value: Value,
   pub rng_end_state: Option<Pcg32>,
@@ -5229,6 +5239,13 @@ impl EvalCtx {
 
   pub fn read_sharp_angle_threshold_degrees(&self) -> f32 {
     self.thresholds.get().0
+  }
+
+  /// A diagnostic the host pins to `loc` (line, col) of the module being evaluated.  It rides
+  /// the print channel, so every cache that replays prints replays it.
+  pub fn push_warning(&self, loc: (u32, u32), msg: &str) {
+    let module = self.current_module.borrow().clone().unwrap_or_default();
+    self.push_print(format!("{WARNING_TAG}{module}:{}:{}: {msg}", loc.0, loc.1));
   }
 
   pub fn push_print(&self, msg: String) {

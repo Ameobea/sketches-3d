@@ -307,6 +307,7 @@ export const mergeRunPayloads = (
       maxBytes: sum(p => p.constEvalCache.maxBytes),
     },
     vectorizeReports: all.flatMap(p => p.vectorizeReports),
+    warnings: all.flatMap(p => p.warnings),
     meshes: all.flatMap(p => p.meshes),
     materials: all.flatMap(p => p.materials),
     paths: all.flatMap(p => p.paths),
@@ -329,6 +330,7 @@ export const finishRun = (opts: RunOpts, payload: WorkerRunPayload): GeoscriptRu
       gizmos: [],
       controls: [],
       vectorizeReports: [],
+      warnings: [],
     };
   }
   return {
@@ -341,6 +343,7 @@ export const finishRun = (opts: RunOpts, payload: WorkerRunPayload): GeoscriptRu
     error: null,
     materials: payload.materials,
     vectorizeReports: payload.vectorizeReports,
+    warnings: payload.warnings,
   };
 };
 

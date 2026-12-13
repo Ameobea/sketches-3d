@@ -1,7 +1,7 @@
 /**
- * Editor markers for texel bodies the auto-vectorizer fell back on: a dotted underline from
- * the reported location to the end of its line, with the bail reason as the hover title.
- * Pushed per run like the gizmo readouts; the run-output drawer carries the full list.
+ * Editor markers for a run's located diagnostics (texel bodies the auto-vectorizer fell back
+ * on, builtin warnings): a dotted underline from the reported location to the end of its line,
+ * with the reason as the hover title. Pushed per run like the gizmo readouts.
  */
 
 import { StateEffect, StateField, type Extension, type Text } from '@codemirror/state';
@@ -25,7 +25,7 @@ const build = (doc: Text, markers: VectorizeMarker[]): DecorationSet => {
       const to = Math.max(from + 1, l.to);
       return Decoration.mark({
         class: 'cm-vectorize-bail',
-        attributes: { title: `not vectorized: ${m.reason}` },
+        attributes: { title: m.reason },
       }).range(from, Math.min(to, doc.length));
     })
     .sort((a, b) => a.from - b.from);

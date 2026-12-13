@@ -5691,7 +5691,7 @@ pub(crate) fn param_slot_referenced(closure: &Closure, slot: usize) -> bool {
   referenced
 }
 
-fn body_loc(closure: &Closure) -> SourceLoc {
+pub(crate) fn body_loc(closure: &Closure) -> SourceLoc {
   closure
     .body
     .0

@@ -423,6 +423,7 @@ pub fn geoscript_repl_eval(ctx: *mut GeoscriptReplCtx, root_module: Option<Strin
   // Vectorize reports accumulate from const folding onward; body ids are per-parse, so
   // stale entries from earlier runs would otherwise pile up.
   ctx.geo_ctx.tex_vectorize.reports.borrow_mut().clear();
+  ctx.geo_ctx.prints.borrow_mut().clear();
   if let Err(err) = optimize_ast(&ctx.geo_ctx, program) {
     *ctx.geo_ctx.current_module.borrow_mut() = prev_module;
     ctx.last_result = Err(err);
@@ -519,6 +520,36 @@ pub fn geoscript_repl_get_const_eval_cache_stats(ctx: *const GeoscriptReplCtx) -
 pub fn geoscript_repl_clear_const_eval_cache(ctx: *mut GeoscriptReplCtx) {
   let ctx = unsafe { &mut *ctx };
   ctx.geo_ctx.clear_cross_run_caches();
+}
+
+#[derive(SerJson)]
+struct WarningJson {
+  module: String,
+  line: u32,
+  col: u32,
+  message: String,
+}
+
+/// The last run's located warnings (`EvalCtx::push_warning`) as a JSON array of
+/// `{module, line, col, message}`, `line`/`col` within the named module's registered source.
+/// They stay in the print buffer.
+#[wasm_bindgen]
+pub fn geoscript_repl_get_warnings(ctx: *const GeoscriptReplCtx) -> String {
+  let ctx = unsafe { &*ctx };
+  let prints = ctx.geo_ctx.prints.borrow();
+  let mut entries: Vec<WarningJson> = (prints.iter())
+    .filter_map(|p| geoscript::parse_warning(p))
+    .map(|(module, line, col, message)| WarningJson {
+      module: module.to_owned(),
+      line,
+      col,
+      message: message.to_owned(),
+    })
+    .collect();
+  entries.dedup_by(|a, b| {
+    (&a.module, a.line, a.col, &a.message) == (&b.module, b.line, b.col, &b.message)
+  });
+  SerJson::serialize_json(&entries)
 }
 
 #[derive(SerJson)]
