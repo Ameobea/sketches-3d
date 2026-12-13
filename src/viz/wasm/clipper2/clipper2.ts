@@ -28,6 +28,9 @@ export const initClipper2 = (): Promise<void> | true => {
 
 export const clipper2_get_is_loaded = (): boolean => Clipper2Wasm.isSome();
 
+export const clipper2CommittedBytes = (): number =>
+  Clipper2Wasm.isSome() ? (Clipper2Wasm.getSync().HEAPF32 as Float32Array).buffer.byteLength : 0;
+
 /**
  * Flat raw-pointer path boolean FFI.  Stages subject+clip as f32 coords / u32 subpath
  * lengths directly in the Clipper2 wasm heap (single arena, two memcpys), runs the op fully

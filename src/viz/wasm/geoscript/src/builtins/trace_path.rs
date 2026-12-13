@@ -318,6 +318,10 @@ impl std::fmt::Debug for PathSegmentsSeq {
 }
 
 impl Sequence for PathSegmentsSeq {
+  fn encode(&self, _: &mut crate::transfer::Enc) -> crate::transfer::Res {
+    crate::transfer::lazy_seq()
+  }
+
   fn consumption_deps(&self) -> Option<Vec<Value>> {
     Some(Vec::new())
   }

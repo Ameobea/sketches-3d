@@ -8,6 +8,7 @@ pub mod bvh;
 pub mod linked_mesh;
 pub use linked_mesh::LinkedMesh;
 pub mod arena;
+pub mod transfer;
 
 pub mod csg;
 // Baked model data stays native-only; wasm fetches it lazily via the `model_data` async dep.

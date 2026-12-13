@@ -21,7 +21,20 @@ export const setManifoldWasmURL = (url: string) => {
 let ManifoldWasm: ManifoldToplevel | null = null;
 let manifoldInit: Promise<ManifoldToplevel> | null = null;
 
-export const initManifoldWasm = (compiled?: WebAssembly.Module) =>
+let precompiled: WebAssembly.Module | undefined;
+/** For an instance that loads Manifold on first use; see `DEP_BIT_MANIFOLD`. */
+export const setManifoldModule = (compiled?: WebAssembly.Module) => {
+  precompiled = compiled;
+};
+
+export const manifold_is_loaded = (): boolean => ManifoldWasm !== null;
+
+export const manifoldCommittedBytes = () =>
+  helperDep?.memory.buffer.byteLength ??
+  (ManifoldWasm as unknown as { HEAPU8?: Uint8Array } | null)?.HEAPU8?.buffer.byteLength ??
+  0;
+
+export const initManifoldWasm = (compiled = precompiled) =>
   (manifoldInit ??= loadManifoldWasm(compiled).catch(err => {
     manifoldInit = null;
     throw err;

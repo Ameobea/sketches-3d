@@ -19,6 +19,10 @@ struct CheckedSeq {
 }
 
 impl Sequence for CheckedSeq {
+  fn encode(&self, _: &mut crate::transfer::Enc) -> crate::transfer::Res {
+    crate::transfer::lazy_seq()
+  }
+
   fn consumption_deps(&self) -> Option<Vec<Value>> {
     Some(vec![Value::Sequence(Rc::clone(&self.inner))])
   }

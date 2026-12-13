@@ -896,11 +896,8 @@ fn hash_destructure_pattern(pattern: &DestructurePattern, hasher: &mut SipHasher
     }
     DestructurePattern::Map(map) => {
       map.len().hash(hasher);
-      let mut keys = map.keys().copied().collect::<Vec<_>>();
-      keys.sort_by_key(|key| key.0);
-      for key in keys {
+      for (key, value) in map {
         key.hash(hasher);
-        let value = map.get(&key)?;
         hash_destructure_pattern(value, hasher)?;
       }
       Some(())

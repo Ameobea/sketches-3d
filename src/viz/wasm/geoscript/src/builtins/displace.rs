@@ -2102,8 +2102,12 @@ fn emboss_solid(
     manifold_handle: Rc::clone(&mesh.manifold_handle),
     ..handle(Rc::clone(&mesh.mesh), xf)
   };
-  if base.get_or_create_handle().is_err() || mask.get_or_create_handle().is_err() {
-    return Ok(None);
+  for operand in [&base, mask] {
+    match operand.get_or_create_handle() {
+      Err(err) if err.is_uninitialized_module() => return Err(err),
+      Err(_) => return Ok(None),
+      Ok(_) => {}
+    }
   }
 
   // Faces keep their operand's property vertices through a boolean, so a lane that is 1 on the

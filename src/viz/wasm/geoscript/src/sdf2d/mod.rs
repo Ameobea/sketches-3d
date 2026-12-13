@@ -9,9 +9,11 @@ use nalgebra::{Matrix2, Matrix3, Vector2};
 use crate::{
   builtins::trace_path::sample_path_subpaths,
   path::{FillRule, Path},
+  transfer::{Dec, Enc, Res},
   ArgType, Callable, DynamicCallable, ErrorStack, EvalCtx, Sym, Value, Vec2,
 };
 use fxhash::FxHashMap;
+use mesh::transfer::{Reader, Writer};
 
 #[cfg(test)]
 mod tests;
@@ -54,6 +56,74 @@ type Aabb = (V, V);
 
 fn union(a: Aabb, b: Aabb) -> Aabb {
   (a.0.inf(&b.0), a.1.sup(&b.1))
+}
+
+fn encode_node(node: &Rc<Node>, e: &mut Enc) -> Res {
+  e.shared(node, |e, node| {
+    match node {
+      Node::Leaf(leaf) => {
+        e.w.pod(0u8);
+        leaf.encode(&mut e.w);
+      }
+      Node::Offset(n, r) => {
+        e.w.pod(1u8);
+        encode_node(n, e)?;
+        e.w.pod(*r);
+      }
+      Node::Neg(n) => {
+        e.w.pod(2u8);
+        encode_node(n, e)?;
+      }
+      Node::Min(a, b) | Node::Max(a, b) => {
+        e.w.pod(if matches!(node, Node::Min(..)) {
+          3u8
+        } else {
+          4
+        });
+        encode_node(a, e)?;
+        encode_node(b, e)?;
+      }
+      Node::Lerp(a, b, t) => {
+        e.w.pod(5u8);
+        encode_node(a, e)?;
+        encode_node(b, e)?;
+        e.w.pod(*t);
+      }
+      Node::Xform {
+        inner,
+        inv,
+        fwd,
+        scale,
+      } => {
+        e.w.pod(6u8);
+        encode_node(inner, e)?;
+        e.w.slice(inv.as_slice());
+        e.w.slice(fwd.as_slice());
+        e.w.pod(*scale);
+      }
+    }
+    Ok(())
+  })
+}
+
+fn decode_node(d: &mut Dec) -> Rc<Node> {
+  d.shared(|d| {
+    Rc::new(match d.tag() {
+      0 => Node::Leaf(Leaf::decode(&mut d.r)),
+      1 => Node::Offset(decode_node(d), d.r.pod()),
+      2 => Node::Neg(decode_node(d)),
+      3 => Node::Min(decode_node(d), decode_node(d)),
+      4 => Node::Max(decode_node(d), decode_node(d)),
+      5 => Node::Lerp(decode_node(d), decode_node(d), d.r.pod()),
+      6 => Node::Xform {
+        inner: decode_node(d),
+        inv: Matrix3::from_column_slice(&d.r.vec::<f64>()),
+        fwd: Matrix3::from_column_slice(&d.r.vec::<f64>()),
+        scale: d.r.pod(),
+      },
+      tag => crate::transfer::bad(tag),
+    })
+  })
 }
 
 impl Node {
@@ -239,7 +309,65 @@ thread_local! {
   static NEXT_LEAF_ID: Cell<u64> = const { Cell::new(1) };
 }
 
+impl Buckets {
+  fn encode(&self, w: &mut Writer) {
+    w.slice(&self.starts);
+    w.slice(&self.items);
+  }
+
+  fn decode(r: &mut Reader) -> Self {
+    Buckets {
+      starts: r.vec(),
+      items: r.vec(),
+    }
+  }
+}
+
 impl Leaf {
+  fn encode(&self, w: &mut Writer) {
+    w.slice(&self.a);
+    w.slice(&self.e);
+    w.slice(&self.inv_len2);
+    w.slice(&self.verts.iter().map(|&(a, b)| [a, b]).collect::<Vec<_>>());
+    w.pod([self.n_closed as u32, self.fill.to_clipper2_u32()]);
+    w.pod([self.lo, self.hi, self.origin]);
+    w.pod(self.cell);
+    w.pod([self.dims.0 as u32, self.dims.1 as u32]);
+    self.cells.encode(w);
+    self.rows.encode(w);
+    w.pod(self.content);
+  }
+
+  fn decode(r: &mut Reader) -> Self {
+    let (a, e, inv_len2) = (r.vec(), r.vec(), r.vec());
+    let verts = r
+      .vec::<[u32; 2]>()
+      .into_iter()
+      .map(|[a, b]| (a, b))
+      .collect();
+    let [n_closed, fill] = r.pod::<[u32; 2]>();
+    let [lo, hi, origin] = r.pod();
+    let cell = r.pod();
+    let [w, h] = r.pod::<[u32; 2]>();
+    Leaf {
+      a,
+      e,
+      inv_len2,
+      verts,
+      n_closed: n_closed as usize,
+      fill: FillRule::from_clipper2_u32(fill).unwrap(),
+      lo,
+      hi,
+      origin,
+      cell,
+      dims: (w as usize, h as usize),
+      cells: Buckets::decode(r),
+      rows: Buckets::decode(r),
+      id: NEXT_LEAF_ID.with(|c| c.replace(c.get() + 1)),
+      content: r.pod(),
+    }
+  }
+
   fn new(mut loops: Vec<(Vec<Vec2>, bool)>, fill: FillRule) -> Option<Self> {
     loops.sort_by_key(|(_, closed)| !closed);
     let (mut a, mut e, mut verts) = (Vec::new(), Vec::new(), Vec::new());
@@ -459,6 +587,17 @@ impl std::fmt::Debug for Sdf2d {
 }
 
 impl Sdf2d {
+  pub(crate) fn encode(&self, e: &mut Enc) -> Res {
+    encode_node(&self.root, e)
+  }
+
+  pub(crate) fn decode(d: &mut Dec) -> Self {
+    Self {
+      root: decode_node(d),
+      callable: OnceCell::new(),
+    }
+  }
+
   fn new(node: Node) -> Self {
     Self {
       root: Rc::new(node),

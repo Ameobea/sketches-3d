@@ -2,8 +2,10 @@ use std::{hash::Hasher, rc::Rc};
 
 use super::{Path, SubpathTopology};
 use crate::{
-  builtins::trace_path::normalize_guides, path_building::eval_cardinal_spline, Callable,
-  ErrorStack, EvalCtx, Value, Vec2, EMPTY_KWARGS,
+  builtins::trace_path::normalize_guides,
+  path_building::eval_cardinal_spline,
+  transfer::{Dec, Enc, Res},
+  Callable, ErrorStack, EvalCtx, Value, Vec2, EMPTY_KWARGS,
 };
 
 pub(crate) trait AbstractPath {
@@ -34,6 +36,38 @@ pub(crate) trait AbstractPath {
   fn children(&self) -> Vec<&Rc<Path>> {
     Vec::new()
   }
+  fn encode(&self, e: &mut Enc) -> Res;
+}
+
+pub(crate) fn decode(d: &mut Dec) -> Rc<dyn AbstractPath> {
+  match d.tag() {
+    0 => Rc::new(ClosurePath {
+      f: d.callable(),
+      closed: d.opt(|d| d.r.bool()),
+    }),
+    1 => Rc::new(LerpPath {
+      a: d.path(),
+      b: d.path(),
+      mix: d.r.pod(),
+      merged_critical: d.r.vec(),
+    }),
+    2 => Rc::new(CatmullRom2D {
+      points: d.r.vec(),
+      tension: d.r.pod(),
+      closed: d.r.bool(),
+    }),
+    3 => Rc::new(Trimmed {
+      inner: d.path(),
+      start_t: d.r.pod(),
+      span: d.r.pod(),
+      critical: d.r.vec(),
+    }),
+    4 => Rc::new(Shifted {
+      inner: d.path(),
+      shift: d.r.pod(),
+    }),
+    tag => crate::transfer::bad(tag),
+  }
 }
 
 pub(crate) struct ClosurePath {
@@ -42,6 +76,15 @@ pub(crate) struct ClosurePath {
 }
 
 impl AbstractPath for ClosurePath {
+  fn encode(&self, e: &mut Enc) -> Res {
+    e.w.pod(0u8);
+    e.callable(&self.f)?;
+    e.opt(self.closed, |e, closed| {
+      e.w.bool(closed);
+      Ok(())
+    })
+  }
+
   fn name(&self) -> &'static str {
     "path(fn)"
   }
@@ -99,6 +142,15 @@ impl LerpPath {
 }
 
 impl AbstractPath for LerpPath {
+  fn encode(&self, e: &mut Enc) -> Res {
+    e.w.pod(1u8);
+    e.path(&self.a)?;
+    e.path(&self.b)?;
+    e.w.pod(self.mix);
+    e.w.slice(&self.merged_critical);
+    Ok(())
+  }
+
   fn name(&self) -> &'static str {
     "lerp_paths"
   }
@@ -165,6 +217,14 @@ pub(crate) struct CatmullRom2D {
 }
 
 impl AbstractPath for CatmullRom2D {
+  fn encode(&self, e: &mut Enc) -> Res {
+    e.w.pod(2u8);
+    e.w.slice(&self.points);
+    e.w.pod(self.tension);
+    e.w.bool(self.closed);
+    Ok(())
+  }
+
   fn name(&self) -> &'static str {
     "catmull_rom"
   }
@@ -240,6 +300,15 @@ impl Trimmed {
 }
 
 impl AbstractPath for Trimmed {
+  fn encode(&self, e: &mut Enc) -> Res {
+    e.w.pod(3u8);
+    e.path(&self.inner)?;
+    e.w.pod(self.start_t);
+    e.w.pod(self.span);
+    e.w.slice(&self.critical);
+    Ok(())
+  }
+
   fn name(&self) -> &'static str {
     "trim_path"
   }
@@ -305,6 +374,13 @@ impl Shifted {
 }
 
 impl AbstractPath for Shifted {
+  fn encode(&self, e: &mut Enc) -> Res {
+    e.w.pod(4u8);
+    e.path(&self.inner)?;
+    e.w.pod(self.shift);
+    Ok(())
+  }
+
   fn name(&self) -> &'static str {
     "align_start"
   }

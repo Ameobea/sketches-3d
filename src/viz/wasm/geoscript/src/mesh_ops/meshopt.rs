@@ -338,6 +338,7 @@ fn simplify_impl(
     } else {
       match out.get_or_create_handle() {
         Ok(_) => return Ok(out),
+        Err(err) if err.is_uninitialized_module() => return Err(err),
         Err(err) => {
           last_error = Some(err);
           problem_vertices(&result, &geometric, false)

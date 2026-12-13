@@ -36,6 +36,7 @@ extern "C" {
     op: u8,
     handle_only: bool,
   ) -> Vec<u32>;
+  fn manifold_is_loaded() -> bool;
   fn fill_manifold_output(dst: &mut [u32]);
   pub fn create_manifold(
     vert_props: &[f32],
@@ -46,6 +47,17 @@ extern "C" {
   ) -> isize;
   fn drop_mesh_handle(handle: usize);
   fn get_last_err() -> String;
+}
+
+/// Every use of Manifold starts at a mesh's handle or a hull, both of which ask this first.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn require_manifold() -> Result<(), ErrorStack> {
+  crate::or_async_dep_bit(crate::DEP_BIT_MANIFOLD);
+  if manifold_is_loaded() {
+    Ok(())
+  } else {
+    Err(ErrorStack::new_uninitialized_module("manifold"))
+  }
 }
 
 #[cfg(target_arch = "wasm32")]

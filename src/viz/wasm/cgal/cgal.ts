@@ -28,6 +28,9 @@ export const initCGAL = (): Promise<void> | true => {
 
 export const getIsCGALLoaded = (): boolean => CGALWasm.isSome();
 
+export const cgalCommittedBytes = (): number =>
+  CGALWasm.isSome() ? (CGALWasm.getSync().HEAPF32 as Float32Array).buffer.byteLength : 0;
+
 export const cgal_get_is_loaded = (): boolean => getIsCGALLoaded();
 
 let LastBuildPolymeshError: string | null = null;

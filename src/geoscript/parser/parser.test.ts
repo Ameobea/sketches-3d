@@ -146,6 +146,7 @@ const CASES: Case[] = [
   { src: 'export e: <|int|: int> | nil = nil', expected: { ok: 1 } },
   { src: 'g = |cb: <|x: <int | float>|: <vec2 | vec3>>, n: int = 3|: seq<vec2> { [] }', expected: { ok: 1 } },
   { src: 'm = <T, U: num>|f: <|T|: U>, xs: seq<T>|: seq<U> xs -> f', expected: { ok: 1 } },
+  { src: 'xs ->> f -> g', expected: { ok: 1 } },
   { src: 'b = {\n  y: seq<int> = [1]\n  y\n}', expected: { ok: 1 } },
   { src: 'm = {k: |a| a, l: 1 < 2, j: a | b}', expected: { ok: 1 } },
   { src: '{a: b = 1} = m', expected: { ok: 2 }, lezerOnlyOk: 1 },

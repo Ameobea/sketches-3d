@@ -93,6 +93,7 @@ pub(crate) mod lerp_path;
 pub(crate) mod load_image;
 pub(crate) mod map_ops;
 pub(crate) mod offset_path;
+pub mod par_map;
 pub(crate) mod path_boolean;
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod path_critical_points;

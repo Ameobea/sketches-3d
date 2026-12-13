@@ -97,6 +97,7 @@ mod tex_view_tests;
 pub mod texture_encode;
 #[cfg(test)]
 mod texture_goldens;
+pub mod transfer;
 pub mod ty;
 pub mod type_expr;
 pub mod type_infer;
@@ -139,12 +140,40 @@ pub const DEP_BIT_UV_SOLVERS: u32 = 1 << 5;
 pub const DEP_BIT_MODEL_DATA: u32 = 1 << 6;
 pub const DEP_BIT_IMAGE_DATA: u32 = 1 << 7;
 pub const DEP_BIT_MESHOPT: u32 = 1 << 8;
+pub const DEP_BIT_MANIFOLD: u32 = 1 << 9;
 
 thread_local! {
   static USED_ASYNC_DEPS: Cell<u32> = const { Cell::new(0) };
   /// Counts recorded uses; `ASYNC_DEP_LAST_USE[i]` is its value at dep bit `i`'s latest one.
   static ASYNC_DEP_CLOCK: Cell<u64> = const { Cell::new(0) };
   static ASYNC_DEP_LAST_USE: Cell<[u64; 32]> = const { Cell::new([0; 32]) };
+}
+
+/// Deps a builtin reaches however it is called. One that only does for some argument (`union`
+/// of paths, `path_union(engine=)`, `compute_uvs(type=)`) is left out: this drives preloading,
+/// where a miss costs a rerun but a wrong guess costs a module nobody uses.
+pub fn certain_dep_bits(name: &str) -> u32 {
+  match builtins::FUNCTION_ALIASES
+    .get(name)
+    .copied()
+    .unwrap_or(name)
+  {
+    "simplify" => DEP_BIT_MESHOPT,
+    "trace_geodesic_path" => DEP_BIT_GEODESICS,
+    "offset_path" => DEP_BIT_CLIPPER2,
+    "alpha_wrap"
+    | "alpha_wrap_3d"
+    | "alpha_wrap_2d"
+    | "smooth"
+    | "remesh_planar_patches"
+    | "isotropic_remesh"
+    | "remesh"
+    | "remesh_isotropic"
+    | "delaunay_remesh"
+    | "remesh_delaunay"
+    | "self_union" => DEP_BIT_CGAL,
+    _ => 0,
+  }
 }
 
 pub fn or_async_dep_bit(bits: u32) {
@@ -162,6 +191,10 @@ pub fn or_async_dep_bit(bits: u32) {
   }
   ASYNC_DEP_LAST_USE.set(last_use);
 }
+
+/// Prefix of the error a builtin raises for a dep the host hasn't loaded; the host loads it and
+/// runs again.
+pub(crate) const UNINITIALIZED_MODULE: &str = "__GEOTOY_UNINITIALIZED_MODULE__";
 
 pub fn reset_async_dep_bits() {
   USED_ASYNC_DEPS.set(0);
@@ -206,7 +239,9 @@ lazy_static::lazy_static! {
   static ref PRATT_PARSER: PrattParser<Rule> = PrattParser::new()
     .op(Op::infix(Rule::or_op, Assoc::Left) | Op::infix(Rule::nullish_op, Assoc::Left))
     .op(Op::infix(Rule::and_op, Assoc::Left))
-    .op(Op::infix(Rule::pipeline_op, Assoc::Left) | Op::infix(Rule::map_op, Assoc::Left))
+    .op(Op::infix(Rule::pipeline_op, Assoc::Left)
+      | Op::infix(Rule::map_op, Assoc::Left)
+      | Op::infix(Rule::par_map_op, Assoc::Left))
     .op(Op::infix(Rule::bit_and_op, Assoc::Left))
     .op(Op::infix(Rule::eq_op, Assoc::Left) | Op::infix(Rule::neq_op, Assoc::Left))
     .op(
@@ -276,15 +311,19 @@ impl ErrorStack {
     self
   }
 
+  pub(crate) fn is_uninitialized_module(&self) -> bool {
+    self.to_string().contains(UNINITIALIZED_MODULE)
+  }
+
   fn new_uninitialized_module(module_name: &str) -> ErrorStack {
-    Self::new(format!("__GEOTOY_UNINITIALIZED_MODULE__:{module_name}"))
+    Self::new(format!("{UNINITIALIZED_MODULE}:{module_name}"))
   }
 
   fn new_uninitialized_module_with_args(
     module_name: &str,
     args: impl Iterator<Item = String>,
   ) -> ErrorStack {
-    let mut err = format!("__GEOTOY_UNINITIALIZED_MODULE__:{module_name}");
+    let mut err = format!("{UNINITIALIZED_MODULE}:{module_name}");
     for arg in args {
       err.push_str("||__||");
       err.push_str(&arg);
@@ -342,6 +381,9 @@ pub trait Sequence: Any + Debug {
   /// returns a lazy sequence that draws from the ambient rng. `None` = unknowable, assumed
   /// effectful. Deliberately has no default impl so new sequence types have to declare.
   fn consumption_deps(&self) -> Option<Vec<Value>>;
+
+  /// Writes this sequence for another instance, or refuses; no default, so each kind decides.
+  fn encode(&self, e: &mut transfer::Enc) -> transfer::Res;
 
   /// Element count knowable without consuming, like `Iterator::size_hint` with equal bounds.
   fn exact_len(&self) -> Option<usize> {
@@ -621,41 +663,7 @@ impl Callable {
   pub fn is_side_effectful(&self) -> bool {
     match self {
       Callable::Builtin { fn_entry_ix, .. } => {
-        let name = fn_sigs().entries[*fn_entry_ix].0;
-        matches!(
-          name,
-          "print"
-            | "render"
-            | "render_path"
-            | "render_texture"
-            | "render_texture_stack"
-            | "set_default_material"
-            | "call"
-            | "randv"
-            | "randf"
-            | "randi"
-            | "assert"
-            | "set_rng_seed"
-            | "set_sharp_angle_threshold"
-            | "set_curve_angle_threshold"
-            | "gizmo"
-            | "gizmo2d"
-            | "gizmo1d"
-            | "gizmo_transform"
-            | "transform_gizmo"
-            | "input_float"
-            | "input_int"
-            | "input_bool"
-            | "input_color"
-            | "input_select"
-            | "input_spline"
-            | "input_ramp"
-            | "input_color_ramp"
-            | "input_image_levels"
-            // control-bearing when `name=` is given; listed unconditionally since the piped
-            // form is a `PartiallyAppliedFn` and a call-shape-aware gate would miss it
-            | "compute_uvs"
-        )
+        is_side_effectful_builtin(fn_sigs().entries[*fn_entry_ix].0)
       }
       Callable::PartiallyAppliedFn(paf) => {
         paf.inner.is_side_effectful()
@@ -710,6 +718,43 @@ impl Callable {
       Callable::Dynamic { inner, .. } => return inner.get_return_type_hint(),
     }
   }
+}
+
+fn is_side_effectful_builtin(name: &str) -> bool {
+  matches!(
+    name,
+    "print"
+      | "render"
+      | "render_path"
+      | "render_texture"
+      | "render_texture_stack"
+      | "set_default_material"
+      | "call"
+      | "randv"
+      | "randf"
+      | "randi"
+      | "assert"
+      | "set_rng_seed"
+      | "set_sharp_angle_threshold"
+      | "set_curve_angle_threshold"
+      | "gizmo"
+      | "gizmo2d"
+      | "gizmo1d"
+      | "gizmo_transform"
+      | "transform_gizmo"
+      | "input_float"
+      | "input_int"
+      | "input_bool"
+      | "input_color"
+      | "input_select"
+      | "input_spline"
+      | "input_ramp"
+      | "input_color_ramp"
+      | "input_image_levels"
+      // control-bearing when `name=` is given; listed unconditionally since the piped
+      // form is a `PartiallyAppliedFn` and a call-shape-aware gate would miss it
+      | "compute_uvs"
+  )
 }
 
 fn is_rng_builtin_name(name: &str) -> bool {
@@ -768,6 +813,7 @@ pub struct MeshHandle {
 impl MeshHandle {
   #[cfg(target_arch = "wasm32")]
   fn get_or_create_handle(&self) -> Result<usize, ErrorStack> {
+    mesh_ops::mesh_boolean::require_manifold()?;
     match self.manifold_handle.get() {
       0 => {
         let raw_mesh = self.mesh.to_raw_indexed(false, false, true);
@@ -3188,6 +3234,15 @@ impl SourceMap {
     SourceLoc(idx)
   }
 
+  /// For a location `get` resolved in another instance's map.
+  pub(crate) fn adopt(&mut self, [line, col]: [u32; 2]) -> SourceLoc {
+    if (line, col) == (0, 0) {
+      return SourceLoc(0);
+    }
+    self.locations.push((line, col, 0));
+    SourceLoc(self.locations.len() as u32 - 1)
+  }
+
   /// Get the (line, col) for a SourceLoc. Returns (0, 0) for unknown locations.
   pub fn get(&self, loc: SourceLoc) -> (u32, u32) {
     let (line, col, prelude) = match self.locations.get(loc.0 as usize).copied() {
@@ -3289,6 +3344,10 @@ pub struct EvalCtx {
   pub const_eval_cache: Rc<RefCell<ConstEvalCache>>,
   /// Runtime-memo entries this run may still store; refilled by `clear_run_outputs`.
   runtime_memo_budget: Cell<u32>,
+  /// Nesting depth of `par_map` items being evaluated; see `builtins::par_map`.
+  pub(crate) par_items: Cell<u32>,
+  /// Where `print` goes while a `par_map` item's output is being held back.
+  pub(crate) par_prints: RefCell<Option<Vec<String>>>,
   /// Running total of compute time charged to cache entries, so an entry's cost can exclude
   /// that of entries stored while it was being computed.
   cache_charged_ms: Cell<f64>,
@@ -3398,6 +3457,8 @@ impl Default for EvalCtx {
       threshold_directive_module: RefCell::new(None),
       const_eval_cache: Default::default(),
       runtime_memo_budget: Cell::new(RUNTIME_MEMO_MAX_PER_RUN),
+      par_items: Cell::new(0),
+      par_prints: RefCell::new(None),
       cache_charged_ms: Cell::new(0.),
       default_global_types: std::cell::OnceCell::new(),
       type_scope: RefCell::default(),
@@ -4202,7 +4263,7 @@ impl EvalCtx {
         if let (true, DestructurePattern::Map(keys)) =
           (self.is_host_materials_module(module_name), bindings)
         {
-          for key in keys.keys() {
+          for (key, _) in keys {
             self.with_resolved_sym(*key, |name| match exports.contains_key(name) {
               true => Ok(()),
               false => Err(ErrorStack::new(format!(
@@ -4828,6 +4889,9 @@ impl EvalCtx {
     args: &mut [Value],
     kwargs: &FxHashMap<Sym, Value>,
   ) -> Result<Value, ErrorStack> {
+    if self.par_items.get() != 0 && builtins::par_map::bans()[fn_entry_ix] != 0 {
+      return Err(builtins::par_map::banned(fn_entry_ix));
+    }
     match pre_resolved_signature {
       Some(PreResolvedSignature { arg_refs, def_ix }) => {
         fn_impl(*def_ix, arg_refs, args, kwargs, self)
@@ -5249,6 +5313,9 @@ impl EvalCtx {
   }
 
   pub fn push_print(&self, msg: String) {
+    if let Some(held) = self.par_prints.borrow_mut().as_mut() {
+      return held.push(msg);
+    }
     (self.log_fn)(&msg);
     if let Some(own) = self.current_module_prints.borrow_mut().as_mut() {
       own.push(msg.clone());
@@ -6566,6 +6633,7 @@ const PARSER_PARITY_CASES: &[(&str, ParseOutcome)] = &[
   ("1 + 2", ParseOutcome::Ok(1)),
   ("a = 1", ParseOutcome::Ok(1)),
   ("f(1, 2)", ParseOutcome::Ok(1)),
+  ("xs ->> f -> g", ParseOutcome::Ok(1)),
   // Tight `[` field access
   ("arr[0]", ParseOutcome::Ok(1)),
   ("arr[0][1]", ParseOutcome::Ok(1)),

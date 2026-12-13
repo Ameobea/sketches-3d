@@ -25,6 +25,7 @@ pub(crate) use segment::*;
 pub(crate) use subpath::Subpath;
 
 use crate::dmath;
+use crate::transfer::{Dec, Enc, Res};
 use crate::{ArgType, Callable, DynamicCallable, ErrorStack, EvalCtx, Sym, Value, Vec2};
 use fxhash::FxHashMap;
 
@@ -244,6 +245,56 @@ fn uniform_scale(m: &Matrix3<f32>) -> Option<f32> {
 }
 
 impl Path {
+  pub(crate) fn encode(&self, e: &mut Enc) -> Res {
+    e.w.slice(self.transform.as_slice());
+    e.w.bool(self.has_transform);
+    e.w.bool(self.reverse);
+    e.w
+      .pod(self.fill_rule.map_or(u32::MAX, FillRule::to_clipper2_u32));
+    match &self.kind {
+      PathKind::Subpath(sp) => {
+        e.w.pod(0u8);
+        sp.encode(&mut e.w);
+      }
+      PathKind::Group(group) => {
+        e.w.pod(1u8);
+        e.list(group.children.iter(), Enc::path)?;
+        e.w.slice(&group.cumulative_lengths);
+        e.w.pod(group.total_length);
+      }
+      PathKind::Abstract(inner) => {
+        e.w.pod(2u8);
+        inner.encode(e)?;
+      }
+    }
+    Ok(())
+  }
+
+  pub(crate) fn decode(d: &mut Dec) -> Path {
+    let transform = Matrix3::from_column_slice(&d.r.vec::<f32>());
+    let (has_transform, reverse) = (d.r.bool(), d.r.bool());
+    let fill_rule = FillRule::from_clipper2_u32(d.r.pod());
+    let kind = match d.tag() {
+      0 => PathKind::Subpath(Subpath::decode(&mut d.r)),
+      1 => PathKind::Group(Group {
+        children: d.list(Dec::path),
+        cumulative_lengths: d.r.vec(),
+        total_length: d.r.pod(),
+      }),
+      2 => PathKind::Abstract(lazy::decode(d)),
+      tag => crate::transfer::bad(tag),
+    };
+    Path {
+      kind,
+      transform,
+      has_transform,
+      reverse,
+      fill_rule,
+      length: OnceCell::new(),
+      callable: OnceCell::new(),
+    }
+  }
+
   fn with_kind(kind: PathKind) -> Path {
     Path {
       kind,

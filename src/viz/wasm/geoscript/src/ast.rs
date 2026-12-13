@@ -257,7 +257,8 @@ pub enum DestructurePattern {
   /// Identifier and its original source location; locations do not affect execution or hashing.
   Ident(Sym, SourceLoc),
   Array(Vec<DestructurePattern>),
-  Map(FxHashMap<Sym, DestructurePattern>),
+  /// Source order, which the resolver's slot assignment follows.
+  Map(Vec<(Sym, DestructurePattern)>),
 }
 
 impl DestructurePattern {
@@ -285,9 +286,7 @@ impl DestructurePattern {
       DestructurePattern::Array(items) => {
         Box::new(items.iter().flat_map(DestructurePattern::iter_idents))
       }
-      DestructurePattern::Map(hm) => {
-        Box::new(hm.values().flat_map(DestructurePattern::iter_idents))
-      }
+      DestructurePattern::Map(hm) => Box::new(hm.iter().flat_map(|(_, pat)| pat.iter_idents())),
     }
   }
 
@@ -306,7 +305,7 @@ impl DestructurePattern {
         }
       }
       DestructurePattern::Map(pat) => {
-        for v in pat.values() {
+        for (_, v) in pat {
           v.visit_ident_locs(cb);
         }
       }
@@ -719,7 +718,7 @@ impl Expr {
     }
   }
 
-  fn traverse_mut(&mut self, cb: &mut impl FnMut(&mut Self)) {
+  pub(crate) fn traverse_mut(&mut self, cb: &mut impl FnMut(&mut Self)) {
     match self {
       Expr::BinOp { .. } => {
         cb(self);
@@ -1738,6 +1737,24 @@ pub fn parse_expr(ctx: &EvalCtx, expr: Pair<Rule>) -> Result<Expr, ErrorStack> {
             inclusive: op.as_rule() == Rule::range_inclusive_op,
           });
         }
+        Rule::par_map_op => {
+          let seq = lhs?;
+          let name = "par_map";
+          return Ok(Expr::Call {
+            loc: seq.loc(),
+            call: FunctionCall {
+              target: FunctionCallTarget::Literal(Rc::new(Callable::Builtin {
+                fn_entry_ix: get_builtin_fn_sig_entry_ix(name).unwrap(),
+                fn_impl: crate::builtins::resolve_builtin_impl(name),
+                pre_resolved_signature: None,
+                sig_cache: Default::default(),
+              })),
+              target_res: VarRes::Unresolved,
+              args: vec![rhs?, seq],
+              kwargs: FxHashMap::default(),
+            },
+          });
+        }
         Rule::gte_op => BinOp::Gte,
         Rule::lte_op => BinOp::Lte,
         Rule::gt_op => BinOp::Gt,
@@ -1995,7 +2012,7 @@ fn parse_map_destructure(
         ),
       }
     })
-    .collect::<Result<FxHashMap<_, _>, _>>()?;
+    .collect::<Result<Vec<_>, _>>()?;
   Ok(DestructurePattern::Map(pat))
 }
 

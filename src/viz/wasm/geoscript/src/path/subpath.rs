@@ -1,5 +1,6 @@
 use std::{cell::OnceCell, cmp::Ordering, hash::Hasher};
 
+use mesh::transfer::{Reader, Writer};
 use nalgebra::Matrix3;
 
 use super::{centroid::segments_signed_area, segment::*, shared_vec::SharedVec};
@@ -88,6 +89,48 @@ impl Subpath {
 
   pub(crate) fn total_length(&self) -> f32 {
     self.total_length
+  }
+
+  pub(crate) fn encode(&self, w: &mut Writer) {
+    w.pod([self.start, self.end]);
+    w.count(self.segments.len());
+    self.segments.iter().for_each(|seg| seg.encode(w));
+    w.slice(&self.cumulative_lengths);
+    w.slice(&self.anchors.iter().map(|&a| a as u8).collect::<Vec<_>>());
+    w.bool(self.closed);
+    w.bool(self.explicit_anchors);
+    let (tag, ctrl) = match self.last_ctrl {
+      None => (0u8, Vec2::zeros()),
+      Some(LastCtrl::Quad(c)) => (1, c),
+      Some(LastCtrl::Cubic(c)) => (2, c),
+    };
+    w.pod(tag);
+    w.pod(ctrl);
+  }
+
+  pub(crate) fn decode(r: &mut Reader) -> Self {
+    let [start, end] = r.pod();
+    let segments: Vec<_> = (0..r.count()).map(|_| PathSegment::decode(r)).collect();
+    let cumulative_lengths = r.vec::<f32>();
+    let anchors: Vec<bool> = r.vec::<u8>().into_iter().map(|a| a != 0).collect();
+    let (closed, explicit_anchors) = (r.bool(), r.bool());
+    let (tag, ctrl) = (r.pod::<u8>(), r.pod());
+    let last_ctrl = match tag {
+      0 => None,
+      1 => Some(LastCtrl::Quad(ctrl)),
+      2 => Some(LastCtrl::Cubic(ctrl)),
+      tag => crate::transfer::bad(tag),
+    };
+    Self::from_parts(
+      start,
+      end,
+      segments.into(),
+      cumulative_lengths.into(),
+      closed,
+      anchors.into(),
+      explicit_anchors,
+      last_ctrl,
+    )
   }
 
   pub(crate) fn is_degenerate(&self) -> bool {

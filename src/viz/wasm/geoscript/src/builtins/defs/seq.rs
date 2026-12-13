@@ -366,6 +366,30 @@ pub const DEFS: &[FnDef] = &[
           .doc("The path to operate on; pen ops take it last so they can be chained with `|`."),]
       ),
     ]),
+  def("par_map")
+    .imp(builtin_fn!(par_map, |c| {
+      par_map::par_map_impl(
+        c.ctx,
+        c.arg(0).as_callable().unwrap(),
+        c.arg(1).as_sequence().unwrap(),
+      )
+    }))
+    .sigs(sigs![sig(
+      "seq<B>",
+      "Like `map` followed by `collect`, but the items may be computed in parallel on other \
+       cores.  Worth it when each item is heavy (hundreds of milliseconds of mesh or path work) \
+       and what the function captures is small.\n\nEvery item must be a pure function of its \
+       inputs: `randf`/`randi`/`randv` and anything with side effects (`render`, `input_*`, \
+       gizmos, ...) are errors inside it.  Use the seeded `srand*` functions for randomness, and \
+       return values to render them outside.  `print` is allowed.\n\nThe result is an eager \
+       sequence in input order, and is identical however many cores were available.",
+      args![
+        arg("fn", "|x: A, ix: int|: B")
+          .cb(&["Element of the sequence", "Its index in the sequence"])
+          .doc("Pure callable with signature `|x: T, ix: int|: y`"),
+        arg("sequence", "seq<A>").doc("Sequence to map over; consumed in full up front"),
+      ]
+    ),]),
   def("collect")
     .imp(imp!(collect_impl(ctx, def_ix, arg_refs, args, kwargs)))
     .sigs(sigs![sig(

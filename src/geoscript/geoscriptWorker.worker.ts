@@ -6,7 +6,9 @@ import {
   compute_convex_hull_mesh,
   getManifoldHelperDep,
   initManifoldWasm,
+  manifoldCommittedBytes,
   manifoldParFault,
+  setManifoldModule,
   setManifoldWasmURL,
 } from './manifold';
 import type {
@@ -20,8 +22,8 @@ import * as Geoscript from 'src/viz/wasmComp/geoscript_repl';
 import type { VertexAttrType } from 'src/viz/shaders/customShader.types';
 
 import { initGeodesics, setGeodesicsWasmURL } from './geodesics';
-import { initCGAL, setCGALWasmURL } from 'src/viz/wasm/cgal/cgal';
-import { initClipper2, setClipper2WasmURL } from 'src/viz/wasm/clipper2/clipper2';
+import { cgalCommittedBytes, initCGAL, setCGALWasmURL } from 'src/viz/wasm/cgal/cgal';
+import { clipper2CommittedBytes, initClipper2, setClipper2WasmURL } from 'src/viz/wasm/clipper2/clipper2';
 import { initUVUnwrap, setUVUnwrapWasmURL } from './uvUnwrap';
 import { initUVSolvers, setUVSolversWasmURL } from './uvSolvers';
 import { imageDataBeginRun, initImageData } from './imageData';
@@ -30,7 +32,10 @@ import { textToSvg } from './text_to_path';
 import { initMeshopt } from './meshopt';
 import type { GeoscriptWorkerWasmURLs } from 'src/viz/wasmComp/wasmAssetURLs';
 import { acquireCore, releaseCores, type CoreTokens } from './coreTokens';
-import { coreFreed, setKernelHost, setKernelTokens, type HelperCtl } from './kernelHost';
+import { coreFreed, setKernelHost, setKernelTokens, type HelperCtl, type HelperDep } from './kernelHost';
+import { noteMemory, type MemLedger } from './memLedger';
+import { PRELOADABLE_ASYNC_DEPS } from './asyncDepBits';
+import { failureMessage, serveParRegion, setParOwner, type ParRegion } from './parRegion';
 
 // Wasm asset URLs are passed in by the main thread via `init()` (not imported
 // with `?url` here) so Vite emits each wasm only into the main bundle's asset
@@ -94,13 +99,39 @@ export interface GeoscriptAsyncDeps {
   uv_solvers?: boolean;
   model_data?: boolean;
   image_data?: boolean;
+  manifold?: boolean;
 }
+
+let kernelDepsWatcher: ((deps: HelperDep[]) => void) | null = null;
+const announceKernelDeps = () => {
+  const manifold = getManifoldHelperDep();
+  if (manifold) kernelDepsWatcher?.([manifold]);
+};
+const loadManifold = (compiled?: WebAssembly.Module) => initManifoldWasm(compiled).then(announceKernelDeps);
+
+let ledger: { cells: MemLedger; slot: number } | null = null;
+/** The big memories only; the other deps' are small and rarely loaded. */
+const noteCommitted = async () => {
+  if (!ledger) {
+    return;
+  }
+  const own = (await wasm.promise).memory.buffer.byteLength;
+  noteMemory(
+    ledger.cells,
+    ledger.slot,
+    own + manifoldCommittedBytes() + cgalCommittedBytes() + clipper2CommittedBytes()
+  );
+};
+
+/** What the run in progress was told to preload or found it needed: what its peers preload. */
+let runDeps = new Set<string>();
 
 const initAsyncDeps = (
   deps: GeoscriptAsyncDeps,
   argsByKey: Partial<Record<keyof GeoscriptAsyncDeps, string[]>>
 ) => {
   const promises: Promise<void>[] = [];
+  if (deps.manifold) promises.push(loadManifold());
   if (deps.meshopt) promises.push(initMeshopt());
   if (deps.geodesics) {
     promises.push(initGeodesics());
@@ -523,6 +554,7 @@ const runAttempt = (
  *  re-run from scratch. `text_to_path` always takes this route since its args are runtime values. */
 const runJobWithRetries = async (ctxPtr: number, job: WorkerRunJob) => {
   imageDataBeginRun();
+  runDeps = new Set(job.asyncDeps);
   if (job.asyncDeps?.length) {
     await initAsyncDeps(depsOf(job.asyncDeps), {});
   }
@@ -537,6 +569,7 @@ const runJobWithRetries = async (ctxPtr: number, job: WorkerRunJob) => {
         releaseCores(cores.tokens, cores.owner, 1);
         coreFreed();
       }
+      void noteCommitted();
     }
     const dep = attempt.payload.error ? parseUninitializedDep(attempt.payload.error) : null;
     // A dep that's still missing after its init is one this worker can't provide; surface the error.
@@ -545,6 +578,7 @@ const runJobWithRetries = async (ctxPtr: number, job: WorkerRunJob) => {
       return attempt;
     }
     tried.add(dep.name);
+    runDeps.add(dep.name);
     await initAsyncDeps({ [dep.name]: true }, dep.args ? { [dep.name]: dep.args } : {});
   }
 };
@@ -560,7 +594,16 @@ export interface WorkerModules {
   manifold?: WebAssembly.Module;
 }
 
-const init = async (urls: GeoscriptWorkerWasmURLs, eagerDeps?: EagerDeps, modules?: WorkerModules) => {
+let wasmURLs: GeoscriptWorkerWasmURLs;
+
+/** `lazyManifold` leaves Manifold to load on first use, as any other dep; see `DEP_BIT_MANIFOLD`. */
+const init = async (
+  urls: GeoscriptWorkerWasmURLs,
+  eagerDeps?: EagerDeps,
+  modules?: WorkerModules,
+  lazyManifold = false
+) => {
+  wasmURLs = urls;
   geoscriptReplWasmURL = urls.geoscriptRepl;
   setManifoldWasmURL(urls.manifold);
   setCGALWasmURL(urls.cgal);
@@ -594,8 +637,9 @@ const init = async (urls: GeoscriptWorkerWasmURLs, eagerDeps?: EagerDeps, module
     eagerInits.push(initUVSolvers());
   }
 
+  setManifoldModule(modules?.manifold);
   const [_manifold, repl] = await Promise.all([
-    initManifoldWasm(modules?.manifold),
+    lazyManifold ? null : loadManifold(),
     initGeoscript(modules?.geoscript),
     ...eagerInits,
   ]);
@@ -616,14 +660,64 @@ if (self.name) {
 
 const methods = {
   /** A prespawned worker's in-flight init only knows the deps the page was served with. */
-  init: async (urls: GeoscriptWorkerWasmURLs, eagerDeps?: EagerDeps, modules?: WorkerModules) => {
-    initPromise ??= init(urls, eagerDeps, modules);
+  init: async (
+    urls: GeoscriptWorkerWasmURLs,
+    eagerDeps?: EagerDeps,
+    modules?: WorkerModules,
+    lazyManifold = false
+  ) => {
+    initPromise ??= init(urls, eagerDeps, modules, lazyManifold);
     const [ctxPtr] = await Promise.all([initPromise, eagerDeps && initAsyncDeps(eagerDeps, {})]);
     return ctxPtr;
   },
   setCoreTokens: (tokens: CoreTokens, owner: number) => {
     cores = { tokens, owner };
     setKernelTokens(tokens);
+  },
+  /** Lets this instance's `par_map` regions reach the peer pool; see `parPeers.ts`. */
+  setParPort: (port: MessagePort) =>
+    setParOwner({
+      port,
+      cores: () => cores,
+      describe: () => ({
+        init: [
+          wasmURLs,
+          undefined,
+          { geoscript: geoscriptModule!, manifold: getManifoldHelperDep()?.module },
+          true,
+        ],
+        deps: PRELOADABLE_ASYNC_DEPS.filter(dep => runDeps.has(dep)),
+      }),
+    }),
+  /** Runs items of another instance's `par_map` until none are left. */
+  serveRegion: async (ctxPtr: number, region: ParRegion) => {
+    await initAsyncDeps(depsOf(region.deps as (keyof GeoscriptAsyncDeps)[]), {});
+    const tried = new Set<string>();
+    const trapped = await serveParRegion(
+      region,
+      cores!,
+      head => Geoscript.geoscript_par_peer_open(ctxPtr, head),
+      async (item, ix) => {
+        for (;;) {
+          const result = Geoscript.geoscript_par_peer_item(ctxPtr, item, ix);
+          void noteCommitted();
+          const error = failureMessage(result);
+          const dep = error ? parseUninitializedDep(error) : null;
+          if (!dep || tried.has(dep.name)) {
+            return result;
+          }
+          tried.add(dep.name);
+          await initAsyncDeps({ [dep.name]: true }, dep.args ? { [dep.name]: dep.args } : {});
+        }
+      },
+      () => Geoscript.geoscript_repl_get_used_async_deps(ctxPtr)
+    );
+    coreFreed();
+    await noteCommitted();
+    return { trapped };
+  },
+  setMemLedger: (cells: MemLedger, slot: number) => {
+    ledger = { cells, slot };
   },
   /** What kernel helpers need to attach to this instance; null for a single-threaded build. */
   kernelMemory: async (ctl: HelperCtl, slot: number) => {
@@ -634,11 +728,11 @@ const methods = {
     setKernelHost(ctl, slot);
     return { module: geoscriptModule!, memory, deps: [] };
   },
-  /** The C++ modules whose parallel loops share this instance's helper slot. */
-  kernelDeps: async () => {
-    await initManifoldWasm();
-    const manifold = getManifoldHelperDep();
-    return manifold ? [manifold] : [];
+  /** Called with the C++ modules whose parallel loops share this instance's helper slot, once
+   *  they are loaded. */
+  watchKernelDeps: (watcher: (deps: HelperDep[]) => void) => {
+    kernelDepsWatcher = watcher;
+    announceKernelDeps();
   },
   /** Arms a kernel-helper fault for the failure-path tests; see `geoscript_par_fault`. */
   parFault: async (mode: number, inManifold = false) => {
@@ -774,7 +868,8 @@ const methods = {
    * are loaded together at worker init, so this is safe to call any time after `init()`
    * resolves — independent of any geoscript context.
    */
-  computeConvexHull: (verts: Float32Array): { verts: Float32Array; indices: Uint32Array } => {
+  computeConvexHull: async (verts: Float32Array): Promise<{ verts: Float32Array; indices: Uint32Array }> => {
+    await initManifoldWasm();
     const out = compute_convex_hull_mesh(verts);
     return Comlink.transfer(out, [out.verts.buffer, out.indices.buffer]);
   },

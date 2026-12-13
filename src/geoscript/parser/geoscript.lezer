@@ -107,6 +107,7 @@ BinaryExpr {
   Expr !bitAnd "&" Expr |
   Expr !bitOr Pipe Expr |
   Expr !bitOr "->" Expr |
+  Expr !bitOr "->>" Expr |
   Expr !compare CompareOp Expr |
   Expr !and LogicalAndOp Expr |
   Expr !or LogicalOrOp Expr |
@@ -195,7 +196,7 @@ MapEntry { MapKV | MapSplat }
   "[" "]" "{" "}" "(" ")"
   ":" ","
   "=" ".." "..="
-  "&" "!" "->" ";"
+  "&" "!" "->" "->>" ";"
 }
 
 @external propSource geoscriptHighlighting from "./highlight"

@@ -478,6 +478,7 @@ pub fn convex_hull_from_verts(verts: &[Vec3]) -> Result<MeshHandle, ErrorStack> 
 
   let verts = unsafe { std::slice::from_raw_parts(verts.as_ptr() as *const f32, verts.len() * 3) };
 
+  crate::mesh_ops::mesh_boolean::require_manifold()?;
   let encoded_output = crate::mesh_ops::mesh_boolean::take_manifold_output(convex_hull(verts));
   let out = crate::mesh_ops::mesh_boolean::decode_manifold_output(&encoded_output);
   let out_mesh = crate::mesh_ops::mesh_boolean::manifold_output_to_mesh(&out, &[], false);

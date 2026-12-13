@@ -527,7 +527,7 @@ fn rename_pattern(p: &mut DestructurePattern, from: Sym, to: Sym) {
       }
     }
     DestructurePattern::Array(ps) => ps.iter_mut().for_each(|p| rename_pattern(p, from, to)),
-    DestructurePattern::Map(m) => m.values_mut().for_each(|p| rename_pattern(p, from, to)),
+    DestructurePattern::Map(m) => m.iter_mut().for_each(|(_, p)| rename_pattern(p, from, to)),
   }
 }
 

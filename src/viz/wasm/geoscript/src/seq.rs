@@ -51,6 +51,15 @@ impl IntoIterator for IntRange {
 }
 
 impl Sequence for IntRange {
+  fn encode(&self, e: &mut crate::transfer::Enc) -> crate::transfer::Res {
+    e.w.pod(1u8);
+    e.w.pod(self.start);
+    e.opt(self.end, |e, end| {
+      e.w.pod(end);
+      Ok(())
+    })
+  }
+
   fn consumption_deps(&self) -> Option<Vec<Value>> {
     Some(Vec::new())
   }
@@ -71,6 +80,10 @@ pub(crate) struct MapSeq {
 }
 
 impl Sequence for MapSeq {
+  fn encode(&self, _: &mut crate::transfer::Enc) -> crate::transfer::Res {
+    crate::transfer::lazy_seq()
+  }
+
   fn consumption_deps(&self) -> Option<Vec<Value>> {
     Some(vec![
       Value::Callable(Rc::clone(&self.cb)),
@@ -106,6 +119,10 @@ pub(crate) struct FilterSeq {
 }
 
 impl Sequence for FilterSeq {
+  fn encode(&self, _: &mut crate::transfer::Enc) -> crate::transfer::Res {
+    crate::transfer::lazy_seq()
+  }
+
   fn consumption_deps(&self) -> Option<Vec<Value>> {
     Some(vec![
       Value::Callable(Rc::clone(&self.cb)),
@@ -182,6 +199,10 @@ impl<'a> Iterator for ScanIter<'a> {
 }
 
 impl Sequence for ScanSeq {
+  fn encode(&self, _: &mut crate::transfer::Enc) -> crate::transfer::Res {
+    crate::transfer::lazy_seq()
+  }
+
   fn consumption_deps(&self) -> Option<Vec<Value>> {
     Some(vec![
       Value::Callable(Rc::clone(&self.cb)),
@@ -238,6 +259,10 @@ impl<'a> Iterator for FlattenIter<'a> {
 }
 
 impl Sequence for FlattenSeq {
+  fn encode(&self, _: &mut crate::transfer::Enc) -> crate::transfer::Res {
+    crate::transfer::lazy_seq()
+  }
+
   fn consumption_deps(&self) -> Option<Vec<Value>> {
     Some(vec![Value::Sequence(Rc::clone(&self.inner))])
   }
@@ -393,6 +418,11 @@ impl EagerSeq {
 }
 
 impl Sequence for EagerSeq {
+  fn encode(&self, e: &mut crate::transfer::Enc) -> crate::transfer::Res {
+    e.w.pod(0u8);
+    e.list(self.inner.iter(), crate::transfer::Enc::value)
+  }
+
   fn consumption_deps(&self) -> Option<Vec<Value>> {
     Some(Vec::new())
   }
@@ -501,6 +531,10 @@ impl<'a> Iterator for PointDistributeIter<'a> {
 }
 
 impl Sequence for PointDistributeSeq {
+  fn encode(&self, _: &mut crate::transfer::Enc) -> crate::transfer::Res {
+    crate::transfer::lazy_seq()
+  }
+
   fn consumption_deps(&self) -> Option<Vec<Value>> {
     // sampling uses a self-seeded sampler, not ctx rng
     Some(
@@ -548,6 +582,10 @@ impl<T: Iterator<Item = Result<Value, ErrorStack>> + Clone> Debug for IteratorSe
 }
 
 impl<T: Iterator<Item = Result<Value, ErrorStack>> + Clone + 'static> Sequence for IteratorSeq<T> {
+  fn encode(&self, _: &mut crate::transfer::Enc) -> crate::transfer::Res {
+    crate::transfer::lazy_seq()
+  }
+
   // only builtins construct these, over plain data
   fn consumption_deps(&self) -> Option<Vec<Value>> {
     Some(Vec::new())
@@ -611,6 +649,10 @@ impl<const WORLD_SPACE: bool> Iterator for MeshVertsIter<WORLD_SPACE> {
 }
 
 impl<const WORLD_SPACE: bool> Sequence for MeshVertsSeq<WORLD_SPACE> {
+  fn encode(&self, _: &mut crate::transfer::Enc) -> crate::transfer::Res {
+    crate::transfer::lazy_seq()
+  }
+
   fn consumption_deps(&self) -> Option<Vec<Value>> {
     Some(Vec::new())
   }
@@ -675,6 +717,10 @@ impl<const MODE: MapIterMode> Iterator for MapIter<MODE> {
 }
 
 impl<const MODE: MapIterMode> Sequence for MapIterSeq<MODE> {
+  fn encode(&self, _: &mut crate::transfer::Enc) -> crate::transfer::Res {
+    crate::transfer::lazy_seq()
+  }
+
   fn consumption_deps(&self) -> Option<Vec<Value>> {
     Some(Vec::new())
   }
@@ -693,6 +739,10 @@ pub(crate) struct TakeSeq {
 }
 
 impl Sequence for TakeSeq {
+  fn encode(&self, _: &mut crate::transfer::Enc) -> crate::transfer::Res {
+    crate::transfer::lazy_seq()
+  }
+
   fn consumption_deps(&self) -> Option<Vec<Value>> {
     Some(vec![Value::Sequence(Rc::clone(&self.inner))])
   }
@@ -727,6 +777,10 @@ pub(crate) struct SkipSeq {
 }
 
 impl Sequence for SkipSeq {
+  fn encode(&self, _: &mut crate::transfer::Enc) -> crate::transfer::Res {
+    crate::transfer::lazy_seq()
+  }
+
   fn consumption_deps(&self) -> Option<Vec<Value>> {
     Some(vec![Value::Sequence(Rc::clone(&self.inner))])
   }
@@ -796,6 +850,10 @@ impl Iterator for TakeWhileIter<'_> {
 }
 
 impl Sequence for TakeWhileSeq {
+  fn encode(&self, _: &mut crate::transfer::Enc) -> crate::transfer::Res {
+    crate::transfer::lazy_seq()
+  }
+
   fn consumption_deps(&self) -> Option<Vec<Value>> {
     Some(vec![
       Value::Callable(Rc::clone(&self.cb)),
@@ -877,6 +935,10 @@ impl Iterator for SkipWhileIter<'_> {
 }
 
 impl Sequence for SkipWhileSeq {
+  fn encode(&self, _: &mut crate::transfer::Enc) -> crate::transfer::Res {
+    crate::transfer::lazy_seq()
+  }
+
   fn consumption_deps(&self) -> Option<Vec<Value>> {
     Some(vec![
       Value::Callable(Rc::clone(&self.cb)),
@@ -1040,6 +1102,10 @@ impl<'a> Iterator for ChainIter<'a> {
 }
 
 impl Sequence for ChainSeq {
+  fn encode(&self, _: &mut crate::transfer::Enc) -> crate::transfer::Res {
+    crate::transfer::lazy_seq()
+  }
+
   fn consumption_deps(&self) -> Option<Vec<Value>> {
     Some(
       self
@@ -1068,6 +1134,10 @@ pub(crate) struct ApplyTransformsSeq {
 }
 
 impl Sequence for ApplyTransformsSeq {
+  fn encode(&self, _: &mut crate::transfer::Enc) -> crate::transfer::Res {
+    crate::transfer::lazy_seq()
+  }
+
   fn consumption_deps(&self) -> Option<Vec<Value>> {
     Some(vec![Value::Sequence(Rc::clone(&self.inner))])
   }

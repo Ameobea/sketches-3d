@@ -10,6 +10,8 @@ import {
   releaseHelperSlot,
   takeHelperSlot,
 } from './kernelHelpers';
+import { closeParPort, openParPort } from './parPeers';
+import { getMemLedger, noteMemory } from './memLedger';
 
 export class WorkerManager {
   private rawWorker: Worker | null = null;
@@ -18,8 +20,10 @@ export class WorkerManager {
   private pendingRelease: ReturnType<typeof setTimeout> | null = null;
   private coreOwner = 0;
   private helperSlot = -1;
+  private parPort: MessagePort | null = null;
 
-  constructor() {
+  /** A `peer` only runs items of other workers' `par_map` regions, so it gets no pool of its own. */
+  constructor(private peer = false) {
     this.createWorker();
   }
 
@@ -30,24 +34,40 @@ export class WorkerManager {
     this.coreOwner = nextCoreOwner();
     void this.wrappedWorker.setCoreTokens(getCoreTokens(), this.coreOwner);
     const slot = (this.helperSlot = takeHelperSlot());
+    void this.wrappedWorker.setMemLedger(getMemLedger(), slot);
+    if (!this.peer) {
+      const [mine, theirs] = openParPort();
+      this.parPort = mine;
+      void this.wrappedWorker.setParPort(Comlink.transfer(theirs, [theirs]));
+    }
     const worker = this.wrappedWorker;
     void worker.kernelMemory(getHelperCtl(), slot).then(async shared => {
       if (!shared || this.helperSlot !== slot) {
         return;
       }
       attachHelpers(slot, shared);
-      const deps = await worker.kernelDeps();
-      if (this.helperSlot === slot) {
-        attachHelperDeps(slot, deps);
-      }
+      void worker.watchKernelDeps(
+        Comlink.proxy(deps => {
+          if (this.helperSlot === slot) {
+            attachHelperDeps(slot, deps);
+          }
+        })
+      );
     });
   }
 
   /** A worker killed mid-run can't give its core tokens back itself. */
   private killWorker(): void {
     this.rawWorker!.terminate();
+    closeParPort(this.parPort);
+    noteMemory(getMemLedger(), this.helperSlot, 0);
     releaseHelperSlot(this.helperSlot, this.coreOwner);
     this.helperSlot = -1;
+  }
+
+  /** This worker's cell in the memory ledger. */
+  public get slot(): number {
+    return this.helperSlot;
   }
 
   public getWorker(): Comlink.Remote<GeoscriptWorkerMethods> {

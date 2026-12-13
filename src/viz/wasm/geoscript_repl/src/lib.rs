@@ -75,6 +75,7 @@ pub struct OutputMesh {
 
 pub struct GeoscriptReplCtx {
   pub geo_ctx: EvalCtx,
+  par_peer: Option<Rc<geoscript::Callable>>,
   pub last_program: Result<Program, ErrorStack>,
   pub last_result: Result<(), ErrorStack>,
   pub output_meshes: Vec<OutputMesh>,
@@ -99,6 +100,7 @@ impl Default for GeoscriptReplCtx {
   fn default() -> Self {
     Self {
       geo_ctx: EvalCtx::default().set_log_fn(log),
+      par_peer: None,
       last_program: Err(ErrorStack::new("No program parsed yet")),
       last_result: Ok(()),
       output_meshes: Vec::new(),
@@ -343,13 +345,12 @@ pub fn geoscript_repl_get_async_dependencies(ctx: *mut GeoscriptReplCtx) -> Stri
   let mut deps = GeoscriptAsyncDependencies::default();
   let check_dep = |name: Sym, deps: &mut GeoscriptAsyncDependencies| {
     ctx.geo_ctx.with_resolved_sym(name, |name| {
-      if name == "simplify" {
-        deps.meshopt = true;
-      } else if name == "trace_geodesic_path" {
-        deps.geodesics = true;
-      } else if name == "offset_path" {
-        deps.clipper2 = true;
-      } else if name == "compute_uvs" {
+      let certain = geoscript::certain_dep_bits(name);
+      deps.meshopt |= certain & geoscript::DEP_BIT_MESHOPT != 0;
+      deps.geodesics |= certain & geoscript::DEP_BIT_GEODESICS != 0;
+      deps.clipper2 |= certain & geoscript::DEP_BIT_CLIPPER2 != 0;
+      deps.cgal |= certain & geoscript::DEP_BIT_CGAL != 0;
+      if name == "compute_uvs" {
         // `type` decides BFF vs the tube/strip solver module; preload both.
         deps.uv_unwrap = true;
         deps.uv_solvers = true;
@@ -359,19 +360,6 @@ pub fn geoscript_repl_get_async_dependencies(ctx: *mut GeoscriptReplCtx) -> Stri
         || name == "bunny"
       {
         deps.model_data = true;
-      } else if name == "alpha_wrap"
-        || name == "alpha_wrap_3d"
-        || name == "alpha_wrap_2d"
-        || name == "smooth"
-        || name == "remesh_planar_patches"
-        || name == "isotropic_remesh"
-        || name == "remesh"
-        || name == "remesh_isotropic"
-        || name == "delaunay_remesh"
-        || name == "self_union"
-        || name == "remesh_delaunay"
-      {
-        deps.cgal = true;
       }
     })
   };
@@ -483,6 +471,26 @@ pub fn geoscript_repl_get_last_value_json(ctx: *mut GeoscriptReplCtx, sample_cou
 }
 
 /// Drain the `print()` output captured during the last eval.
+/// Readies this instance to run items of another instance's `par_map`.
+#[wasm_bindgen]
+pub fn geoscript_par_peer_open(ctx: *mut GeoscriptReplCtx, head: &[u8]) {
+  let ctx = unsafe { &mut *ctx };
+  #[cfg(target_arch = "wasm32")]
+  geoscript::reset_async_dep_bits();
+  // nothing a peer memoizes can be found again: which peer gets an item is arbitrary
+  ctx.geo_ctx.clear_cross_run_caches();
+  ctx.par_peer = Some(geoscript::builtins::par_map::peer_open(
+    &mut ctx.geo_ctx,
+    head,
+  ));
+}
+
+#[wasm_bindgen]
+pub fn geoscript_par_peer_item(ctx: *mut GeoscriptReplCtx, item: &[u8], ix: usize) -> Vec<u8> {
+  let ctx = unsafe { &*ctx };
+  geoscript::builtins::par_map::peer_item(&ctx.geo_ctx, ctx.par_peer.as_ref().unwrap(), item, ix)
+}
+
 #[wasm_bindgen]
 pub fn geoscript_repl_take_prints(ctx: *mut GeoscriptReplCtx) -> Vec<String> {
   let ctx = unsafe { &mut *ctx };

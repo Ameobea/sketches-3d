@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 use std::f32::consts::PI;
 
+use mesh::transfer::{Reader, Writer};
 use nalgebra::{Matrix3, Vector3};
 
 use crate::dmath;
@@ -37,6 +38,18 @@ impl ArcLengthTable {
 
   pub(crate) fn total(&self) -> f32 {
     self.total
+  }
+
+  fn encode(&self, w: &mut Writer) {
+    w.slice(&self.cumulative);
+    w.pod(self.total);
+  }
+
+  fn decode(r: &mut Reader) -> Self {
+    Self {
+      cumulative: r.vec(),
+      total: r.pod(),
+    }
   }
 
   pub(crate) fn param_for_length(&self, length: f32) -> f32 {
@@ -117,6 +130,101 @@ pub(crate) fn apply_transform_to_point(m: &Matrix3<f32>, p: Vec2) -> Vec2 {
 }
 
 impl PathSegment {
+  pub(crate) fn encode(&self, w: &mut Writer) {
+    match self {
+      PathSegment::Line { start, end, length } => {
+        w.pod(0u8);
+        w.pod([*start, *end]);
+        w.pod(*length);
+      }
+      PathSegment::Quadratic {
+        start,
+        ctrl,
+        end,
+        table,
+      } => {
+        w.pod(1u8);
+        w.pod([*start, *ctrl, *end]);
+        table.encode(w);
+      }
+      PathSegment::Cubic {
+        start,
+        ctrl1,
+        ctrl2,
+        end,
+        table,
+      } => {
+        w.pod(2u8);
+        w.pod([*start, *ctrl1, *ctrl2, *end]);
+        table.encode(w);
+      }
+      PathSegment::Arc {
+        end,
+        center,
+        rx,
+        ry,
+        cos_phi,
+        sin_phi,
+        theta_start,
+        theta_delta,
+        table,
+      } => {
+        w.pod(3u8);
+        w.pod([*end, *center]);
+        w.pod([*rx, *ry, *cos_phi, *sin_phi, *theta_start, *theta_delta]);
+        table.encode(w);
+      }
+    }
+  }
+
+  pub(crate) fn decode(r: &mut Reader) -> Self {
+    match r.pod::<u8>() {
+      0 => {
+        let [start, end] = r.pod();
+        PathSegment::Line {
+          start,
+          end,
+          length: r.pod(),
+        }
+      }
+      1 => {
+        let [start, ctrl, end] = r.pod();
+        PathSegment::Quadratic {
+          start,
+          ctrl,
+          end,
+          table: ArcLengthTable::decode(r),
+        }
+      }
+      2 => {
+        let [start, ctrl1, ctrl2, end] = r.pod();
+        PathSegment::Cubic {
+          start,
+          ctrl1,
+          ctrl2,
+          end,
+          table: ArcLengthTable::decode(r),
+        }
+      }
+      3 => {
+        let [end, center] = r.pod();
+        let [rx, ry, cos_phi, sin_phi, theta_start, theta_delta] = r.pod();
+        PathSegment::Arc {
+          end,
+          center,
+          rx,
+          ry,
+          cos_phi,
+          sin_phi,
+          theta_start,
+          theta_delta,
+          table: ArcLengthTable::decode(r),
+        }
+      }
+      tag => crate::transfer::bad(tag),
+    }
+  }
+
   pub(crate) fn length(&self) -> f32 {
     match self {
       PathSegment::Line { length, .. } => *length,

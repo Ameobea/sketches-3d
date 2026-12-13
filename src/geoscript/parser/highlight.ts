@@ -33,6 +33,7 @@ export const geoscriptHighlighting = styleTags({
   '"!"': t.logicOperator,
   Pipe: t.controlOperator,
   '"->"': t.controlOperator,
+  '"->>"': t.controlOperator,
   NullishOp: t.logicOperator,
   '"&"': t.bitwiseOperator,
   '"|"': t.bitwiseOperator,
