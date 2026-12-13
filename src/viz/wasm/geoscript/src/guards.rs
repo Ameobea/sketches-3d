@@ -27,7 +27,6 @@ use crate::{
 pub(crate) const MAX_GUARDS: usize = 16;
 
 /// Which construct a guard was lifted from, so a region split can pin it to one branch.
-/// `Opaque` constructs (else-if chains, conditions with `==`) can't be pinned.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum SiteKind {
   Abs,
@@ -42,7 +41,6 @@ pub(crate) enum SiteKind {
   Ceil,
   Fract,
   Round,
-  Opaque,
 }
 
 impl SiteKind {
@@ -64,8 +62,8 @@ pub(crate) struct GuardSite {
 pub(crate) enum Pin {
   Arg(usize),
   NegArg(usize),
-  Then,
-  Else,
+  /// The arm a conditional takes: 0 = `then`, then the else-ifs in order, then `else`.
+  Arm(usize),
   Const(f32),
   /// `arg − k`
   ArgMinus(f32),
@@ -157,6 +155,11 @@ struct GuardCtx<'a> {
   stmt: usize,
   ord: usize,
   opaque_calls: bool,
+  /// User closures called through a literal target.
+  callees: Vec<Rc<crate::Callable>>,
+  /// Per conditional with an `else`: (ord, statement, the conditional with its arms replaced by
+  /// their index).
+  arms: Vec<(usize, usize, Expr)>,
 }
 
 impl GuardCtx<'_> {
@@ -243,8 +246,7 @@ impl GuardCtx<'_> {
 
   /// Guards hiding in a boolean condition: a comparison contributes `lhs − rhs`, a compound of
   /// comparisons one [`switch_fn`]; anything else falls back to one guard per comparison.
-  fn collect_cond_guards(&mut self, cond: &Expr, ord: usize, pinnable: bool) {
-    let pin = |k| if pinnable { k } else { SiteKind::Opaque };
+  fn collect_cond_guards(&mut self, cond: &Expr, ord: usize) {
     if let Expr::BinOp {
       op: op @ (BinOp::Gt | BinOp::Gte | BinOp::Lt | BinOp::Lte),
       lhs,
@@ -256,21 +258,21 @@ impl GuardCtx<'_> {
       return self.push_guard(
         sub((**lhs).clone(), (**rhs).clone(), *loc),
         ord,
-        pin(SiteKind::Cmp(*op)),
+        SiteKind::Cmp(*op),
       );
     }
     if let Some(g) = switch_fn(self.ctx, cond) {
-      return self.push_guard(g, ord, pin(SiteKind::Cond));
+      return self.push_guard(g, ord, SiteKind::Cond);
     }
     match cond {
       Expr::BinOp { op, lhs, rhs, .. } => match op {
         BinOp::And | BinOp::Or => {
-          self.collect_cond_guards(lhs, ord, false);
-          self.collect_cond_guards(rhs, ord, false);
+          self.collect_cond_guards(lhs, ord);
+          self.collect_cond_guards(rhs, ord);
         }
         _ => (),
       },
-      Expr::PrefixOp { expr, .. } => self.collect_cond_guards(expr, ord, false),
+      Expr::PrefixOp { expr, .. } => self.collect_cond_guards(expr, ord),
       _ => (),
     }
   }
@@ -355,8 +357,11 @@ impl GuardCtx<'_> {
         !matches!(&**c, crate::Callable::Builtin { .. }) || effectful(c)
       }
       FunctionCallTarget::Name(sym) => {
-        if self.bindable.contains(sym) || self.captures.get(*sym).is_some() {
+        if self.bindable.contains(sym) {
           return true;
+        }
+        if let Some(v) = self.captures.get(*sym) {
+          return !matches!(v, Value::Callable(_));
         }
         self.ctx.with_resolved_sym(*sym, |s| {
           let name = FUNCTION_ALIASES.get(s).copied().unwrap_or(s);
@@ -380,7 +385,12 @@ impl GuardCtx<'_> {
 
   fn visit_call(&mut self, call: &FunctionCall, args: &[Expr], loc: SourceLoc) {
     let ord = self.next_ord();
-    self.opaque_calls |= self.opaque_call(&call.target);
+    match &call.target {
+      FunctionCallTarget::Literal(c) if matches!(**c, crate::Callable::Closure(_)) => {
+        self.callees.push(Rc::clone(c))
+      }
+      target => self.opaque_calls |= self.opaque_call(target),
+    }
     for a in call.args.iter().chain(call.kwargs.values()) {
       self.visit_expr(a);
     }
@@ -431,11 +441,26 @@ impl GuardCtx<'_> {
         ..
       } => {
         let ord = self.next_ord();
-        self.collect_cond_guards(cond, ord, else_if_exprs.is_empty() && else_expr.is_some());
+        if else_expr.is_some() {
+          let arm = |i: usize| Box::new(lit(i as f32, SourceLoc::default()));
+          let selector = Expr::Conditional {
+            cond: cond.clone(),
+            then: arm(0),
+            else_if_exprs: (else_if_exprs.iter().enumerate())
+              .map(|(i, (c, _))| (c.clone(), *arm(i + 1)))
+              .collect(),
+            else_expr: Some(arm(else_if_exprs.len() + 1)),
+            loc: SourceLoc::default(),
+          };
+          if self.liftable(&selector) {
+            self.arms.push((ord, self.stmt, selector));
+          }
+        }
+        self.collect_cond_guards(cond, ord);
         self.visit_expr(cond);
         self.visit_expr(then);
         for (c, e) in else_if_exprs {
-          self.collect_cond_guards(c, ord, false);
+          self.collect_cond_guards(c, ord);
           self.visit_expr(c);
           self.visit_expr(e);
         }
@@ -509,6 +534,9 @@ pub(crate) struct Guards {
   /// Same array with each step lattice's argument in place of its guard; `None` without lattices
   /// (or if it fails to build, which leaves the guards themselves unaffected).
   pub raw: Option<Closure>,
+  /// Returns the arm taken by each conditional in `arm_ords`.
+  pub arms: Option<Closure>,
+  pub arm_ords: Vec<usize>,
 }
 
 fn scan<'a>(ctx: &'a EvalCtx, input: &Closure) -> GuardCtx<'a> {
@@ -522,6 +550,8 @@ fn scan<'a>(ctx: &'a EvalCtx, input: &Closure) -> GuardCtx<'a> {
     stmt: 0,
     ord: 0,
     opaque_calls: false,
+    callees: Vec::new(),
+    arms: Vec::new(),
   };
   for param in input.params.iter() {
     param.ident.visit_idents(&mut |sym| {
@@ -535,13 +565,23 @@ fn scan<'a>(ctx: &'a EvalCtx, input: &Closure) -> GuardCtx<'a> {
   gcx
 }
 
-/// Whether evaluating `input` could reach anything but pure builtins.
+/// Whether evaluating `input` could reach anything but pure builtins, directly or through the
+/// closures it calls or captures.
 pub(crate) fn has_opaque_calls(ctx: &EvalCtx, input: &Closure) -> bool {
-  scan(ctx, input).opaque_calls
-    || input
-      .captures
-      .iter()
-      .any(|v| matches!(v, Value::Callable(_)))
+  fn opaque(ctx: &EvalCtx, input: &Closure, depth: usize) -> bool {
+    let gcx = scan(ctx, input);
+    let captured = input.captures.iter().filter_map(|v| match v {
+      Value::Callable(c) => Some(c),
+      _ => None,
+    });
+    gcx.opaque_calls
+      || gcx.callees.iter().chain(captured).any(|c| match &**c {
+        crate::Callable::Closure(c) => depth == 0 || opaque(ctx, c, depth - 1),
+        c @ crate::Callable::Builtin { .. } => c.is_side_effectful() || c.is_rng_dependent(),
+        _ => true,
+      })
+  }
+  opaque(ctx, input, 4)
 }
 
 pub(crate) fn extract_guard_sites(ctx: &EvalCtx, input: &Closure) -> Option<Guards> {
@@ -556,10 +596,20 @@ pub(crate) fn extract_guard_sites(ctx: &EvalCtx, input: &Closure) -> Option<Guar
     .any(|s| s.kind.is_step())
     .then(|| returning(ctx, input, gcx.raw, &stmt_of))
     .flatten();
+  let arm_ords = gcx.arms.iter().map(|a| a.0).collect();
+  let arm_stmts: Vec<usize> = gcx.arms.iter().map(|a| a.1).collect();
+  let arms = (!arm_stmts.is_empty())
+    .then(|| {
+      let exprs = gcx.arms.into_iter().map(|a| a.2).collect();
+      returning(ctx, input, exprs, &arm_stmts)
+    })
+    .flatten();
   Some(Guards {
     closure: returning(ctx, input, gcx.guards, &stmt_of)?,
     sites: gcx.sites,
     raw,
+    arms,
+    arm_ords,
   })
 }
 
@@ -762,8 +812,10 @@ fn pin_expr(e: &mut Expr, ord: &mut usize, pins: &FxHashMap<usize, Pin>) {
         pin_expr(x, ord, pins);
       }
       match pins.get(&o) {
-        Some(Pin::Then) => Some((**then).clone()),
-        Some(Pin::Else) => else_expr.as_deref().cloned(),
+        Some(Pin::Arm(0)) => Some((**then).clone()),
+        Some(Pin::Arm(i)) => {
+          (else_if_exprs.get(i - 1).map(|a| a.1.clone())).or_else(|| else_expr.as_deref().cloned())
+        }
         _ => None,
       }
     }

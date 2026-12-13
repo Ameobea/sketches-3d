@@ -10259,6 +10259,44 @@ mesh = embed_path({SQUARE}, embed=|uv| uv.x0y + v3(0, -0.2 * abs(uv.x), 0),
     }
   }
 
+  // Else-if chains and conditions with no single switching function (one holding `==`) pin to the
+  // arm they take inside a region; pure helper closures are left as they are.
+  #[test]
+  fn embed_path_region_split_chains_and_helpers() {
+    for (pre, t, levels) in [
+      (
+        "",
+        "|pos, uv| if uv.x < 0.6 { 0.3 } else if uv.x < 1.3 { 0.6 } else { 0.45 }",
+        &[0., 0.3, 0.45, 0.6][..],
+      ),
+      (
+        "",
+        "|pos, uv| if uv.x > 1 || uv.y == 0.1 { 0.6 } else { 0.3 }",
+        &[0., 0.3, 0.6],
+      ),
+      (
+        "edge = |y| 1 + 0.1 * sin(y * 5)\nhigh = |x| 0.6 + 0 * x\n",
+        "|pos, uv| if uv.x > edge(uv.y) { high(uv.x) } else { 0.3 }",
+        &[0., 0.3, 0.6],
+      ),
+    ] {
+      super::embed_regions::LAST_SKIP.with(|c| c.set(None));
+      let m = eval_mesh(
+        &format!(
+          "{pre}mesh = embed_path(path=[vec2(0, 0), vec2(2, 0), vec2(2, 0.5), vec2(0, 0.5)], \
+           embed=|p| v3(p.x, 0, p.y), thickness={t}, tolerance=0.02)"
+        ),
+        true,
+      );
+      let skip = super::embed_regions::LAST_SKIP.with(|c| c.get());
+      assert!(skip.is_none(), "{t}: skipped because {skip:?}");
+      m.check_is_manifold::<true>().expect("watertight");
+      assert!(consistent_winding(&m));
+      assert!(m.vertices.len() < 400, "{t}: {} verts", m.vertices.len());
+      assert_levels(&m, levels);
+    }
+  }
+
   // `&&` folds into one switching function, traced as one L-shaped curve and pinned by its sign;
   // a guard over a name rebound later reads the value its construct saw.
   #[test]
@@ -10312,10 +10350,6 @@ mesh = embed_path({SQUARE}, embed=|uv| uv.x0y + v3(0, -0.2 * abs(uv.x), 0),
         "a step lattice has too many lines",
       ),
       (
-        "|pos, uv| if uv.x > 1 || uv.y == 0.1 { 0.38 } else { 0.3 }",
-        "can't be pinned",
-      ),
-      (
         "|pos, uv| if uv.x > 1 { 0.38 } else { 0.3 + randf() * 0.001 }",
         "random",
       ),
@@ -10343,15 +10377,15 @@ mesh = embed_path({SQUARE}, embed=|uv| uv.x0y + v3(0, -0.2 * abs(uv.x), 0),
   fn embed_path_region_split_skip_reason_is_reported() {
     let ctx = parse_and_eval_program(
       "mesh = embed_path(path=[vec2(0, 0), vec2(2, 0), vec2(2, 0.25), vec2(0, 0.25)], embed=|p| \
-       v3(p.x, 0, p.y), thickness=|pos, uv| if uv.x + uv.y > 2.2 || uv.y == 0.1 { 0.6 } else { \
-       0.3 }, tolerance=0.05)",
+       v3(p.x, 0, p.y), thickness=|pos, uv| if uv.x + uv.y > 2.2 { 0.6 } else { 0.3 + randf() * \
+       0.001 }, tolerance=0.05)",
     )
     .unwrap();
     assert!(
       ctx.prints.borrow().iter().any(|msg| msg
         .contains("refinement stopped before reaching tolerance")
         && msg.contains("; region split skipped: ")
-        && msg.contains("can't be pinned")),
+        && msg.contains("random function")),
       "prints: {:?}",
       ctx.prints.borrow()
     );

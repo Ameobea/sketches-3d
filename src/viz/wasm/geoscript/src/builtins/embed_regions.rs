@@ -11,7 +11,6 @@ use fxhash::{FxHashMap, FxHashSet};
 use mesh::linked_mesh::Vec3;
 
 use crate::{
-  ast::BinOp,
   contour::{bisect, inside, trace_contours, Contour, Field},
   guards::{extract_guard_sites, has_opaque_calls, specialise, GuardSite, Guards, Pin, SiteKind},
   mesh_ops::{
@@ -37,11 +36,13 @@ thread_local! {
   pub(crate) static LAST_SKIP: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
-/// `raw` holds each step lattice's argument (see [`Guards::raw`]).
+/// `raw` holds each step lattice's argument (see [`Guards::raw`]); `arms` the arm each conditional
+/// takes, by `ord`.
 fn pins_for(
   sites: &[GuardSite],
   g: &[f32],
   raw: Option<&[f32]>,
+  arms: &[(usize, f32)],
   kept: &FxHashSet<usize>,
 ) -> Option<FxHashMap<usize, Pin>> {
   let mut pins = FxHashMap::default();
@@ -75,30 +76,58 @@ fn pins_for(
           2
         })
       }
-      SiteKind::Cmp(op) => {
-        let holds = match op {
-          BinOp::Lt => g[k] < 0.,
-          BinOp::Lte => g[k] <= 0.,
-          BinOp::Gt => g[k] > 0.,
-          _ => g[k] >= 0.,
-        };
-        if holds {
-          Pin::Then
-        } else {
-          Pin::Else
-        }
-      }
-      SiteKind::Cond if g[k] > 0. => Pin::Then,
-      SiteKind::Cond => Pin::Else,
+      SiteKind::Cmp(_) | SiteKind::Cond => Pin::Arm(arms.iter().find(|a| a.0 == s.ord)?.1 as usize),
       SiteKind::Floor => Pin::Const(raw?[k].floor()),
       SiteKind::Ceil => Pin::Const(raw?[k].ceil()),
       SiteKind::Round => Pin::Const(raw?[k].round()),
       SiteKind::Fract => Pin::ArgMinus(raw?[k].trunc()),
-      SiteKind::Opaque => return None,
     };
     pins.insert(s.ord, pin);
   }
   Some(pins)
+}
+
+/// A region's border segments, hashed on a grid so a sample can tell whether it is within `reach`
+/// of one.
+struct Band {
+  segs: Vec<[Vec2; 2]>,
+  cells: FxHashMap<[i32; 2], Vec<u32>>,
+  cell: f32,
+  reach: f32,
+}
+
+impl Band {
+  fn new(loops: &[Vec<Vec2>], reach: f32, cell: f32) -> Self {
+    let segs: Vec<[Vec2; 2]> = (loops.iter())
+      .flat_map(|l| (0..l.len()).map(move |k| [l[k], l[(k + 1) % l.len()]]))
+      .collect();
+    let mut cells: FxHashMap<[i32; 2], Vec<u32>> = FxHashMap::default();
+    let ix = |v: f32| (v / cell).floor() as i32;
+    for (i, [a, b]) in segs.iter().enumerate() {
+      let (lo, hi) = (a.inf(b).add_scalar(-reach), a.sup(b).add_scalar(reach));
+      for x in ix(lo.x)..=ix(hi.x) {
+        for y in ix(lo.y)..=ix(hi.y) {
+          cells.entry([x, y]).or_default().push(i as u32);
+        }
+      }
+    }
+    Band {
+      segs,
+      cells,
+      cell,
+      reach,
+    }
+  }
+
+  fn near(&self, p: Vec2) -> bool {
+    let key = [p.x, p.y].map(|v| (v / self.cell).floor() as i32);
+    self.cells.get(&key).is_some_and(|c| {
+      c.iter().any(|&i| {
+        let [a, b] = self.segs[i as usize];
+        seg_dist(p, a, b) <= self.reach
+      })
+    })
+  }
 }
 
 /// Whether `t` jumps by more than `tol` somewhere along `c`, a zero set of `g` traced to `tol_dom`.
@@ -532,14 +561,13 @@ pub(crate) fn try_region_split(
     closure,
     sites,
     raw,
+    arms,
+    arm_ords,
   } = extract_guard_sites(ctx, tc).ok_or("thickness has no switching constructs")?;
   // `abs`/`min`/`max`/`clamp` are continuous in their arguments: kinks, never borders.
   let can_jump: Vec<usize> = (0..sites.len())
     .filter(|&k| {
-      matches!(
-        sites[k].kind,
-        SiteKind::Cmp(_) | SiteKind::Cond | SiteKind::Opaque
-      ) || sites[k].kind.is_step()
+      matches!(sites[k].kind, SiteKind::Cmp(_) | SiteKind::Cond) || sites[k].kind.is_step()
     })
     .collect();
   if can_jump.is_empty() {
@@ -550,13 +578,14 @@ pub(crate) fn try_region_split(
   }
   let guards = Rc::new(Callable::Closure(closure));
   let raw = raw.map(|c| Rc::new(Callable::Closure(c)));
+  let arms = arms.map(|c| Rc::new(Callable::Closure(c)));
   let eval_t = |cb: &Rc<Callable>, pos: Vec3, uv: Vec2| -> Option<f32> {
     ctx
       .invoke_callable(cb, &[Value::Vec3(pos), Value::Vec2(uv)], EMPTY_KWARGS)
       .ok()?
       .as_float()
   };
-  let eval_arr = |cb: &Rc<Callable>, uv: Vec2| -> Option<Vec<f32>> {
+  let eval_arr = |cb: &Rc<Callable>, uv: Vec2, len: usize| -> Option<Vec<f32>> {
     let pos = embed(uv).ok()?;
     let out = ctx
       .invoke_callable(cb, &[Value::Vec3(pos), Value::Vec2(uv)], EMPTY_KWARGS)
@@ -566,7 +595,7 @@ pub(crate) fn try_region_split(
       .consume(ctx)
       .map(|v| v.ok()?.as_float())
       .collect::<Option<Vec<f32>>>()?;
-    (vals.len() == sites.len()).then_some(vals)
+    (vals.len() == len).then_some(vals)
   };
   type Cache = RefCell<FxHashMap<[u32; 2], Option<Rc<Vec<f32>>>>>;
   let cached = |cache: &Cache, cb: &Rc<Callable>, uv: Vec2| -> Option<Rc<Vec<f32>>> {
@@ -574,7 +603,7 @@ pub(crate) fn try_region_split(
     if let Some(hit) = cache.borrow().get(&key) {
       return hit.clone();
     }
-    let v = eval_arr(cb, uv).map(Rc::new);
+    let v = eval_arr(cb, uv, sites.len()).map(Rc::new);
     cache.borrow_mut().insert(key, v.clone());
     v
   };
@@ -683,12 +712,6 @@ pub(crate) fn try_region_split(
     .collect();
   if curves.is_empty() {
     return Err("found no value jump");
-  }
-  if curves
-    .iter()
-    .any(|(k, _)| sites[*k].kind == SiteKind::Opaque)
-  {
-    return Err("a jump comes from a construct that can't be pinned (else-if chain, `==`)");
   }
   if curves.len() > MAX_CURVES
     || curves.iter().map(|(_, c)| c.pts.len()).sum::<usize>() > MAX_CURVE_PTS
@@ -800,13 +823,21 @@ pub(crate) fn try_region_split(
   // Clears the chord-vs-curve sliver, where the polygon and the true sign region disagree.
   let margin = (1.5 * tol_dom).max(diag * 1e-3);
   let pins_at = |p: Vec2| {
+    let taken = match &arms {
+      Some(cb) => eval_arr(cb, p, arm_ords.len())?,
+      None => Vec::new(),
+    };
+    let taken: Vec<(usize, f32)> = arm_ords.iter().copied().zip(taken).collect();
     pins_for(
       &sites,
       &gvals(p)?,
       rvals(p).as_deref().map(|v| &v[..]),
+      &taken,
       &kept,
     )
   };
+  let reach = margin.max(2. * psi_step.unwrap_or(0.));
+  let mut bands: Vec<Band> = Vec::with_capacity(regions.len());
   let mut specs: Vec<Rc<Callable>> = Vec::with_capacity(regions.len());
   // Per region, the guards rung 1 must ignore: pinned ones (constant inside, except in the chord
   // slivers along the border) and ones whose statement no longer reaches the result.
@@ -822,7 +853,8 @@ pub(crate) fn try_region_split(
     }
     let samples = interior_samples(&loops, margin);
     let pins = pins_at(*samples.first().ok_or("a region is too thin to sample")?)
-      .ok_or("a jump construct can't be pinned")?;
+      .ok_or("a jump construct can't be pinned (an `if` without `else`?)")?;
+    bands.push(Band::new(&loops, reach, (2. * reach).max(diag / 256.)));
     let (spec, live) = specialise(ctx, tc, &pins).ok_or("pinning the thickness failed")?;
     let spec = Rc::new(Callable::Closure(spec));
     quiet.push(
@@ -852,14 +884,20 @@ pub(crate) fn try_region_split(
     return Err("the thickness is positive in some regions and zero or negative in others");
   }
 
-  // A pinned branch probed a hair outside its validity (sliver between chord and curve) may NaN
-  // or error; the unpinned value is the right answer there.
-  let offsets: Vec<Box<dyn Fn(Vec2) -> Result<Vec3, ErrorStack> + '_>> = specs
-    .iter()
-    .map(|spec| {
+  // The pinned thickness is only needed near a border, where a sample can sit across it (the
+  // chord-vs-curve sliver, a border vertex, a difference stencil).  Away from one the closure runs
+  // as written, so a piece of a feature curve the trace missed still shows up.  A pinned branch
+  // probed a hair outside its validity may NaN or error; the unpinned value is right there too.
+  let offsets: Vec<Box<dyn Fn(Vec2) -> Result<Vec3, ErrorStack> + '_>> = (specs.iter().zip(&bands))
+    .map(|(spec, band)| {
       Box::new(move |uv: Vec2| -> Result<Vec3, ErrorStack> {
         let f = frame(uv)?;
-        let t = match eval_t(spec, f.pos, uv).filter(|t| t.is_finite()) {
+        let pinned = if band.near(uv) {
+          eval_t(spec, f.pos, uv).filter(|t| t.is_finite())
+        } else {
+          None
+        };
+        let t = match pinned {
           Some(t) => t,
           None => eval_t(thickness, f.pos, uv)
             .ok_or_else(|| ErrorStack::new("embed_path region split: thickness failed"))?,
