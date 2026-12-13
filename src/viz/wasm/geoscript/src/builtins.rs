@@ -2993,7 +2993,7 @@ fn embed_path_impl(
     estimate_embed_frame, tessellate_2d_paths_embedded, tessellate_2d_paths_embedded_refined,
     AutodiffEmbedFrame, CgalCdtOptions, CreaseUvs, EmbedFrame, NormalMode, RefineStats,
   };
-  use crate::mesh_ops::tessellate_regions::{Creases, RegionSolid, Surf};
+  use crate::mesh_ops::tessellate_regions::{Creases, Join, RegionSolid, Surf};
 
   match def_ix {
     0 => {
@@ -3037,6 +3037,32 @@ fn embed_path_impl(
         },
       };
       let split_seams = arg_refs[7].resolve(args, kwargs).as_bool().unwrap();
+      let join = match arg_refs[8].resolve(args, kwargs).as_str() {
+        Some("miter") => Join::Miter,
+        Some("bevel") => Join::Bevel,
+        Some("round") => Join::Round,
+        other => {
+          return Err(ErrorStack::new(format!(
+            "Invalid join for `embed_path`: {other:?}; expected \"miter\", \"bevel\" or \"round\""
+          )))
+        }
+      };
+      let direction_val = arg_refs[9].resolve(args, kwargs).clone();
+      if !matches!(
+        direction_val,
+        Value::Nil | Value::Vec3(_) | Value::Callable(_)
+      ) {
+        return Err(ErrorStack::new(format!(
+          "Invalid direction for `embed_path`; expected vec3, callable or nil, found: \
+           {direction_val:?}"
+        )));
+      }
+      let directed = !matches!(direction_val, Value::Nil);
+      if directed && (normal_mode == NormalMode::Mesh || tolerance.is_none()) {
+        return Err(ErrorStack::new(
+          "`embed_path` direction needs `tolerance` set and an analytic normal_mode",
+        ));
+      }
       if split_seams && normal_mode == NormalMode::Mesh {
         return Err(ErrorStack::new(
           "`embed_path` split_seams=true requires an analytic normal_mode (the authored \
@@ -3118,16 +3144,58 @@ fn embed_path_impl(
       // the combined surface Ψ = φ + s·t·N too.  The cap faces ∓(φ_u × φ_v) for flipped=false/true
       // (see the winding swap in the tessellators) and the offset follows the cap facing.
       let offset_sign: f32 = if flipped { 1. } else { -1. };
+      // `direction` stands in for the normal the offset follows; the true frame still shades.
+      let direct = |mut frame: EmbedFrame, uv: Vec2| -> Result<EmbedFrame, ErrorStack> {
+        let dir = match &direction_val {
+          Value::Nil => return Ok(frame),
+          Value::Vec3(d) => *d,
+          cb => {
+            let out = ctx
+              .invoke_callable(
+                cb.as_callable().unwrap(),
+                &[Value::Vec3(frame.pos), Value::Vec2(uv)],
+                EMPTY_KWARGS,
+              )
+              .map_err(|err| err.wrap("Error produced by `direction` callable in `embed_path`"))?;
+            *out.as_vec3().ok_or_else(|| {
+              ErrorStack::new(format!(
+                "Expected Vec3 from `direction` callable in `embed_path`, found: {out:?}"
+              ))
+            })?
+          }
+        };
+        let unit = dir
+          .try_normalize(1e-12)
+          .ok_or_else(|| ErrorStack::new("`embed_path` direction must not be the zero vector"))?;
+        frame.normal = unit * offset_sign;
+        Ok(frame)
+      };
+      if directed {
+        let grazing = paths.iter().flatten().any(|&uv| {
+          let along = embed_frame(uv).and_then(|f| Ok(f.normal.dot(&direct(f, uv)?.normal)));
+          along.is_ok_and(|a| a < 0.1)
+        });
+        if grazing {
+          ctx.push_print(
+            "embed_path: `direction` runs along or into the surface somewhere on the path; the \
+             solid is thin or inside out there (flip `direction` or set `flipped`)"
+              .to_owned(),
+          );
+        }
+      }
+      let offset_frame = |uv: Vec2| direct(embed_frame(uv)?, uv);
       let offset_surface = |uv: Vec2| -> Result<Vec3, ErrorStack> {
-        let frame = embed_frame(uv)?;
+        let frame = offset_frame(uv)?;
         Ok(frame.pos + frame.normal * (offset_sign * distance(frame.pos, uv)?))
       };
-      let offset_probe: Option<&dyn Fn(Vec2) -> Result<Vec3, ErrorStack>> =
-        if normal_mode != NormalMode::Mesh && matches!(thickness_val, Value::Callable(_)) {
-          Some(&offset_surface)
-        } else {
-          None
-        };
+      let offset_probe: Option<&dyn Fn(Vec2) -> Result<Vec3, ErrorStack>> = if normal_mode
+        != NormalMode::Mesh
+        && (directed || matches!(thickness_val, Value::Callable(_)))
+      {
+        Some(&offset_surface)
+      } else {
+        None
+      };
 
       // Crease guards (§12): switching functions of φ and the thickness field whose zeros the
       // refiner pins Steiner points onto.  Extraction failing or absent just disables rung 1.
@@ -3355,8 +3423,11 @@ fn embed_path_impl(
       // (the chamfer midpoint).
       let crease_mean = |surf: Surf, uv: Vec2, bits: u16| -> Option<Vec3> {
         let (mut acc, mut cnt) = (Vec3::zeros(), 0);
+        // Each side's limit at the crease, extrapolated from one and two steps out so a kink's
+        // slopes cancel and the vertex stays on the crease line itself.
+        let side = |d: Vec2| Some(surf(uv + d).ok()? * 2. - surf(uv + d * 2.).ok()?);
         for d in crease_dirs(uv, bits) {
-          let (Ok(p1), Ok(p2)) = (surf(uv + d * crease_step), surf(uv - d * crease_step)) else {
+          let (Some(p1), Some(p2)) = (side(d * crease_step), side(d * -crease_step)) else {
             continue;
           };
           acc += p1 + p2;
@@ -3573,7 +3644,9 @@ fn embed_path_impl(
       // Variable thickness on an analytic frame: each cap refines for its own surface over shared
       // boundaries (§12.2b), in regions cut along the thickness's jump curves when it has any.
       // `None` (touching loops) falls through to the shared-CDT path below.
-      if let (Some(tol), true) = (tolerance, offset_probe.is_some()) {
+      let analytic = normal_mode != NormalMode::Mesh;
+      let varying = offset_probe.is_some();
+      if let (Some(tol), true) = (tolerance, analytic && (varying || embed_guards.is_some())) {
         let unlatch = || guard_state.borrow_mut().latch = false;
         let edge_bits = |ua, ub, common| {
           unlatch();
@@ -3596,34 +3669,39 @@ fn embed_path_impl(
           mean: &mean,
         };
         let psi_step = split_seams.then_some(fd_step);
-        let split = match (&thickness_val, guard_eval) {
-          (Value::Callable(tcb), Some(_)) if n_embed.is_some() => {
-            Some(embed_regions::try_region_split(
-              ctx,
-              &paths,
-              &embed_cb,
-              tcb,
-              &embed,
-              &embed_frame,
-              offset_sign,
-              flipped,
-              tol,
-              &cr,
-              psi_step,
-            ))
-          }
-          (Value::Callable(_), Some(_)) => Some(Err("guards failed to evaluate")),
-          _ => None,
+        let split = if n_embed.is_some() {
+          embed_regions::try_region_split(
+            ctx,
+            &paths,
+            &embed_cb,
+            thickness_val.as_callable(),
+            &embed,
+            &distance,
+            &offset_frame,
+            &direct,
+            fd_step,
+            offset_sign,
+            flipped,
+            tol,
+            &cr,
+            psi_step,
+            join,
+          )
+        } else {
+          Err("guards failed to evaluate")
         };
+        // A constant thickness that doesn't split keeps the shared-CDT extrusion below.
         let solid = match split {
-          Some(Ok(solid)) => Some(solid),
-          skipped => {
-            if let Some(Err(why)) = skipped {
-              #[cfg(test)]
-              embed_regions::LAST_SKIP.with(|c| c.set(Some(why)));
-              split_skip.set(Some(why));
+          Ok(solid) => Some(solid),
+          Err(why) => {
+            #[cfg(test)]
+            embed_regions::LAST_SKIP.with(|c| c.set(Some(why)));
+            split_skip.set(Some(why));
+            if varying {
+              embed_regions::unsplit(&paths, flipped, tol, &embed, &offset_surface, &cr, psi_step)?
+            } else {
+              None
             }
-            embed_regions::unsplit(&paths, flipped, tol, &embed, &offset_surface, &cr, psi_step)?
           }
         };
         if let Some(solid) = solid {
@@ -9632,13 +9710,11 @@ mesh = embed_path(
     }
   }
 
-  // A kink in φ itself makes N jump, so crease-pinned vertices (sitting on the switching zero
-  // within bisection residue) must not branch-pick their offset direction on float noise: the
-  // fold along u=0 (flat sheet N=(0,1,0) meets slope-−2 sheet N=(2,1,0)/√5) has to offset its
-  // crease ring along the two-sided bisector (0.526, 0.851, 0)·t — never either raw branch — in
-  // both frame modes.
+  // A kink in φ makes N jump: the fold along u=0 (flat sheet N=(0,1,0) meets slope-−2 sheet
+  // N=(2,1,0)/√5) is a border, each side offsets along its own normal right up to it, and the gap
+  // on the convex side closes on the line where the two offset planes meet — in both frame modes.
   #[test]
-  fn embed_path_phi_kink_offset_is_branch_consistent() {
+  fn embed_path_phi_kink_offsets_each_side_and_miters() {
     for mode in ["autodiff", "finite_diff"] {
       let src = format!(
         r#"
@@ -9656,26 +9732,25 @@ mesh = embed_path(
       let m = &handle.as_mesh().unwrap().mesh;
       m.check_is_manifold::<true>()
         .expect("should stay watertight");
-      // Flat-sheet offsets sit at y=0.5, cone-sheet offsets at y ≤ ~0.224; only the crease ring
-      // lives between.
-      let ring: Vec<_> = m
-        .vertices
-        .values()
-        .map(|v| v.position)
-        .filter(|p| p.y > 0.3 && p.y < 0.48)
-        .collect();
-      // Planar sheets refine to nothing interior, so the ring is just the two boundary-pinned
-      // crease verts.
-      assert!(
-        ring.len() >= 2,
-        "[{mode}] no crease-ring offset verts found"
-      );
-      for p in &ring {
-        assert!(
-          (p.x - 0.2629).abs() < 0.02 && (p.y - 0.4253).abs() < 0.02,
-          "[{mode}] crease offset vert not on the bisector: {p:?}"
+      assert!(consistent_winding(m));
+      let near = |x: f32, y: f32| {
+        (m.vertices.values())
+          .filter(|v| (v.position.x - x).abs() < 1e-3 && (v.position.y - y).abs() < 1e-3)
+          .count()
+      };
+      // Flat rim, sloped rim, and the miter apex at t·(N₁ + N₂)/(1 + N₁·N₂).
+      for (x, y) in [(0., 0.5), (0.4472, 0.2236), (0.3090, 0.5)] {
+        assert_eq!(
+          near(x, y),
+          2,
+          "[{mode}] expected a rim vertex pair at ({x}, {y})"
         );
       }
+      assert_eq!(
+        m.vertices.len(),
+        16,
+        "[{mode}] planar sheets need no interior vertices"
+      );
     }
   }
 
@@ -10220,9 +10295,8 @@ mesh = embed_path({SQUARE}, embed=|uv| uv.x0y,
     assert_eq!(corners.len(), 4);
   }
 
-  // A kinked `embed` (roof y = −0.2|x|) under the ridge band: the kink is no border; it stays a
-  // rung-1 crease inside the band region (a chain of sharp roof vertices), and off the offset's
-  // convex gap every offset vertex sits exactly on its level's offset plane.
+  // A kinked `embed` (roof y = −0.2|x|) under the ridge band: the ridge is a border too, sharp
+  // along the roof, and every offset vertex off the join sits exactly on its level's offset plane.
   #[test]
   fn embed_path_region_split_kinked_embed() {
     let m = eval_mesh(
@@ -10249,7 +10323,7 @@ mesh = embed_path({SQUARE}, embed=|uv| uv.x0y + v3(0, -0.2 * abs(uv.x), 0),
       .values()
       .filter(|e| e.sharp && e.vertices.iter().all(|&v| roof(pos(v))))
       .count();
-    assert!(roof_sharp >= 20, "{roof_sharp} sharp roof edges");
+    assert!(roof_sharp >= 3, "{roof_sharp} sharp roof edges");
     for v in m.vertices.values() {
       let (p, l) = (v.position, level(v.position));
       assert!(
@@ -10295,6 +10369,238 @@ mesh = embed_path({SQUARE}, embed=|uv| uv.x0y + v3(0, -0.2 * abs(uv.x), 0),
       assert!(m.vertices.len() < 400, "{t}: {} verts", m.vertices.len());
       assert_levels(&m, levels);
     }
+  }
+
+  // Embed kinks as borders: ridge, valley, a pyramid's four creases meeting at its apex, and a
+  // ridge crossed by a thickness step.  Constant or callable thickness, typed or untyped embed.
+  #[test]
+  fn embed_path_region_split_embed_kinks() {
+    for (embed, t, verts) in [
+      ("|p: vec2| v3(p.x, -0.3 * abs(p.x - 1), p.y)", "0.3", 16),
+      ("|p: vec2| v3(p.x, 0.3 * abs(p.x - 1), p.y)", "0.3", 200),
+      (
+        "|p: vec2| v3(p.x, -0.3 * abs(p.x - 1), p.y)",
+        "0.3, join=\"bevel\"",
+        14,
+      ),
+      (
+        "|p| v3(p.x, -0.3 * abs(p.x - 1), p.y)",
+        "|pos, uv| 0.3 + 0 * uv.y",
+        16,
+      ),
+      (
+        "|p: vec2| v3(p.x, -0.3 * max(abs(p.x - 0.9), abs(p.y - 1.13)), p.y)",
+        "0.3",
+        200,
+      ),
+      (
+        "|p: vec2| v3(p.x, -0.3 * abs(p.x - 1), p.y)",
+        "|pos, uv| if uv.y > 1.1 { 0.5 } else { 0.3 }",
+        29,
+      ),
+    ] {
+      let src = format!(
+        "mesh = embed_path(path=[vec2(0, 0), vec2(2, 0), vec2(2, 2), vec2(0, 2)], embed={embed}, \
+         thickness={t}, tolerance=0.01)"
+      );
+      super::embed_regions::LAST_SKIP.with(|c| c.set(None));
+      let m = eval_mesh(&src, true);
+      let skip = super::embed_regions::LAST_SKIP.with(|c| c.get());
+      assert!(skip.is_none(), "{embed}: skipped because {skip:?}");
+      m.check_is_manifold::<true>().expect("watertight");
+      assert!(consistent_winding(&m));
+      assert!(
+        m.vertices.len() <= verts,
+        "{embed}: {} verts",
+        m.vertices.len()
+      );
+    }
+  }
+
+  // Two embed creases crossing, with and without a thickness jump through the crossing: each run
+  // of regions at one depth closes onto the point where its planes meet, on the junction's axis.
+  #[test]
+  fn embed_path_region_split_crossing_kinks_meet_on_axis() {
+    let jump = "|p: v3, uv: v2| { 2 + (if uv.x > sin(uv.y * 0.5) * 2 { 1 } else { 0 }) }";
+    let sq = "[vec2(-15,-15), vec2(15,-15), vec2(15,15), vec2(-15,15)]";
+    for (path, t, join, peaks) in [
+      (sq, "2", "miter", &[2.4495][..]),
+      (sq, jump, "miter", &[2.4495, 3.6742]),
+      ("rect(v2(0), v2(30))", jump, "miter", &[2.4495, 3.6742]),
+      (sq, "2", "bevel", &[]),
+      (sq, jump, "bevel", &[]),
+    ] {
+      let src = format!(
+        "mesh = embed_path(path={path}, embed=|uv: v2| uv.x0y + v3(0, -abs(uv.x * 0.5) - abs(uv.y \
+         * 0.5), 0), thickness={t}, tolerance=0.01, join='{join}')"
+      );
+      super::embed_regions::LAST_SKIP.with(|c| c.set(None));
+      let m = eval_mesh(&src, true);
+      let skip = super::embed_regions::LAST_SKIP.with(|c| c.get());
+      assert!(skip.is_none(), "{path} {join}: skipped because {skip:?}");
+      m.check_is_manifold::<true>().expect("watertight");
+      assert!(consistent_winding(&m));
+      let mut axis: Vec<f32> = (m.vertices.values().map(|v| v.position))
+        .filter(|p| p.x.abs() < 1e-3 && p.z.abs() < 1e-3 && p.y > 1e-3)
+        .map(|p| p.y)
+        .collect();
+      axis.sort_by(f32::total_cmp);
+      assert!(
+        axis.len() == peaks.len() && axis.iter().zip(peaks).all(|(a, b)| (a - b).abs() < 1e-3),
+        "{path} {join}: on the axis {axis:?}"
+      );
+    }
+  }
+
+  // A jump in `embed` tears the surface itself: not a border the split can take.
+  #[test]
+  fn embed_path_region_split_leaves_torn_embeds_alone() {
+    super::embed_regions::LAST_SKIP.with(|c| c.set(None));
+    let m = eval_mesh(
+      "mesh = embed_path(path=[vec2(0, 0), vec2(2, 0), vec2(2, 1), vec2(0, 1)], embed=|p: vec2| \
+       if p.x < 1.1 { v3(p.x, 0, p.y) } else { v3(p.x, -0.5 - 0.2 * abs(p.y - 0.4), p.y) }, \
+       thickness=0.3, tolerance=0.1)",
+      true,
+    );
+    let skip = super::embed_regions::LAST_SKIP.with(|c| c.get());
+    assert!(skip.is_some_and(|why| why.contains("torn")), "{skip:?}");
+    m.check_is_manifold::<true>().expect("watertight");
+  }
+
+  // The concave side of a kink: the two sides' offsets stop where they cross instead of running
+  // through each other, so no offset vertex is closer than the thickness to any face of the top.
+  #[test]
+  fn embed_path_region_split_concave_kinks_dont_overlap() {
+    type Planes = fn(f32, f32) -> Vec<f32>;
+    let valley: Planes = |x, _| vec![0.3 * (x - 1.), -0.3 * (x - 1.)];
+    let bowl: Planes = |x, z| {
+      vec![
+        0.3 * (x - 0.9),
+        -0.3 * (x - 0.9),
+        0.3 * (z - 1.13),
+        -0.3 * (z - 1.13),
+      ]
+    };
+    for (embed, planes, verts) in [
+      ("|p: vec2| v3(p.x, 0.3 * abs(p.x - 1), p.y)", valley, 200),
+      (
+        "|p: vec2| v3(p.x, 0.3 * max(abs(p.x - 0.9), abs(p.y - 1.13)), p.y)",
+        bowl,
+        800,
+      ),
+    ] {
+      let ctx = parse_and_eval_program(&format!(
+        "mesh = embed_path(path=[vec2(0, 0), vec2(2, 0), vec2(2, 2), vec2(0, 2)], embed={embed}, \
+         thickness=0.3, tolerance=0.01)"
+      ))
+      .unwrap();
+      assert!(ctx.prints.borrow().is_empty(), "{:?}", ctx.prints.borrow());
+      let handle = ctx.get_global("mesh").unwrap();
+      let m = &handle.as_mesh().unwrap().mesh;
+      m.check_is_manifold::<true>().expect("watertight");
+      assert!(consistent_winding(m));
+      assert!(m.vertices.len() <= verts, "{} verts", m.vertices.len());
+      for v in m.vertices.values() {
+        let p = v.position;
+        let above = (planes(p.x, p.z).into_iter())
+          .map(|h| (p.y - h) / 1.09f32.sqrt())
+          .fold(f32::INFINITY, f32::min);
+        assert!(
+          above.abs() < 1e-3 || above > 0.3 - 2e-3,
+          "{p:?} is {above} above the top"
+        );
+      }
+      let flat = (m.faces.values())
+        .filter(|f| {
+          let [a, b, c] = f.vertices.map(|v| m.vertices[v].position);
+          (b - a).cross(&(c - a)).norm() < 1e-9
+        })
+        .count();
+      assert_eq!(flat, 0, "collapsed faces");
+    }
+  }
+
+  // A round join keeps the offset side exactly one thickness from the crease: every vertex that
+  // isn't on the top or on a flat offset sits on the arc about the ridge line, or the sphere about
+  // a corner where creases cross.
+  #[test]
+  fn embed_path_region_split_round_join() {
+    for (embed, corner) in [
+      ("|p: vec2| v3(p.x, -0.3 * abs(p.x - 1), p.y)", false),
+      (
+        "|p: vec2| v3(p.x, -0.3 * abs(p.x - 0.9) - 0.3 * abs(p.y - 1.13), p.y)",
+        true,
+      ),
+    ] {
+      let ctx = parse_and_eval_program(&format!(
+        "mesh = embed_path(path=[vec2(0, 0), vec2(2, 0), vec2(2, 2), vec2(0, 2)], embed={embed}, \
+         thickness=0.3, tolerance=0.01, join=\"round\")"
+      ))
+      .unwrap();
+      assert!(ctx.prints.borrow().is_empty(), "{:?}", ctx.prints.borrow());
+      let handle = ctx.get_global("mesh").unwrap();
+      let m = &handle.as_mesh().unwrap().mesh;
+      m.check_is_manifold::<true>().expect("watertight");
+      assert!(consistent_winding(m));
+      let mut on_arc = 0;
+      for v in m.vertices.values() {
+        let p = v.position;
+        let (cx, cz) = if corner { (0.9, 1.13) } else { (1., p.z) };
+        let top = -0.3 * (p.x - cx).abs() - if corner { 0.3 * (p.z - cz).abs() } else { 0. };
+        if (p.y - top).abs() < 1e-4 {
+          continue;
+        }
+        // Distance to the nearest crease line (or the corner where they cross).
+        let to_x = ((p.x - cx).powi(2) + (p.y + 0.3 * (p.z - cz).abs()).powi(2)).sqrt();
+        let to_z = ((p.z - cz).powi(2) + (p.y + 0.3 * (p.x - cx).abs()).powi(2)).sqrt();
+        let near = if corner { to_x.min(to_z) } else { to_x };
+        assert!(near > 0.3 - 3e-3, "{p:?} is {near} from a crease");
+        on_arc += ((near - 0.3).abs() < 3e-3) as usize;
+      }
+      assert!(on_arc >= 4, "{on_arc} arc vertices");
+    }
+  }
+
+  // `direction` replaces the normal the offset follows: a constant one makes the offset side a
+  // translated copy of the top, so a ridge opens no gap, and one pointing into the surface warns.
+  #[test]
+  fn embed_path_direction_translates_the_offset() {
+    let src = |dir: &str| {
+      format!(
+        "mesh = embed_path(path=[vec2(0, 0), vec2(2, 0), vec2(2, 2), vec2(0, 2)], embed=|p| \
+         v3(p.x, -0.3 * abs(p.x - 1), p.y), thickness=0.3, tolerance=0.01, direction={dir})"
+      )
+    };
+    for dir in ["v3(0, 2, 0)", "|pos, uv| v3(0, 1, 0)"] {
+      let ctx = parse_and_eval_program(&src(dir)).unwrap();
+      assert!(ctx.prints.borrow().is_empty(), "{:?}", ctx.prints.borrow());
+      let handle = ctx.get_global("mesh").unwrap();
+      let m = &handle.as_mesh().unwrap().mesh;
+      m.check_is_manifold::<true>().expect("watertight");
+      assert!(consistent_winding(m));
+      assert_eq!(m.vertices.len(), 12, "{dir}");
+      for v in m.vertices.values() {
+        let lift = v.position.y + 0.3 * (v.position.x - 1.).abs();
+        assert!(
+          lift.abs() < 1e-5 || (lift - 0.3).abs() < 1e-5,
+          "{:?}",
+          v.position
+        );
+      }
+    }
+    let ctx = parse_and_eval_program(&src("v3(0, -1, 0)")).unwrap();
+    assert!(ctx.prints.borrow().iter().any(|m| m.contains("inside out")));
+  }
+
+  // A lone unannotated `embed` parameter can only be a `vec2`, so autodiff frames engage for it.
+  #[test]
+  fn embed_path_autodiff_takes_untyped_embed() {
+    parse_and_eval_program(
+      "mesh = embed_path(path=[vec2(0, 0), vec2(2, 0), vec2(2, 2), vec2(0, 2)], embed=|p| v3(p.x, \
+       0.2 * sin(p.x * 2), p.y), thickness=|pos, uv| 0.3 + 0.1 * uv.y, tolerance=0.05, \
+       normal_mode=\"autodiff\")",
+    )
+    .unwrap();
   }
 
   // `&&` folds into one switching function, traced as one L-shaped curve and pinned by its sign;

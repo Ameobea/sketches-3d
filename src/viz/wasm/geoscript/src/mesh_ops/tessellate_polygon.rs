@@ -1714,6 +1714,25 @@ impl AutodiffEmbedFrame {
     let Callable::Closure(closure) = &**embed else {
       return None;
     };
+    // `embed` is only ever called with a `vec2`, so an unannotated lone parameter is one.
+    let typed = match &closure.params[..] {
+      [p] if p.type_hint.is_none() => {
+        let params = vec![crate::ClosureArg {
+          type_hint: Some(crate::ArgType::Vec2.into()),
+          ..p.clone()
+        }];
+        crate::resolve::resolve_new_closure(
+          ctx,
+          &closure.captured_env_scope(),
+          Rc::new(params),
+          Rc::clone(&closure.body),
+          closure.return_type_hint.clone(),
+        )
+        .ok()
+      }
+      _ => None,
+    };
+    let closure = typed.as_ref().unwrap_or(closure);
     let du =
       autodiff::build_directional_derivative(ctx, closure, &Value::Vec2(Vec2::new(1., 0.))).ok()?;
     let dv =

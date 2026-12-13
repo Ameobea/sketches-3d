@@ -2892,6 +2892,23 @@ pub const DEFS: &[FnDef] = &[
              auto-smooth) — the thickening direction still comes from `normal_mode`'s analytic \
              normal."
           ),
+        arg("join", "str")
+          .default(|| Value::String("miter".to_owned()))
+          .doc(
+            "How the offset side closes where `embed` creases (with `tolerance` set).  Each side \
+             of a crease is offset along its own normal, which opens a gap on the convex side: \
+             `\"miter\"` extends both sides to the line where they meet, `\"bevel\"` bridges the \
+             gap with a flat strip, `\"round\"` with an arc about the crease."
+          ),
+        arg("direction", "vec3 | <|pos: vec3, uv: vec2|: vec3> | nil")
+          .default(|| Value::Nil)
+          .doc(
+            "Thickens along this direction instead of the surface normal (normalized; needs \
+             `tolerance`).  A constant direction turns the offset side into a translated copy of \
+             the surface, so creases in `embed` open no gap.  The thickness measured \
+             perpendicular to the surface shrinks to `thickness · |direction · normal|`; a \
+             direction pointing into the surface turns the solid inside out (see `flipped`)."
+          ),
       ]
     ),]),
   def("simplify")

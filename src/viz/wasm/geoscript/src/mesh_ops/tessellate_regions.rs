@@ -13,6 +13,7 @@ use mesh::{
   LinkedMesh,
 };
 
+use super::displace;
 use super::tessellate_polygon::{
   cap_border, conform_ring_pair, densify_segment_under_embed, domain_scales, flatten_paths,
   refine_cap, segment_guard_roots, uv_bits, walk_boundary_ring, CreaseUvs, EmbedFrame, GuardEval,
@@ -31,6 +32,14 @@ pub struct Creases<'a> {
   pub edge_bits: &'a dyn Fn(Vec2, Vec2, u16) -> u16,
   /// A surface's two-sided mean across the creases `bits` at `uv`.
   pub mean: &'a dyn Fn(Surf, Vec2, u16) -> Option<Vec3>,
+}
+
+/// How the offset side closes over the gap an embed kink opens on its convex side.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Join {
+  Bevel,
+  Miter,
+  Round,
 }
 
 pub struct CapVert {
@@ -218,6 +227,7 @@ pub fn tessellate_regions_two_caps(
   offsets: &[Surf],
   cr: &Creases,
   quiet: &[Vec<bool>],
+  join: Join,
 ) -> Result<Option<RegionSolid>, ErrorStack> {
   let top_guards = |uv: Vec2| {
     let mut v = (cr.guards)(uv)?;
@@ -566,14 +576,16 @@ pub fn tessellate_regions_two_caps(
   // share its edge, and the vertices at each level are split to match, which leaves every edge
   // with two faces: solids that meet only along the fiber come out pinched apart.
   let mut at_pt: FxHashMap<usize, Vec<(usize, Vec3, f32)>> = FxHashMap::default();
+  let mut fiber: FxHashMap<usize, Vec<Vec3>> = FxHashMap::default();
   for (r, reg) in regs.iter().enumerate() {
     for (ring, keys) in reg.rings.iter().zip(&keys[r]) {
       for (&(ti, oi), &slot) in ring.rail.iter().zip(keys) {
         if let Slot::Pt(p) = slot {
           let at = |m: &LinkedMesh<()>, i: usize| m.vertices[VertexKey::dense(i as u32)].position;
           let op = at(&reg.off, oi);
-          let col = at_pt.entry(p).or_default();
-          col.push((r, op, (op - at(&reg.top, ti)).norm()));
+          let dir = op - at(&reg.top, ti);
+          at_pt.entry(p).or_default().push((r, op, dir.norm()));
+          fiber.entry(p).or_default().push(dir);
         }
       }
     }
@@ -584,6 +596,9 @@ pub fn tessellate_regions_two_caps(
     incident.entry(e.b).or_default().push(ei);
   }
   let mut junctions: FxHashMap<usize, Junction> = FxHashMap::default();
+  // (point, the regions around it, the edges around it: `regions[k]` lies between `edges[k]` and
+  // `edges[k + 1]`).
+  let mut fans: Vec<(usize, Vec<usize>, Vec<usize>)> = Vec::new();
   for (&p, col) in at_pt.iter().filter(|(_, col)| col.len() >= 3) {
     let mut inc = incident[&p].clone();
     let n = inc.len();
@@ -609,6 +624,16 @@ pub fn tessellate_regions_two_caps(
       })
       .collect();
     let Some(around) = around else { continue };
+    // Across an embed kink the columns fan out instead of sharing a fiber: the walls between
+    // neighbours leave a polygon open, capped once they are in.
+    let dirs = &fiber[&p];
+    if dirs
+      .iter()
+      .any(|d| d.cross(&dirs[0]).norm() > 1e-3 * d.norm() * dirs[0].norm())
+    {
+      fans.push((p, around.iter().map(|c| c.0).collect(), inc));
+      continue;
+    }
     let mut levels: Vec<(f32, Vec3)> = around.iter().map(|c| (c.2, c.1)).collect();
     levels.sort_by(|a, b| a.0.total_cmp(&b.0));
     levels.dedup_by(|b, a| b.0 - a.0 <= eps);
@@ -847,6 +872,8 @@ pub fn tessellate_regions_two_caps(
 
   let pos = |mesh: &LinkedMesh<()>, vk: VertexKey| mesh.vertices[vk].position;
   let mut sharp: Vec<[VertexKey; 2]> = Vec::new();
+  // Per (edge, slot) the join's rows, from the edge's first region to its second.
+  let mut joins: FxHashMap<(usize, Slot), Vec<VertexKey>> = FxHashMap::default();
   for (r, ring, rail_vk, keys) in regs.iter().enumerate().flat_map(|(r, reg)| {
     (reg.rings.iter().zip(&rail_vk[r]).zip(&keys[r])).map(move |((g, v), k)| (r, g, v, k))
   }) {
@@ -860,10 +887,8 @@ pub fn tessellate_regions_two_caps(
         if vk == own || others.iter().any(|o| o.1 == vk) {
           continue;
         }
-        if d.dot(&dir) < 0. {
-          return None;
-        }
-        if d.norm() < dir.norm() {
+        // A column leaning away (across an embed kink) isn't on this wall.
+        if d.norm() < dir.norm() && d.cross(&dir).norm() <= 1e-3 * d.norm() * dir.norm() {
           others.push((d.norm(), vk));
         }
       }
@@ -896,7 +921,7 @@ pub fn tessellate_regions_two_caps(
         }
       } else if r == edges[ei].regions[0] {
         let other = edges[ei].regions[1];
-        let at = |i: usize| -> Vec<VertexKey> {
+        let mut at = |mesh: &mut LinkedMesh<()>, i: usize| -> Vec<VertexKey> {
           if let Some((p, (first, chain))) = match keys[i] {
             Slot::Pt(p) => junctions.get(&p).and_then(|j| Some((p, j.walls.get(&ei)?))),
             _ => None,
@@ -908,17 +933,64 @@ pub fn tessellate_regions_two_caps(
             }
             return vs;
           }
-          let own = rail_vk[i].1;
+          let (top, own) = rail_vk[i];
           let theirs = (off_v[&keys[i]].iter())
             .find(|&&(r2, _)| r2 == other)
             .map_or(own, |&(_, vk)| vk);
           if theirs == own {
-            vec![own]
-          } else {
-            vec![own, theirs]
+            return vec![own];
           }
+          let (t, a, b) = (pos(mesh, top), pos(mesh, own), pos(mesh, theirs));
+          let (da, db) = (a - t, b - t);
+          // Two caps at one depth meet in a line; across a thickness jump there is only the wall.
+          let level = (da.norm() - db.norm()).abs() <= 1e-3 * da.norm().max(db.norm());
+          if join == Join::Bevel || !level || da.cross(&db).norm() <= 1e-3 * da.norm() * db.norm() {
+            return vec![own, theirs];
+          }
+          let rows = joins.entry((ei, keys[i])).or_insert_with(|| {
+            let radius = 0.5 * (da.norm() + db.norm());
+            let at: Vec<Vec3> = match join {
+              // Where the two caps' planes meet above the kink.
+              Join::Miter => {
+                vec![displace::miter([da, db].into_iter().map(|d| (d.normalize(), 1.))) * radius]
+              }
+              _ => {
+                let angle = da.angle(&db);
+                let n = (angle / (std::f32::consts::PI / 8.)).ceil().max(2.) as usize;
+                (1..n)
+                  .map(|k| {
+                    let (a, b) = (
+                      (1. - k as f32 / n as f32) * angle,
+                      k as f32 / n as f32 * angle,
+                    );
+                    (da.normalize() * a.sin() + db.normalize() * b.sin()) * (radius / angle.sin())
+                  })
+                  .collect()
+              }
+            };
+            (at
+              .into_iter()
+              .map(|d| mesh.vertices.insert(Vertex::new(t + d))))
+            .collect()
+          });
+          let mut chain = vec![own];
+          chain.extend(rows.iter().copied());
+          chain.push(theirs);
+          chain
         };
-        let (l, rr) = (at(i), at(k));
+        let (l, rr) = (at(&mut mesh, i), at(&mut mesh, k));
+        // An embed kink: the top surface creases along the border, the offset along the join.
+        let bent = |c: &[VertexKey], j: usize| {
+          let t = pos(&mesh, rail_vk[j].0);
+          let (a, b) = (pos(&mesh, c[0]) - t, pos(&mesh, c[c.len() - 1]) - t);
+          a.cross(&b).norm() > 1e-3 * a.norm() * b.norm()
+        };
+        if bent(&l, i) || bent(&rr, k) {
+          sharp.push([rail_vk[i].0, rail_vk[k].0]);
+          if join == Join::Miter && l.len() == 3 && rr.len() == 3 {
+            sharp.push([l[1], rr[1]]);
+          }
+        }
         if l.len() + rr.len() > 2 {
           on_rail(ei, add_oriented(&mut mesh, &l, &rr));
           sharp.push([l[l.len() - 1], rr[rr.len() - 1]]);
@@ -928,6 +1000,100 @@ pub fn tessellate_regions_two_caps(
         }
         sharp.push([l[0], rr[0]]);
       }
+    }
+  }
+  // Where borders meet across embed kinks the columns fan out.  Each run of regions at one depth
+  // is one cap corner: mitered, it closes onto the point where the run's planes meet; bevelled,
+  // onto the polygon of its columns.  Between runs (a thickness jump through the junction) the
+  // wall's end is whatever stays open, filled below.
+  for (p, regions, inc) in fans {
+    let (top, cols) = (pos(&mesh, top_v[&Slot::Pt(p)]), &off_v[&Slot::Pt(p)]);
+    let vk: Option<Vec<VertexKey>> = (regions.iter())
+      .map(|r| cols.iter().find(|c| c.0 == *r).map(|c| c.1))
+      .collect();
+    let Some(vk) = vk else { continue };
+    let n = vk.len();
+    let col_dirs: Vec<Vec3> = vk.iter().map(|&v| pos(&mesh, v) - top).collect();
+    let dir = |k: usize| col_dirs[k % n];
+    let level = |a: usize, b: usize| {
+      (dir(a).norm() - dir(b).norm()).abs() <= 1e-3 * dir(a).norm().max(dir(b).norm())
+    };
+    let starts: Vec<usize> = (0..n).filter(|&k| !level(k + n - 1, k)).collect();
+    let runs: Vec<(usize, usize)> = match starts.len() {
+      0 => vec![(0, n)],
+      m => (0..m)
+        .map(|i| (starts[i], (starts[(i + 1) % m] + n - starts[i] - 1) % n + 1))
+        .collect(),
+    };
+    for (s, len) in runs {
+      let closed = starts.is_empty();
+      let mut seq: Vec<VertexKey> = Vec::new();
+      let mut dirs: Vec<Vec3> = Vec::new();
+      for k in (s..s + len).map(|k| k % n) {
+        seq.push(vk[k]);
+        let d = dir(k);
+        if dirs
+          .iter()
+          .all(|e| e.cross(&d).norm() > 1e-3 * e.norm() * d.norm())
+        {
+          dirs.push(d);
+        }
+        if closed || k != (s + len - 1) % n {
+          let ei = inc[(k + 1) % n];
+          if let Some(rows) = joins.get(&(ei, Slot::Pt(p))) {
+            if edges[ei].regions[0] == regions[k] {
+              seq.extend(rows);
+            } else {
+              seq.extend(rows.iter().rev());
+            }
+          }
+        }
+      }
+      seq.dedup();
+      if closed && seq.len() > 1 && seq[0] == seq[seq.len() - 1] {
+        seq.pop();
+      }
+      if dirs.len() < 3 || seq.len() < 3 {
+        continue;
+      }
+      if join != Join::Bevel {
+        let t = dirs.iter().map(|d| d.norm()).sum::<f32>() / dirs.len() as f32;
+        let m = match join {
+          Join::Miter => displace::miter(dirs.iter().map(|d| (d.normalize(), 1.))),
+          _ => dirs.iter().map(|d| d.normalize()).sum::<Vec3>().normalize(),
+        };
+        let c = mesh.vertices.insert(Vertex::new(top + m * t));
+        for j in 0..seq.len() - !closed as usize {
+          let (a, b) = (seq[j], seq[(j + 1) % seq.len()]);
+          let flip = has_directed(&mesh, a, b);
+          mesh.add_face(if flip { [c, b, a] } else { [c, a, b] }, ());
+        }
+      } else {
+        let flip = has_directed(&mesh, seq[0], seq[1]);
+        for j in 1..seq.len() - 1 {
+          let [a, b, c] = [seq[0], seq[j], seq[j + 1]];
+          mesh.add_face(if flip { [a, c, b] } else { [a, b, c] }, ());
+        }
+      }
+    }
+  }
+  let mut next: FxHashMap<VertexKey, VertexKey> = FxHashMap::default();
+  for e in mesh.edges.values().filter(|e| e.faces.len() == 1) {
+    let vs = mesh.faces[e.faces[0]].vertices;
+    let i = (0..3).find(|&i| !e.vertices.contains(&vs[i])).unwrap();
+    if next.insert(vs[(i + 2) % 3], vs[(i + 1) % 3]).is_some() {
+      return Ok(None);
+    }
+  }
+  while let Some(&start) = next.keys().next() {
+    let mut hole = vec![start];
+    while let Some(v) = next.remove(hole.last().unwrap()) {
+      if v != start {
+        hole.push(v);
+      }
+    }
+    for k in 1..hole.len().saturating_sub(1) {
+      mesh.add_face([hole[0], hole[k], hole[k + 1]], ());
     }
   }
   let top_mask = ((1u32 << cr.n_embed.min(16)) - 1) as u16;

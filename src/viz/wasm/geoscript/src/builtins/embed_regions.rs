@@ -12,11 +12,11 @@ use mesh::linked_mesh::Vec3;
 
 use crate::{
   contour::{bisect, inside, trace_contours, Contour, Field},
-  guards::{extract_guard_sites, has_opaque_calls, specialise, GuardSite, Guards, Pin, SiteKind},
+  guards::{extract_guard_sites, has_opaque_calls, specialise, GuardSite, Pin, SiteKind},
   mesh_ops::{
     rail_sweep::point_in_polygon2d,
     tessellate_polygon::{estimate_embed_frame, EmbedFrame},
-    tessellate_regions::{tessellate_regions_two_caps, Creases, RegionSolid, Surf},
+    tessellate_regions::{tessellate_regions_two_caps, Creases, Join, RegionSolid, Surf},
   },
   Callable, ErrorStack, EvalCtx, Value, Vec2, EMPTY_KWARGS,
 };
@@ -150,6 +150,24 @@ fn jumps(c: &Contour, g: Field, t: Field, tol_dom: f32, min_delta: f32, tol: f32
     let side = |s: f32| Some(2. * t(p + nrm * (s * delta))? - t(p + nrm * (2. * s * delta))?);
     matches!((side(1.), side(-1.)), (Some(u), Some(v)) if (u - v).abs() > tol)
   })
+}
+
+/// Whether the offset tears by more than `tol` along `c`: the surface normal turns across it.  The
+/// frames are sampled `off` to either side, clear of the difference stencil, so one sample alone
+/// may be seeing another kink that crosses `c` there.
+fn kinks(c: &Contour, normal: &dyn Fn(Vec2) -> Option<Vec3>, t: Field, off: f32, tol: f32) -> bool {
+  let n = c.pts.len() - 1;
+  let torn = |j: &usize| {
+    let s = (*j as f32 + 0.5) / JUMP_SAMPLES as f32 * n as f32;
+    let (a, b) = (c.pts[s as usize], c.pts[s as usize + 1]);
+    let (d, m) = (b - a, a + (b - a) * s.fract());
+    let nrm = Vec2::new(-d.y, d.x) * (off / d.norm().max(1e-30));
+    matches!(
+      (normal(m + nrm), normal(m - nrm), t(m)),
+      (Some(u), Some(v), Some(t)) if t.abs() * (u - v).norm() > tol
+    )
+  };
+  (0..JUMP_SAMPLES).filter(torn).nth(1).is_some()
 }
 
 /// Puts the points where `c` (a zero set of guard `k`) crosses another guard's zero set, polished
@@ -536,60 +554,103 @@ pub(crate) fn try_region_split(
   ctx: &EvalCtx,
   paths: &[Vec<Vec2>],
   embed_cb: &Rc<Callable>,
-  thickness: &Rc<Callable>,
+  thickness: Option<&Rc<Callable>>,
   embed: Surf,
+  distance: &dyn Fn(Vec3, Vec2) -> Result<f32, ErrorStack>,
   frame: &dyn Fn(Vec2) -> Result<EmbedFrame, ErrorStack>,
+  direct: &dyn Fn(EmbedFrame, Vec2) -> Result<EmbedFrame, ErrorStack>,
+  fd_step: f32,
   offset_sign: f32,
   flipped: bool,
   tol: f32,
   cr: &Creases,
   psi_step: Option<f32>,
+  join: Join,
 ) -> Result<RegionSolid, &'static str> {
   #[cfg(test)]
   if DISABLED.with(|d| d.get()) {
     return Err("disabled");
   }
-  const EVAL: &str = "a guard or the thickness failed to evaluate";
-  let Callable::Closure(tc) = &**thickness else {
-    return Err("thickness is not a closure");
+  const EVAL: &str = "a guard, embed or the thickness failed to evaluate";
+  let Callable::Closure(ec) = &**embed_cb else {
+    return Err("embed is not a closure");
   };
-  let embed_pure = matches!(&**embed_cb, Callable::Closure(c) if !has_opaque_calls(ctx, c));
-  if !embed_pure || has_opaque_calls(ctx, tc) {
+  let tc = match thickness.map(|t| &**t) {
+    Some(Callable::Closure(c)) => Some(c),
+    Some(_) => return Err("thickness is not a closure"),
+    None => None,
+  };
+  if has_opaque_calls(ctx, ec) || tc.is_some_and(|c| has_opaque_calls(ctx, c)) {
     return Err("embed or thickness calls a user-defined, effectful or random function");
   }
-  let Guards {
-    closure,
-    sites,
-    raw,
-    arms,
-    arm_ords,
-  } = extract_guard_sites(ctx, tc).ok_or("thickness has no switching constructs")?;
-  // `abs`/`min`/`max`/`clamp` are continuous in their arguments: kinks, never borders.
+  // Embed constructs first, as in `cr.guards`; their `ord`s are offset to stay distinct.  A
+  // vector-valued embed guard is masked out of `cr.guards`, which leaves the embed's constructs
+  // unusable here.
+  const EMBED: usize = 1 << 24;
+  struct Src {
+    embed: bool,
+    n: usize,
+    guards: Rc<Callable>,
+    raw: Option<Rc<Callable>>,
+    arms: Option<Rc<Callable>>,
+    arm_ords: Vec<usize>,
+  }
+  let n_guards = (cr.guards)(paths[0][0]).map(|v| v.len());
+  let t_guards = tc.and_then(|c| extract_guard_sites(ctx, c));
+  let n_t = t_guards.as_ref().map_or(0, |g| g.sites.len());
+  if n_guards != Some(cr.n_embed + n_t) {
+    return Err("more than 16 guards, or guards failed to evaluate");
+  }
+  let e_guards = extract_guard_sites(ctx, ec).filter(|g| g.sites.len() == cr.n_embed);
+  let n_e = e_guards.as_ref().map_or(0, |g| g.sites.len());
+  let mut sites: Vec<GuardSite> = Vec::new();
+  let mut srcs: Vec<Src> = Vec::new();
+  for (g, embed) in [(e_guards, true), (t_guards, false)] {
+    let Some(g) = g else { continue };
+    let base = if embed { EMBED } else { 0 };
+    sites.extend(g.sites.iter().map(|s| GuardSite {
+      ord: s.ord + base,
+      ..*s
+    }));
+    let wrap = |c| Rc::new(Callable::Closure(c));
+    srcs.push(Src {
+      embed,
+      n: g.sites.len(),
+      guards: wrap(g.closure),
+      raw: g.raw.map(wrap),
+      arms: g.arms.map(wrap),
+      arm_ords: g.arm_ords.iter().map(|o| o + base).collect(),
+    });
+  }
+  // In the thickness `abs`/`min`/`max`/`clamp` are continuous in their arguments: kinks, never
+  // borders.  In the embed a kink is what turns the normal.
   let can_jump: Vec<usize> = (0..sites.len())
     .filter(|&k| {
-      matches!(sites[k].kind, SiteKind::Cmp(_) | SiteKind::Cond) || sites[k].kind.is_step()
+      k < n_e
+        || matches!(sites[k].kind, SiteKind::Cmp(_) | SiteKind::Cond)
+        || sites[k].kind.is_step()
     })
     .collect();
   if can_jump.is_empty() {
-    return Err("the thickness only kinks");
+    return Err("no construct that could tear the offset: the thickness only kinks");
   }
-  if (cr.guards)(paths[0][0]).map(|v| v.len()) != Some(cr.n_embed + sites.len()) {
-    return Err("more than 16 guards, or guards failed to evaluate");
-  }
-  let guards = Rc::new(Callable::Closure(closure));
-  let raw = raw.map(|c| Rc::new(Callable::Closure(c)));
-  let arms = arms.map(|c| Rc::new(Callable::Closure(c)));
   let eval_t = |cb: &Rc<Callable>, pos: Vec3, uv: Vec2| -> Option<f32> {
     ctx
       .invoke_callable(cb, &[Value::Vec3(pos), Value::Vec2(uv)], EMPTY_KWARGS)
       .ok()?
       .as_float()
   };
-  let eval_arr = |cb: &Rc<Callable>, uv: Vec2, len: usize| -> Option<Vec<f32>> {
-    let pos = embed(uv).ok()?;
-    let out = ctx
-      .invoke_callable(cb, &[Value::Vec3(pos), Value::Vec2(uv)], EMPTY_KWARGS)
-      .ok()?;
+  let eval_e = |cb: &Rc<Callable>, uv: Vec2| -> Result<Vec3, ErrorStack> {
+    let out = ctx.invoke_callable(cb, &[Value::Vec2(uv)], EMPTY_KWARGS)?;
+    (out.as_vec3().copied()).ok_or_else(|| ErrorStack::new("embed_path: pinned embed failed"))
+  };
+  let eval_arr = |cb: &Rc<Callable>, uv: Vec2, len: usize, of_embed: bool| -> Option<Vec<f32>> {
+    let args = if of_embed {
+      vec![Value::Vec2(uv)]
+    } else {
+      vec![Value::Vec3(embed(uv).ok()?), Value::Vec2(uv)]
+    };
+    let out = ctx.invoke_callable(cb, &args, EMPTY_KWARGS).ok()?;
     let vals = out
       .as_sequence()?
       .consume(ctx)
@@ -597,19 +658,41 @@ pub(crate) fn try_region_split(
       .collect::<Option<Vec<f32>>>()?;
     (vals.len() == len).then_some(vals)
   };
+  // Every source's array, concatenated in site order.
+  let eval_all = |uv: Vec2, pick: &dyn Fn(&Src) -> Option<(Rc<Callable>, usize)>| {
+    let mut out = Vec::with_capacity(sites.len());
+    for src in &srcs {
+      match pick(src) {
+        Some((cb, len)) => out.extend(eval_arr(&cb, uv, len, src.embed)?),
+        None => out.extend(std::iter::repeat_n(0., src.n)),
+      }
+    }
+    Some(out)
+  };
   type Cache = RefCell<FxHashMap<[u32; 2], Option<Rc<Vec<f32>>>>>;
-  let cached = |cache: &Cache, cb: &Rc<Callable>, uv: Vec2| -> Option<Rc<Vec<f32>>> {
+  let cached = |cache: &Cache, uv: Vec2, raw: bool| -> Option<Rc<Vec<f32>>> {
     let key = [uv.x.to_bits(), uv.y.to_bits()];
     if let Some(hit) = cache.borrow().get(&key) {
       return hit.clone();
     }
-    let v = eval_arr(cb, uv, sites.len()).map(Rc::new);
+    let v = eval_all(uv, &|s: &Src| {
+      Some((
+        if raw {
+          s.raw.clone()?
+        } else {
+          s.guards.clone()
+        },
+        s.n,
+      ))
+    })
+    .map(Rc::new);
     cache.borrow_mut().insert(key, v.clone());
     v
   };
   let (gcache, rcache) = (Cache::default(), Cache::default());
-  let gvals = |uv: Vec2| cached(&gcache, &guards, uv);
-  let rvals = |uv: Vec2| cached(&rcache, raw.as_ref()?, uv);
+  let gvals = |uv: Vec2| cached(&gcache, uv, false);
+  let any_raw = srcs.iter().any(|s| s.raw.is_some());
+  let rvals = |uv: Vec2| cached(&rcache, uv, true).filter(|_| any_raw);
 
   let (mut lo, mut hi) = (Vec2::repeat(f32::INFINITY), Vec2::repeat(f32::NEG_INFINITY));
   for p in paths.iter().flatten() {
@@ -635,7 +718,7 @@ pub(crate) fn try_region_split(
 
   // A lattice finer than the scan's base cells can't be traced and makes a region per cell: count
   // its lines along rows and columns sampled at twice that resolution first.
-  if raw.is_some() {
+  if any_raw {
     let steps: Vec<usize> = (0..sites.len())
       .filter(|&k| sites[k].kind.is_step())
       .collect();
@@ -677,7 +760,8 @@ pub(crate) fn try_region_split(
   // A construct is a border iff the thickness jumps across one of its curves; the wall collapses
   // where it doesn't.
   let bounds = paths.to_vec();
-  let t_at = |p: Vec2| eval_t(thickness, embed(p).ok()?, p);
+  let t_at = |p: Vec2| distance(embed(p).ok()?, p).ok();
+  let normal_at = |p: Vec2| frame(p).ok().map(|f| f.normal);
   let mut traced: Vec<(usize, Contour)> = Vec::new();
   let mut kept: FxHashSet<usize> = FxHashSet::default();
   // A lattice traces on a triangle wave of its argument: same zeros as the `sin` guard, but
@@ -700,7 +784,23 @@ pub(crate) fn try_region_split(
     for c in trace_contours(&f, &bounds, tol_dom, TRACE_BUDGET)
       .map_err(|_| "tracing a guard failed or ran out of budget")?
     {
-      if !kept.contains(&sites[k].ord) && jumps(&c, &f, &t_at, tol_dom, diag * 1e-5, tol) {
+      // A torn surface needs its own cut (two shells); as a border it would leave each side's
+      // cap chasing the tear.
+      let torn = |axis: usize| {
+        let phi = |p: Vec2| embed(p).ok().map(|v| v[axis]);
+        jumps(&c, &f, &phi, tol_dom, diag * 1e-5, tol)
+      };
+      if k < n_e && (0..3).any(torn) {
+        return Err("`embed` itself jumps across a curve (a torn surface isn't supported yet)");
+      }
+      let tears = || {
+        if k < n_e {
+          kinks(&c, &normal_at, &t_at, tol_dom + 3. * fd_step, tol)
+        } else {
+          jumps(&c, &f, &t_at, tol_dom, diag * 1e-5, tol)
+        }
+      };
+      if !kept.contains(&sites[k].ord) && tears() {
         kept.insert(sites[k].ord);
       }
       traced.push((k, c));
@@ -711,7 +811,7 @@ pub(crate) fn try_region_split(
     .filter(|(k, _)| kept.contains(&sites[*k].ord))
     .collect();
   if curves.is_empty() {
-    return Err("found no value jump");
+    return Err("found no thickness jump or embed kink");
   }
   if curves.len() > MAX_CURVES
     || curves.iter().map(|(_, c)| c.pts.len()).sum::<usize>() > MAX_CURVE_PTS
@@ -822,28 +922,62 @@ pub(crate) fn try_region_split(
 
   // Clears the chord-vs-curve sliver, where the polygon and the true sign region disagree.
   let margin = (1.5 * tol_dom).max(diag * 1e-3);
-  let pins_at = |p: Vec2| {
-    let taken = match &arms {
-      Some(cb) => eval_arr(cb, p, arm_ords.len())?,
-      None => Vec::new(),
-    };
-    let taken: Vec<(usize, f32)> = arm_ords.iter().copied().zip(taken).collect();
+  let pins_at = |p: Vec2, kept: &FxHashSet<usize>| {
+    let mut taken: Vec<(usize, f32)> = Vec::new();
+    for src in &srcs {
+      if let Some(cb) = &src.arms {
+        let arms = eval_arr(cb, p, src.arm_ords.len(), src.embed)?;
+        taken.extend(src.arm_ords.iter().copied().zip(arms));
+      }
+    }
     pins_for(
       &sites,
       &gvals(p)?,
       rvals(p).as_deref().map(|v| &v[..]),
       &taken,
-      &kept,
+      kept,
     )
   };
   let reach = margin.max(2. * psi_step.unwrap_or(0.));
-  let mut bands: Vec<Band> = Vec::with_capacity(regions.len());
-  let mut specs: Vec<Rc<Callable>> = Vec::with_capacity(regions.len());
+  // A region's border band and its pinned closures, where it has any.
+  struct Pinned {
+    band: Band,
+    embed: Option<Rc<Callable>>,
+    thickness: Option<Rc<Callable>>,
+    kinks: Vec<Kink>,
+  }
+  /// A border segment along an embed kink: the region across, each end's normal into this region,
+  /// and per end the overlap band's width with the correction that lands the band's edge on the
+  /// miter apex (zero on the convex side).
+  struct Kink {
+    ends: [Vec2; 2],
+    across: usize,
+    into: [Vec2; 2],
+    band: std::cell::OnceCell<[(f32, Vec3); 2]>,
+  }
+  let key = |a: usize, b: usize| (a.min(b), a.max(b));
+  let mut kink_edges: FxHashSet<(usize, usize)> = FxHashSet::default();
+  for ((ids, closed), _) in chains.iter().zip(&curves).filter(|(_, c)| c.0 < n_e) {
+    let n = ids.len();
+    kink_edges.extend((0..n - !*closed as usize).map(|i| key(ids[i], ids[(i + 1) % n])));
+  }
+  let mut edge_regions: FxHashMap<(usize, usize), Vec<usize>> = FxHashMap::default();
+  for (r, region) in regions.iter().enumerate() {
+    for l in region {
+      for i in 0..l.len() {
+        edge_regions
+          .entry(key(l[i], l[(i + 1) % l.len()]))
+          .or_default()
+          .push(r);
+      }
+    }
+  }
+  let mut fields: Vec<Pinned> = Vec::with_capacity(regions.len());
   // Per region, the guards rung 1 must ignore: pinned ones (constant inside, except in the chord
   // slivers along the border) and ones whose statement no longer reaches the result.
   let mut quiet: Vec<Vec<bool>> = Vec::with_capacity(regions.len());
   let mut sign = 0;
-  for region in &regions {
+  for (r, region) in regions.iter().enumerate() {
     let loops: Vec<Vec<Vec2>> = region
       .iter()
       .map(|l| l.iter().map(|&i| pts[i]).collect())
@@ -851,58 +985,237 @@ pub(crate) fn try_region_split(
     if !is_simple(&loops) {
       return Err(CROSS);
     }
+    // The face walk keeps a region on one side of all its loops; the outer loop's winding says
+    // which.  (Probing either side of an edge fails where the region is thinner than the probe.)
+    let area: f32 = (0..loops[0].len())
+      .map(|i| loops[0][i].perp(&loops[0][(i + 1) % loops[0].len()]))
+      .sum();
+    let mut kinks: Vec<Kink> = Vec::new();
+    for l in region {
+      for i in 0..l.len() {
+        let (ia, ib) = (l[i], l[(i + 1) % l.len()]);
+        let across = edge_regions[&key(ia, ib)].iter().copied().find(|&o| o != r);
+        if let (true, Some(across)) = (kink_edges.contains(&key(ia, ib)), across) {
+          let d = (pts[ib] - pts[ia]) * area.signum();
+          let n = Vec2::new(-d.y, d.x).normalize();
+          kinks.push(Kink {
+            ends: [pts[ia], pts[ib]],
+            across,
+            into: [n, n],
+            band: Default::default(),
+          });
+        }
+      }
+    }
+    // Shared ends take the mean normal, so the slide below is continuous along a bent border.
+    let flat: Vec<(Vec2, usize, Vec2)> = (kinks.iter())
+      .flat_map(|k| k.ends.map(|p| (p, k.across, k.into[0])))
+      .collect();
+    for k in &mut kinks {
+      for e in 0..2 {
+        let sum: Vec2 = (flat.iter())
+          .filter(|f| f.0 == k.ends[e] && f.1 == k.across)
+          .map(|f| f.2)
+          .sum();
+        k.into[e] = sum.try_normalize(1e-6).unwrap_or(k.into[e]);
+      }
+    }
     let samples = interior_samples(&loops, margin);
-    let pins = pins_at(*samples.first().ok_or("a region is too thin to sample")?)
-      .ok_or("a jump construct can't be pinned (an `if` without `else`?)")?;
-    bands.push(Band::new(&loops, reach, (2. * reach).max(diag / 256.)));
-    let (spec, live) = specialise(ctx, tc, &pins).ok_or("pinning the thickness failed")?;
-    let spec = Rc::new(Callable::Closure(spec));
+    // An embed kink that only touches the region (the other creases meeting at a pyramid's apex)
+    // would still bend the difference stencil there: pin every embed construct that stays on one
+    // side throughout the region.
+    let mut kept = kept.clone();
+    let probes: Vec<Rc<Vec<f32>>> = (samples.iter().step_by((samples.len() / 256).max(1)))
+      .filter_map(|&p| gvals(p))
+      .collect();
+    let one_sided = |k: usize| {
+      !sites[k].kind.is_step()
+        && probes.first().is_some_and(|g| {
+          g[k] != 0.
+            && probes
+              .iter()
+              .all(|h| h[k] != 0. && (h[k] > 0.) == (g[k] > 0.))
+        })
+    };
+    for k in 0..n_e {
+      let ord = sites[k].ord;
+      if (0..n_e).filter(|&j| sites[j].ord == ord).all(one_sided) {
+        kept.insert(ord);
+      }
+    }
+    let kept = &kept;
+    let pins = pins_at(
+      *samples.first().ok_or("a region is too thin to sample")?,
+      kept,
+    )
+    .ok_or("a jump construct can't be pinned (an `if` without `else`?)")?;
+    let pin = |c: Option<&crate::Closure>, of_embed: bool| {
+      let own: FxHashMap<usize, Pin> = (pins.iter())
+        .filter(|(&o, _)| (o >= EMBED) == of_embed)
+        .map(|(&o, &p)| (o % EMBED, p))
+        .collect();
+      match c.filter(|_| !own.is_empty()) {
+        Some(c) => specialise(ctx, c, &own)
+          .map(|(spec, live)| (Some(Rc::new(Callable::Closure(spec))), Some(live)))
+          .ok_or("pinning embed or the thickness failed"),
+        None => Ok((None, None)),
+      }
+    };
+    let ((spec_e, live_e), (spec_t, live_t)) = (pin(Some(ec), true)?, pin(tc, false)?);
     quiet.push(
-      std::iter::repeat_n(false, cr.n_embed)
-        .chain(sites.iter().map(|s| kept.contains(&s.ord) || !live[s.stmt]))
+      std::iter::repeat_n(false, cr.n_embed - n_e)
+        .chain(sites.iter().enumerate().map(|(k, s)| {
+          let live = if k < n_e { &live_e } else { &live_t };
+          kept.contains(&s.ord) || live.as_ref().is_some_and(|l| !l[s.stmt])
+        }))
         .collect(),
     );
     let step = (samples.len() / MAX_CHECKS).max(1);
     for &p in samples.iter().step_by(step) {
-      if pins_at(p).ok_or(EVAL)? != pins {
+      if pins_at(p, kept).ok_or(EVAL)? != pins {
         return Err("an untraced piece of a feature curve lies inside a region");
       }
       let pos = embed(p).map_err(|_| EVAL)?;
-      let (want, got) = (
-        eval_t(thickness, pos, p).ok_or(EVAL)?,
-        eval_t(&spec, pos, p).ok_or(EVAL)?,
-      );
-      if (want - got).abs() > 1e-5 * (1. + want.abs()) {
-        return Err("the pinned thickness disagrees with the original");
+      let want = distance(pos, p).map_err(|_| EVAL)?;
+      let got = match &spec_t {
+        Some(spec) => eval_t(spec, pos, p).ok_or(EVAL)?,
+        None => want,
+      };
+      let got_pos = match &spec_e {
+        Some(spec) => eval_e(spec, p).map_err(|_| EVAL)?,
+        None => pos,
+      };
+      if (want - got).abs() > 1e-5 * (1. + want.abs())
+        || (pos - got_pos).norm() > 1e-5 * (1. + pos.norm())
+      {
+        return Err("pinned embed or thickness disagrees with the original");
       }
       sign |= if want > 0. { 1 } else { 2 };
     }
-    specs.push(spec);
+    fields.push(Pinned {
+      band: Band::new(&loops, reach, (2. * reach).max(diag / 256.)),
+      embed: spec_e,
+      thickness: spec_t,
+      kinks,
+    });
   }
 
   if sign == 3 {
     return Err("the thickness is positive in some regions and zero or negative in others");
   }
 
-  // The pinned thickness is only needed near a border, where a sample can sit across it (the
-  // chord-vs-curve sliver, a border vertex, a difference stencil).  Away from one the closure runs
-  // as written, so a piece of a feature curve the trace missed still shows up.  A pinned branch
-  // probed a hair outside its validity may NaN or error; the unpinned value is right there too.
-  let offsets: Vec<Box<dyn Fn(Vec2) -> Result<Vec3, ErrorStack> + '_>> = (specs.iter().zip(&bands))
-    .map(|(spec, band)| {
+  // The pinned closures are only needed near a border, where a sample can sit across it (the
+  // chord-vs-curve sliver, a border vertex, a difference stencil): there they give the region's
+  // own normal and thickness.  Away from one the closures run as written, so a piece of a feature
+  // curve the trace missed still shows up.  A pinned branch probed a hair outside its validity may
+  // NaN or error; the unpinned value is right there too.
+  let own_frame = |r: usize, uv: Vec2, pinned: bool| -> Result<EmbedFrame, ErrorStack> {
+    let own = (fields[r].embed.as_ref().filter(|_| pinned))
+      .and_then(|e| estimate_embed_frame(uv, fd_step, &|q| eval_e(e, q)).ok())
+      .filter(|f| f.normal.iter().all(|c| c.is_finite()) && f.normal.norm() > 0.5);
+    match own {
+      Some(f) => direct(f, uv),
+      None => frame(uv),
+    }
+  };
+  let own_t = |r: usize, pos: Vec3, uv: Vec2, pinned: bool| -> Result<f32, ErrorStack> {
+    let own = (fields[r].thickness.as_ref().filter(|_| pinned))
+      .and_then(|t| eval_t(t, pos, uv).filter(|t| t.is_finite()));
+    match own {
+      Some(t) => Ok(t),
+      None => distance(pos, uv),
+    }
+  };
+  let psi = |r: usize, uv: Vec2, pinned: bool| -> Result<Vec3, ErrorStack> {
+    let f = own_frame(r, uv, pinned)?;
+    Ok(f.pos + f.normal * (offset_sign * own_t(r, f.pos, uv, pinned)?))
+  };
+  // On the concave side of a kink the two sides' offsets run through each other; the part of a
+  // side between the kink and the line where they cross is the overlap.  `land` gives how wide
+  // it is for region `r` at kink point `c`, measured along `into`, and the offset point at its
+  // edge.  The two sides' edge points are the same point of the crossing line up to curvature;
+  // the correction moves each onto their midpoint so the rims agree.
+  let land = |r: usize, o: usize, c: Vec2, into: Vec2| -> Option<(f32, Vec3)> {
+    let (fa, fb) = (own_frame(r, c, true).ok()?, own_frame(o, c, true).ok()?);
+    let (ta, tb) = (
+      own_t(r, fa.pos, c, true).ok()?,
+      own_t(o, fb.pos, c, true).ok()?,
+    );
+    let w = fa.normal - fb.normal;
+    if w.norm() < 1e-3 || (ta - tb).abs() > 1e-3 * ta.abs().max(tb.abs()) {
+      return None;
+    }
+    // Which side of the kink's bisector plane a point is on, relative to this region's own top.
+    let own = (own_frame(r, c + into * (tol_dom + 3. * fd_step), true)
+      .ok()?
+      .pos
+      - fa.pos)
+      .dot(&w);
+    let across = |d: f32| Some((psi(r, c + into * d, true).ok()? - fa.pos).dot(&w) * own < 0.);
+    if !across(0.)? {
+      return None;
+    }
+    let (mut lo, mut hi) = (0., 8. * ta.abs() / stretch);
+    for _ in 0..20 {
+      let mid = 0.5 * (lo + hi);
+      if across(mid)? {
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+    Some((hi, psi(r, c + into * hi, true).ok()?))
+  };
+  let band_at = |r: usize, k: &Kink, e: usize| -> Option<(f32, Vec3)> {
+    let (band, at) = land(r, k.across, k.ends[e], k.into[e])?;
+    let fix = match land(k.across, r, k.ends[e], -k.into[e]) {
+      Some((_, theirs)) => (theirs - at) * 0.5,
+      None => Vec3::zeros(),
+    };
+    Some((band, fix))
+  };
+  // The overlap is closed by sliding, not cutting: an offset point near a concave kink is taken
+  // from further into the region, by the band's width at the kink and by nothing three widths
+  // in.  The offset stays on the region's own smooth surface (nothing for the refiner to chase,
+  // no collapsed faces) and its rim lands on the crossing line.  Where two kinks bound a corner
+  // the slides add, which lands the corner where all three planes meet.  Local: exact for
+  // straight kinks between planes, approximate under curvature, blind to any other collision.
+  let slide = |r: usize, uv: Vec2| -> Option<(Vec2, Vec3)> {
+    let mut nearest: Vec<(usize, f32, f32, &Kink)> = Vec::new();
+    for k in &fields[r].kinks {
+      let [a, b] = k.ends;
+      let u = ((uv - a).dot(&(b - a)) / (b - a).norm_squared().max(1e-30)).clamp(0., 1.);
+      let d = (a + (b - a) * u - uv).norm();
+      match nearest.iter_mut().find(|n| n.0 == k.across) {
+        Some(n) if n.1 <= d => {}
+        Some(n) => *n = (k.across, d, u, k),
+        None => nearest.push((k.across, d, u, k)),
+      }
+    }
+    let (mut shift, mut fix) = (Vec2::zeros(), Vec3::zeros());
+    for (_, d, u, k) in nearest {
+      let [e0, e1] = *k
+        .band
+        .get_or_init(|| [0, 1].map(|e| band_at(r, k, e).unwrap_or((0., Vec3::zeros()))));
+      let band = e0.0 + (e1.0 - e0.0) * u;
+      if d >= 3. * band {
+        continue;
+      }
+      let x = d / (3. * band);
+      let w = 1. - x * x * (3. - 2. * x);
+      shift += (k.into[0].lerp(&k.into[1], u)).normalize() * (band * w);
+      fix += e0.1.lerp(&e1.1, u) * w;
+    }
+    (shift != Vec2::zeros()).then_some((shift, fix))
+  };
+  let (psi, slide, fields) = (&psi, &slide, &fields);
+  let offsets: Vec<Box<dyn Fn(Vec2) -> Result<Vec3, ErrorStack> + '_>> = (0..fields.len())
+    .map(|r| {
       Box::new(move |uv: Vec2| -> Result<Vec3, ErrorStack> {
-        let f = frame(uv)?;
-        let pinned = if band.near(uv) {
-          eval_t(spec, f.pos, uv).filter(|t| t.is_finite())
-        } else {
-          None
-        };
-        let t = match pinned {
-          Some(t) => t,
-          None => eval_t(thickness, f.pos, uv)
-            .ok_or_else(|| ErrorStack::new("embed_path region split: thickness failed"))?,
-        };
-        Ok(f.pos + f.normal * (offset_sign * t))
+        match slide(r, uv) {
+          Some((shift, fix)) => Ok(psi(r, uv + shift, true)? + fix),
+          None => psi(r, uv, fields[r].band.near(uv)),
+        }
       }) as Box<dyn Fn(Vec2) -> Result<Vec3, ErrorStack>>
     })
     .collect();
@@ -917,9 +1230,13 @@ pub(crate) fn try_region_split(
     &offset_refs,
     cr,
     &quiet,
+    join,
   )
   .map_err(|_| "region tessellation failed")?
   .ok_or("region boundaries didn't conform")?;
+  if solid.mesh.check_is_manifold::<true>().is_err() {
+    return Err("the split mesh didn't come out as a closed manifold");
+  }
   fill_psi(&mut solid, psi_step, &offset_refs);
   Ok(solid)
 }
@@ -964,7 +1281,16 @@ pub(crate) fn unsplit(
   let offsets = vec![offset; regions.len()];
   let quiet = vec![Vec::new(); regions.len()];
   let solid = tessellate_regions_two_caps(
-    &pts, &regions, &chains, flipped, tol, embed, &offsets, cr, &quiet,
+    &pts,
+    &regions,
+    &chains,
+    flipped,
+    tol,
+    embed,
+    &offsets,
+    cr,
+    &quiet,
+    Join::Bevel,
   )?;
   Ok(solid.map(|mut solid| {
     fill_psi(&mut solid, psi_step, &offsets);
