@@ -6,7 +6,7 @@
 
 use fxhash::FxHashMap;
 use mesh::{
-  linked_mesh::{DisplacementNormalMethod, EdgeSplitPos, VertexKey},
+  linked_mesh::{DisplacementNormalMethod, EdgeSplitPos, Vec3, VertexKey},
   LinkedMesh,
 };
 
@@ -14,6 +14,17 @@ const SNAP: f32 = 0.02;
 
 /// Afterwards every face is wholly inside (some vertex `< thr`, none above) or outside.
 pub fn cut_contour(out: &mut LinkedMesh<()>, vals: &mut FxHashMap<VertexKey, f32>, thr: f32) {
+  cut_contour_at(out, vals, thr, |_, _, t| t)
+}
+
+/// [`cut_contour`] with a say in where a straddling edge is split: `place` gets its ends (low
+/// first) and the linear crossing.
+pub fn cut_contour_at(
+  out: &mut LinkedMesh<()>,
+  vals: &mut FxHashMap<VertexKey, f32>,
+  thr: f32,
+  place: impl Fn(Vec3, Vec3, f32) -> f32,
+) {
   // Strict on both sides: a vertex sitting exactly on the contour never straddles, which is
   // also what makes the loop below terminate (every split or snap lands a vertex there).
   let crossing = |vals: &FxHashMap<VertexKey, f32>, v0: VertexKey, v1: VertexKey| {
@@ -45,6 +56,7 @@ pub fn cut_contour(out: &mut LinkedMesh<()>, vals: &mut FxHashMap<VertexKey, f32
       let Some(t) = crossing(vals, v0, v1) else {
         continue;
       };
+      let t = place(out.vertices[v0].position, out.vertices[v1].position, t);
       let interior = |v: VertexKey| {
         out.vertices[v]
           .edges

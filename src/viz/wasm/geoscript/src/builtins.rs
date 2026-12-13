@@ -3696,6 +3696,8 @@ fn embed_path_impl(
             psi_step,
             join,
           )
+        } else if guard_eval.is_none() {
+          Err(embed_regions::UNNEEDED[0])
         } else {
           Err("guards failed to evaluate")
         };
@@ -10845,6 +10847,17 @@ mesh = embed_path({SQUARE}, embed=|uv| uv.x0y + v3(0, -0.2 * abs(uv.x), 0),
     assert!(warnings[1]
       .3
       .contains("refinement stopped before reaching tolerance"));
+  }
+
+  #[test]
+  fn embed_path_without_guards_has_nothing_to_warn_about() {
+    let ctx = parse_and_eval_program(
+      "mesh = embed_path(path=[vec2(0, -20), vec2(1, -20), vec2(1, 20), vec2(0, 20)], embed=|uv| \
+       { t = (uv.y + 20) / 40 * 4 * tau; r = 0.3 + t * 0.6; v3(cos(t) * r, sin(t) * r, uv.x * 2) \
+       }, thickness=|uv| 0.2, tolerance=0.1)",
+    )
+    .unwrap();
+    assert!(ctx.prints.borrow().is_empty(), "{:?}", ctx.prints.borrow());
   }
 
   // `split_seams=true` over regions: caps carry their surface's normal and domain UVs; walls,

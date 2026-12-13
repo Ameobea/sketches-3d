@@ -528,6 +528,183 @@ pub(crate) fn trace_contours(
   Ok(out)
 }
 
+/// Closed loops around where `f < 0` (`f > 0` with `above`) inside `bounds`: the traced curves,
+/// joined along the stretches of the bounds on that side.  That side is on each loop's left
+/// (outer loops counter-clockwise, holes clockwise).
+pub(crate) fn trace_region(
+  f: Field,
+  bounds: &[Vec<Vec2>],
+  tol: f32,
+  budget: usize,
+  above: bool,
+) -> Result<Vec<Vec<Vec2>>, ContourError> {
+  let val = |p: Vec2| f(p).ok_or(ContourError::Eval);
+  let filled = |p: Vec2| val(p).map(|v| if above { v > 0. } else { v < 0. });
+  let left = |a: Vec2, b: Vec2, h: f32| {
+    let d = (b - a).normalize();
+    (a + b) * 0.5 + Vec2::new(-d.y, d.x) * h
+  };
+  let (curves, runs): (Vec<Contour>, Vec<Contour>) = (trace_contours(f, bounds, tol, budget)?)
+    .into_iter()
+    .partition(|c| c.closed);
+  let mut out = Vec::new();
+
+  for mut c in curves {
+    let n = c.pts.len();
+    let mut score = 0;
+    for i in (0..n).step_by((n / 8).max(1)) {
+      let (a, b) = (c.pts[i], c.pts[(i + 1) % n]);
+      let h = (2. * tol).min(0.5 * (b - a).norm());
+      if h > 0. {
+        let rises = val(left(a, b, h))? > val(left(a, b, -h))?;
+        score += if rises == above { 1 } else { -1 };
+      }
+    }
+    if score < 0 {
+      c.pts.reverse();
+    }
+    out.push(c.pts);
+  }
+
+  // Whether walking each bounds loop in its own order keeps the bounds' inside on the left.
+  let forward: Vec<bool> = (bounds.iter())
+    .map(|l| {
+      let n = l.len();
+      let i = (0..n).find(|&i| l[i] != l[(i + 1) % n]).unwrap_or(0);
+      let (a, b) = (l[i], l[(i + 1) % n]);
+      inside(left(a, b, (b - a).norm() * 1e-3), bounds)
+    })
+    .collect();
+  // Run ends by position along their bounds loop: `(edge + t, run, which end)`.
+  let mut ends: Vec<Vec<(f32, usize, usize)>> = vec![Vec::new(); bounds.len()];
+  for (r, c) in runs.iter().enumerate() {
+    for (w, &(l, e)) in c.ends.iter().enumerate() {
+      let p = if w == 0 {
+        c.pts[0]
+      } else {
+        c.pts[c.pts.len() - 1]
+      };
+      let (a, b) = (bounds[l][e], bounds[l][(e + 1) % bounds[l].len()]);
+      let t = ((p - a).dot(&(b - a)) / (b - a).norm_squared()).clamp(0., 1.);
+      ends[l].push((e as f32 + if t.is_finite() { t } else { 0. }, r, w));
+    }
+  }
+  // From each run end, the stretch of bounds on the filled side: its vertices, the run end it
+  // reaches, and whether it follows the loop's order.
+  type Link = (Vec<Vec2>, (usize, usize), bool, usize);
+  let mut links: FxHashMap<(usize, usize), Link> = FxHashMap::default();
+  for (l, es) in ends.iter_mut().enumerate() {
+    let lp = &bounds[l];
+    let n = lp.len();
+    if es.is_empty() {
+      if filled((lp[0] + lp[1 % n]) * 0.5)? {
+        out.push(match forward[l] {
+          true => lp.clone(),
+          false => lp.iter().rev().copied().collect(),
+        });
+      }
+      continue;
+    }
+    es.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let at = |(_, r, w): (f32, usize, usize)| {
+      let pts = &runs[r].pts;
+      if w == 0 {
+        pts[0]
+      } else {
+        pts[pts.len() - 1]
+      }
+    };
+    for j in 0..es.len() {
+      let (from, to) = (es[j], es[(j + 1) % es.len()]);
+      let (e0, e1) = (from.0.floor() as usize, to.0.floor() as usize);
+      let last = if j + 1 == es.len() { e1 + n } else { e1 };
+      let verts: Vec<Vec2> = (e0 + 1..=last).map(|i| lp[i % n]).collect();
+      let line: Vec<Vec2> = [at(from)]
+        .into_iter()
+        .chain(verts.iter().copied())
+        .chain([at(to)])
+        .collect();
+      let len: f32 = line.windows(2).map(|w| (w[1] - w[0]).norm()).sum();
+      let mut rest = len * 0.5;
+      let seg = line.windows(2).find(|w| {
+        let d = (w[1] - w[0]).norm();
+        let here = rest <= d;
+        rest -= if here { 0. } else { d };
+        here && d > 0.
+      });
+      let Some(seg) = seg else {
+        continue;
+      };
+      if !filled(seg[0] + (seg[1] - seg[0]).normalize() * rest)? {
+        continue;
+      }
+      links.insert((from.1, from.2), (verts.clone(), (to.1, to.2), true, l));
+      links.insert(
+        (to.1, to.2),
+        (
+          verts.into_iter().rev().collect(),
+          (from.1, from.2),
+          false,
+          l,
+        ),
+      );
+    }
+  }
+
+  let mut used = vec![false; runs.len()];
+  for start in 0..runs.len() {
+    if used[start] {
+      continue;
+    }
+    let mut pts: Vec<Vec2> = Vec::new();
+    let mut flip = false;
+    let (mut r, mut exit) = (start, 1);
+    loop {
+      used[r] = true;
+      match exit {
+        1 => pts.extend(&runs[r].pts),
+        _ => pts.extend(runs[r].pts.iter().rev()),
+      }
+      let Some((verts, (r2, w2), plus, l)) = links.get(&(r, exit)) else {
+        break;
+      };
+      if pts.len() == runs[start].pts.len() {
+        flip = *plus != forward[*l];
+      }
+      pts.extend(verts);
+      if used[*r2] {
+        break;
+      }
+      (r, exit) = (*r2, 1 - *w2);
+    }
+    pts.dedup_by(|a, b| (*a - *b).norm() <= 1e-6);
+    if flip {
+      pts.reverse();
+    }
+    out.push(pts);
+  }
+  Ok(out)
+}
+
+pub(crate) fn contour_region_impl(
+  ctx: &EvalCtx,
+  def_ix: usize,
+  arg_refs: &[ArgRef],
+  args: &[Value],
+  kwargs: &FxHashMap<Sym, Value>,
+) -> Result<Value, ErrorStack> {
+  let above = match arg_refs[4].resolve(args, kwargs).as_str() {
+    Some("below") => false,
+    Some("above") => true,
+    other => {
+      return Err(ErrorStack::new(format!(
+        "Invalid `side` for `contour_region`; expected \"below\" or \"above\", found: {other:?}"
+      )))
+    }
+  };
+  trace_impl(ctx, def_ix, arg_refs, args, kwargs, Some(above))
+}
+
 pub(crate) fn contour_impl(
   ctx: &EvalCtx,
   def_ix: usize,
@@ -535,6 +712,22 @@ pub(crate) fn contour_impl(
   args: &[Value],
   kwargs: &FxHashMap<Sym, Value>,
 ) -> Result<Value, ErrorStack> {
+  trace_impl(ctx, def_ix, arg_refs, args, kwargs, None)
+}
+
+fn trace_impl(
+  ctx: &EvalCtx,
+  def_ix: usize,
+  arg_refs: &[ArgRef],
+  args: &[Value],
+  kwargs: &FxHashMap<Sym, Value>,
+  region: Option<bool>,
+) -> Result<Value, ErrorStack> {
+  let name = if region.is_some() {
+    "contour_region"
+  } else {
+    "contour"
+  };
   let (field_ix, bounds_ix) = if def_ix == 0 { (0, 1) } else { (1, 0) };
   let cb = arg_refs[field_ix]
     .resolve(args, kwargs)
@@ -547,7 +740,7 @@ pub(crate) fn contour_impl(
     arg_refs[bounds_ix].resolve(args, kwargs),
     angle,
     64,
-    "contour",
+    name,
   )?;
   let level = arg_refs[2].resolve(args, kwargs).as_float().unwrap();
   let tol = match arg_refs[3].resolve(args, kwargs) {
@@ -561,7 +754,7 @@ pub(crate) fn contour_impl(
     }
     v => v.as_float().filter(|t| *t > 0.).ok_or_else(|| {
       ErrorStack::new(format!(
-        "Invalid tolerance for `contour`; expected a positive number or nil, found: {v:?}"
+        "Invalid tolerance for `{name}`; expected a positive number or nil, found: {v:?}"
       ))
     })?,
   };
@@ -573,7 +766,7 @@ pub(crate) fn contour_impl(
       .and_then(|v| {
         v.as_float().ok_or_else(|| {
           ErrorStack::new(format!(
-            "Expected number from `field` in `contour`, found: {v:?}"
+            "Expected number from `field` in `{name}`, found: {v:?}"
           ))
         })
       });
@@ -585,17 +778,22 @@ pub(crate) fn contour_impl(
       }
     }
   };
-  match trace_contours(&f, &bounds, tol, 4_000_000) {
-    Ok(cs) => Ok(Value::Path(Rc::new(Path::from_polylines(
-      cs.into_iter().map(|c| (c.pts, c.closed)).collect(),
-      None,
-    )))),
+  let polylines = match region {
+    Some(above) => trace_region(&f, &bounds, tol, 4_000_000, above)
+      .map(|loops| loops.into_iter().map(|pts| (pts, true)).collect()),
+    None => trace_contours(&f, &bounds, tol, 4_000_000)
+      .map(|cs| cs.into_iter().map(|c| (c.pts, c.closed)).collect()),
+  };
+  match polylines {
+    Ok(polylines) => Ok(Value::Path(Rc::new(Path::from_polylines(polylines, None)))),
     Err(ContourError::Eval) => Err(err.take().unwrap_or_else(|| {
-      ErrorStack::new("`contour`: the field returned a non-finite value inside the bounds")
+      ErrorStack::new(format!(
+        "`{name}`: the field returned a non-finite value inside the bounds"
+      ))
     })),
-    Err(ContourError::Budget) => Err(ErrorStack::new(
-      "`contour`: the field is too intricate to trace within the evaluation budget",
-    )),
+    Err(ContourError::Budget) => Err(ErrorStack::new(format!(
+      "`{name}`: the field is too intricate to trace within the evaluation budget"
+    ))),
   }
 }
 
@@ -630,6 +828,134 @@ mod tests {
         }
       }
     }
+  }
+
+  fn area(loops: &[Vec<Vec2>]) -> f32 {
+    let shoelace = |l: &Vec<Vec2>| {
+      (0..l.len())
+        .map(|i| cross(l[i], l[(i + 1) % l.len()]))
+        .sum::<f32>()
+    };
+    loops.iter().map(shoelace).sum::<f32>() * 0.5
+  }
+
+  fn crossings(loops: &[Vec<Vec2>]) -> usize {
+    let segs: Vec<[Vec2; 2]> = (loops.iter())
+      .flat_map(|l| (0..l.len()).map(move |i| [l[i], l[(i + 1) % l.len()]]))
+      .collect();
+    let proper = |[a, b]: [Vec2; 2], [c, d]: [Vec2; 2]| {
+      let side = |p, q, r: Vec2| cross(q - p, r - p);
+      side(a, b, c) * side(a, b, d) < 0. && side(c, d, a) * side(c, d, b) < 0.
+    };
+    (segs.iter().enumerate())
+      .map(|(i, s)| segs[..i].iter().filter(|t| proper(*s, **t)).count())
+      .sum()
+  }
+
+  // Regions close along the bounds, on the side asked for, wound with that side on the left;
+  // the two sides tile the bounds.
+  #[test]
+  fn regions_close_along_the_bounds() {
+    let region = |f: &dyn Fn(Vec2) -> f32, bounds: &[Vec<Vec2>], above| {
+      trace_region(&|p| Some(f(p)), bounds, 0.002, 4_000_000, above).unwrap()
+    };
+    let pi = std::f32::consts::PI;
+
+    let half_disc = |p: Vec2| (p - Vec2::new(0., 1.)).norm() - 0.8;
+    let (below, above) = (
+      region(&half_disc, &sq(0., 2.), false),
+      region(&half_disc, &sq(0., 2.), true),
+    );
+    assert_eq!((below.len(), above.len()), (1, 1));
+    assert!((area(&below) - pi * 0.32).abs() < 0.01, "{}", area(&below));
+    assert!(
+      (area(&above) - (4. - pi * 0.32)).abs() < 0.01,
+      "{}",
+      area(&above)
+    );
+
+    // A curve that never reaches the bounds: the far side is the bounds with a hole.
+    let disc = |p: Vec2| (p - Vec2::new(1., 1.)).norm() - 0.5;
+    let above = region(&disc, &sq(0., 2.), true);
+    assert_eq!(above.len(), 2);
+    assert!(
+      (area(&above) - (4. - pi * 0.25)).abs() < 0.01,
+      "{}",
+      area(&above)
+    );
+    assert!((area(&region(&disc, &sq(0., 2.), false)) - pi * 0.25).abs() < 0.01);
+
+    let flat = |_: Vec2| -1.;
+    assert_eq!(region(&flat, &sq(0., 2.), false), sq(0., 2.));
+    assert!(region(&flat, &sq(0., 2.), true).is_empty());
+
+    // Bounds with a hole the curve runs through.
+    let mut ring = sq(0., 4.);
+    ring.push(vec![
+      Vec2::new(1., 1.),
+      Vec2::new(1., 3.),
+      Vec2::new(3., 3.),
+      Vec2::new(3., 1.),
+    ]);
+    let split = |p: Vec2| p.x - 2.2 + 0.3 * (p.y * 2.).sin();
+    let (below, above) = (region(&split, &ring, false), region(&split, &ring, true));
+    assert!(
+      (area(&below) + area(&above) - 12.).abs() < 0.02,
+      "{} {}",
+      area(&below),
+      area(&above)
+    );
+    assert!(area(&below) > 5. && area(&above) > 4.);
+    assert_eq!(crossings(&below) + crossings(&above), 0);
+
+    // Many runs leaving through every side, some nested between another's ends.
+    let waves = |p: Vec2| {
+      (p.x * 1.7 + 0.4).sin() * (p.y * 1.3 - 0.9).cos() + 0.15 * (p.x * p.y * 0.4).sin() - 0.1
+    };
+    let (below, above) = (
+      region(&waves, &sq(0., 10.), false),
+      region(&waves, &sq(0., 10.), true),
+    );
+    assert!(
+      below.len() > 2 && above.len() > 2,
+      "{} {}",
+      below.len(),
+      above.len()
+    );
+    assert!(
+      (area(&below) + area(&above) - 100.).abs() < 0.2,
+      "{} {}",
+      area(&below),
+      area(&above)
+    );
+    assert_eq!(crossings(&below) + crossings(&above), 0);
+    for l in below.iter().chain(&above) {
+      assert!(l.len() >= 3);
+    }
+  }
+
+  #[test]
+  fn contour_region_builtin() {
+    let run = crate::parse_and_eval_program;
+    let ctx = run(
+      "p = rect(v2(0), v2(10)) | contour_region(|uv| fbm(pos=uv * 0.3 + v2(9, -8), octaves=3), \
+       tolerance=0.01, side=\"above\")",
+    )
+    .unwrap();
+    assert!(matches!(ctx.get_global("p").unwrap(), Value::Path(_)));
+    let ctx = run("f = |uv| fbm(pos=uv * 0.3 + v2(9, -8), octaves=3)").unwrap();
+    let cb = ctx.get_global("f").unwrap().as_callable().unwrap().clone();
+    let f = |p: Vec2| {
+      (ctx
+        .invoke_callable(&cb, &[Value::Vec2(p)], EMPTY_KWARGS)
+        .ok())?
+      .as_float()
+    };
+    let [below, above] =
+      [false, true].map(|side| trace_region(&f, &sq(0., 10.), 0.01, 4_000_000, side).unwrap());
+    assert!((area(&below) + area(&above) - 100.).abs() < 0.2);
+    assert_eq!(crossings(&below) + crossings(&above), 0);
+    assert!(run("p = contour_region(|uv| uv.x, rect(v2(0), v2(1)), side=\"left\")").is_err());
   }
 
   // An X-shaped zero set comes back as two Vs meeting at the crossing, also when its arms leave

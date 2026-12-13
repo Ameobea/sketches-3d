@@ -1158,3 +1158,117 @@ shell = icosphere(radius=1, resolution=3) | extrude_along_normals(|p| 0.1 + 0.05
   assert_eq!((scalar.0, vectorized.0), (0, 14));
   assert!(scalar.1 == vectorized.1);
 }
+
+fn displaced(src: &str) -> (std::rc::Rc<LinkedMesh<()>>, Vec<String>) {
+  let ctx = parse_and_eval_program(&format!("m = {src}")).unwrap();
+  let m = ctx.get_global("m").unwrap().as_mesh().unwrap().mesh.clone();
+  let prints = ctx.prints.borrow().clone();
+  (m, prints)
+}
+
+/// Border edges away from the outline of a `grid(4, ..)`: the holes a cut would leave unwalled.
+fn open_inside_grid(m: &LinkedMesh<()>) -> usize {
+  let on_outline = |a: mesh::linked_mesh::Vec3, b: mesh::linked_mesh::Vec3| {
+    [0, 2]
+      .into_iter()
+      .any(|i| a[i].abs() > 1.999 && b[i].abs() > 1.999)
+  };
+  (m.edges.values())
+    .filter(|e| e.faces.len() == 1)
+    .filter(|e| {
+      let [a, b] = e.vertices.map(|k| m.vertices[k].position);
+      !on_outline(a, b)
+    })
+    .count()
+}
+
+#[test]
+fn displace_cuts_height_jumps_into_walls() {
+  let heights = |m: &LinkedMesh<()>| -> Vec<i32> {
+    let ys: std::collections::BTreeSet<i32> = (m
+      .vertices
+      .values()
+      .map(|v| (v.position.y * 1000.).round() as i32))
+    .collect();
+    ys.into_iter().collect()
+  };
+
+  // A straight jump needs no refinement at all: two flat sheets and a wall.
+  let (m, prints) =
+    displaced("grid(4, 1) | displace(|p| if p.x > 0.3 { 0.5 } else { 0 }, refine=0.01)");
+  assert!(m.vertices.len() <= 12, "{}", m.vertices.len());
+  assert_eq!(heights(&m), [0, 500]);
+  assert_eq!(open_inside_grid(&m), 0);
+  assert!(prints.is_empty(), "{prints:?}");
+
+  // Crossing jumps: four walls share the line where they meet.
+  let (m, _) = displaced(
+    "grid(4, 1) | displace(|p| (if p.x > 0.3 { 0.5 } else { 0 }) + (if p.z > 0.1 { 0.3 } else { 0 \
+     }), refine=0.01)",
+  );
+  assert!(m.vertices.len() <= 40, "{}", m.vertices.len());
+  assert_eq!(heights(&m), [0, 300, 500, 800]);
+  assert_eq!(open_inside_grid(&m), 0);
+
+  // A jump that fades out along its line closes up where it ends.
+  let (m, _) = displaced(
+    "grid(4, 1) | displace(|p| if p.x > 0.3 { max(p.z, 0) * 0.4 } else { 0 }, refine=0.01)",
+  );
+  assert_eq!(open_inside_grid(&m), 0);
+
+  // Curved jumps, alone and with sloped sides, and the rings of a step function.
+  for (src, levels) in [
+    ("if len(p.xz) < 1.1 { 0.5 } else { 0 }", Some(vec![0, 500])),
+    (
+      "if len(p.xz) < 1.1 { 0.5 + 0.1 * p.x } else { 0.1 * sin(p.z * 3) }",
+      None,
+    ),
+    ("round(len(p.xz)) * 0.2", Some(vec![0, 200, 400, 600])),
+    (
+      "floor(p.x * 2) * 0.2",
+      Some((-4..4).map(|k| k * 200).collect()),
+    ),
+  ] {
+    let (m, prints) = displaced(&format!("grid(4, 1) | displace(|p| {src}, refine=0.01)"));
+    assert_eq!(open_inside_grid(&m), 0, "{src}");
+    assert!(m.vertices.len() < 2000, "{src}: {}", m.vertices.len());
+    assert!(prints.is_empty(), "{src}: {prints:?}");
+    if let Some(levels) = levels {
+      assert_eq!(heights(&m), levels, "{src}");
+    }
+  }
+
+  // Closed meshes stay closed, over smooth surfaces and across sharp edges.
+  for src in [
+    "icosphere(1, 3) | displace(|p| if p.y > 0.31 { 0.2 } else { 0 }, refine=0.01)",
+    "box(2) | displace(|p| if p.y + 0.3 * p.x > 0.25 { 0.2 } else { 0 }, refine=0.01)",
+  ] {
+    let (m, _) = displaced(src);
+    m.check_is_manifold::<true>()
+      .unwrap_or_else(|e| panic!("{src}: {e:?}"));
+  }
+
+  // A guard that can jump but doesn't is no cut.
+  let (m, _) = displaced(
+    "grid(4, 4) | displace(|p| if p.x > 0.3 { 0.5 * (p.x - 0.3) } else { 0 }, refine=0.01)",
+  );
+  assert_eq!(open_inside_grid(&m), 0);
+  assert!(m.edges.values().all(|e| e.faces.len() <= 2));
+  let coincident: std::collections::HashSet<[u32; 3]> = (m
+    .vertices
+    .values()
+    .map(|v| v.position.map(f32::to_bits).into()))
+  .collect();
+  assert_eq!(coincident.len(), m.vertices.len());
+}
+
+#[test]
+fn displace_warns_about_a_jump_it_cannot_cut() {
+  let (_, prints) = displaced("grid(4, 1) | displace(|p| len(floor(p.xz)) * 0.2, refine=0.05)");
+  assert!(
+    prints
+      .iter()
+      .any(|p| p.contains("warning@") && p.contains("left as a ramp")),
+    "{prints:?}"
+  );
+}

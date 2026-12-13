@@ -43,7 +43,7 @@ thread_local! {
 
 /// `raw` holds each step lattice's argument (see [`Guards::raw`]); `arms` the arm each conditional
 /// takes, by `ord`.
-fn pins_for(
+pub(crate) fn pins_for(
   sites: &[GuardSite],
   g: &[f32],
   raw: Option<&[f32]>,

@@ -16,8 +16,9 @@ use nalgebra::Matrix4;
 use smallvec::SmallVec;
 
 use crate::{
+  builtins::embed_regions::pins_for,
   builtins::vertex_attrs::{attr_name, cut_by_field, refine_kwargs, FieldSrc},
-  guards::extract_guards,
+  guards::{extract_guard_sites, extract_guards, specialise, GuardSite, Pin, SiteKind},
   mesh_ops::{
     displace::{coincident_groups, edge_dir, extrude_region, face_dir, group_dir},
     mesh_ops::{has_full_shading_normals, refresh_stale_normals},
@@ -25,13 +26,14 @@ use crate::{
       refine_field, refine_region_with, Crease, CreaseHook, Lanes, Offer, Refine, Region, Site,
       Waves,
     },
+    split_field::cut_contour_at,
     surface_chart::surface_chart,
     tessellate_polygon::clear_straddle,
   },
   take_mesh_data,
   tex_vectorize::MIN_TEXELS,
   vertex_cb::{lanes_value, VertexCb},
-  ArgRef, Callable, ErrorStack, EvalCtx, MeshHandle, MeshShell, Sym, Value,
+  ArgRef, Callable, Closure, ErrorStack, EvalCtx, MeshHandle, MeshShell, Sym, Value,
 };
 
 /// A mesh arg about to be given up for its data, with what its edited copy needs from it.
@@ -211,6 +213,8 @@ struct Creases {
   verts: FxHashMap<[u32; 3], u16>,
   /// Edges running along one, as their ends in ascending order.
   edges: FxHashSet<[[u32; 3]; 2]>,
+  /// Where the height jumps: the vertices here are one per side, each with its side's height.
+  torn: FxHashSet<[u32; 3]>,
 }
 
 impl Creases {
@@ -221,6 +225,140 @@ impl Creases {
 }
 
 type Guards = SmallVec<[f32; 8]>;
+
+type SideKey = Vec<(usize, u8, u32)>;
+
+/// One-sided heights at a jump: the callback with every construct that can jump pinned to the
+/// branch it takes at a point beside the jump.
+struct Sides<'a> {
+  closure: &'a Closure,
+  sites: Vec<GuardSite>,
+  guards: Rc<Callable>,
+  raw: Option<Rc<Callable>>,
+  arms: Option<Rc<Callable>>,
+  arm_ords: Vec<usize>,
+  kept: FxHashSet<usize>,
+  pinned: RefCell<FxHashMap<SideKey, Option<Rc<Callable>>>>,
+}
+
+impl<'a> Sides<'a> {
+  const FIXED: &'static [&'static str] = &["pos", "normal"];
+
+  fn new(ctx: &EvalCtx, closure: &'a Closure) -> Option<Self> {
+    let g = extract_guard_sites(ctx, closure)?;
+    let jumps = |k: SiteKind| matches!(k, SiteKind::Cmp(_) | SiteKind::Cond) || k.is_step();
+    let kept: FxHashSet<usize> = (g.sites.iter())
+      .filter(|s| jumps(s.kind))
+      .map(|s| s.ord)
+      .collect();
+    let wrap = |c| Rc::new(Callable::Closure(c));
+    (!kept.is_empty()).then(|| Sides {
+      closure,
+      sites: g.sites,
+      guards: wrap(g.closure),
+      raw: g.raw.map(wrap),
+      arms: g.arms.map(wrap),
+      arm_ords: g.arm_ords,
+      kept,
+      pinned: RefCell::default(),
+    })
+  }
+
+  /// Whether guard `i` (of the flat guard array) belongs to a construct that can jump.
+  fn jumps(&self, i: usize) -> bool {
+    (self.sites.get(i)).is_some_and(|s| self.kept.contains(&s.ord))
+  }
+
+  fn floats(
+    ctx: &EvalCtx,
+    m: &LinkedMesh<()>,
+    cb: &Rc<Callable>,
+    p: Vec3,
+    n: Vec3,
+  ) -> Option<Vec<f32>> {
+    let cb = VertexCb::new(ctx, "displace", cb, Self::FIXED, m).ok()?;
+    let out = cb.invoke_fixed(ctx, &height_args(p, n, None)).ok()?;
+    (out.as_sequence()?.consume(ctx))
+      .map(|v| v.ok()?.as_float())
+      .collect()
+  }
+
+  /// The side `beside` is on.  `None` where a guard is vector-valued (no telling which pin is
+  /// whose) or the callback errors.
+  fn at(
+    &self,
+    ctx: &EvalCtx,
+    m: &LinkedMesh<()>,
+    beside: Vec3,
+    n: Vec3,
+  ) -> Option<(SideKey, Rc<Callable>)> {
+    let g = Self::floats(ctx, m, &self.guards, beside, n)?;
+    if g.len() != self.sites.len() {
+      return None;
+    }
+    let raw = match &self.raw {
+      Some(cb) => Some(Self::floats(ctx, m, cb, beside, n)?),
+      None => None,
+    };
+    let arms: Vec<(usize, f32)> = match &self.arms {
+      Some(cb) => (self.arm_ords.iter().copied())
+        .zip(Self::floats(ctx, m, cb, beside, n)?)
+        .collect(),
+      None => Vec::new(),
+    };
+    let pins = pins_for(&self.sites, &g, raw.as_deref(), &arms, &self.kept)?;
+    let mut key: SideKey = (pins.iter())
+      .map(|(&ord, pin)| match *pin {
+        Pin::Arm(i) => (ord, 0, i as u32),
+        Pin::Arg(i) => (ord, 1, i as u32),
+        Pin::NegArg(i) => (ord, 2, i as u32),
+        Pin::Const(c) => (ord, 3, c.to_bits()),
+        Pin::ArgMinus(c) => (ord, 4, c.to_bits()),
+      })
+      .collect();
+    key.sort_unstable();
+    let cb = (self.pinned.borrow_mut().entry(key.clone()))
+      .or_insert_with(|| {
+        let (c, _) = specialise(ctx, self.closure, &pins)?;
+        Some(Rc::new(Callable::Closure(c)))
+      })
+      .clone()?;
+    Some((key, cb))
+  }
+
+  fn height(
+    ctx: &EvalCtx,
+    m: &LinkedMesh<()>,
+    side: &Rc<Callable>,
+    p: Vec3,
+    n: Vec3,
+  ) -> Result<f32, ErrorStack> {
+    let cb = VertexCb::new(ctx, "displace", side, Self::FIXED, m)?;
+    Height::num(cb.invoke_fixed(ctx, &height_args(p, n, None))?)
+  }
+}
+
+/// The two copies `[a, b]`, `[a2, b2]` of every edge the mesh is cut along, `a → b` as its face
+/// winds it and `b2 → a2` as the face across does.
+fn cut_rims(m: &LinkedMesh<()>, torn: &FxHashSet<[u32; 3]>) -> Vec<[VertexKey; 4]> {
+  let at = |k: VertexKey| -> [u32; 3] { m.vertices[k].position.map(f32::to_bits).into() };
+  let mut rims: FxHashMap<[[u32; 3]; 2], [VertexKey; 2]> = FxHashMap::default();
+  for e in m.edges.values() {
+    if e.faces.len() != 1 || !e.vertices.iter().all(|&k| torn.contains(&at(k))) {
+      continue;
+    }
+    let vs = m.faces[e.faces[0]].vertices;
+    let i = (0..3)
+      .find(|&i| e.vertices.contains(&vs[i]) && e.vertices.contains(&vs[(i + 1) % 3]))
+      .unwrap();
+    let ends = [vs[i], vs[(i + 1) % 3]];
+    rims.insert(ends.map(at), ends);
+  }
+  (rims.iter())
+    .filter(|(at, _)| at[0] < at[1])
+    .filter_map(|(at, &[a, b])| rims.get(&[at[1], at[0]]).map(|&[b2, a2]| [a, b, a2, b2]))
+    .collect()
+}
 
 /// Guard slot of the distance field's own creases; the callback's guards take the ones below.
 const FEATURE: usize = 15;
@@ -337,7 +475,65 @@ fn refine_height(
     Site::Edge(g) => unit(edge_dir(m, g)),
     Site::Face(f) => unit(face_dir(m, f)),
   };
+  let bits = |p: Vec3| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
+  let closure = match callback {
+    Value::Callable(cb) => match &**cb {
+      Callable::Closure(closure) => Some(closure),
+      _ => None,
+    },
+    _ => None,
+  };
+  let sides = closure
+    .filter(|_| region.is_none() && dist.is_none())
+    .and_then(|c| Sides::new(ctx, c));
+  let torn: RefCell<FxHashSet<[u32; 3]>> = RefCell::default();
+  // The side of the jumps a face lies on, by its centroid. `None` for a face that another jump
+  // runs through (its corners, pulled in a little, don't all agree with the centroid): it has no
+  // one side yet.
+  let face_sides: RefCell<FxHashMap<[u32; 3], Option<(SideKey, Rc<Callable>)>>> =
+    RefCell::default();
+  let face_side = |m: &LinkedMesh<()>, f: FaceKey| {
+    let sides = sides.as_ref()?;
+    let corners = m.faces[f].vertices.map(|k| m.vertices[k].position);
+    let centroid = corners.iter().sum::<Vec3>() / 3.;
+    if let Some(known) = face_sides.borrow().get(&bits(centroid)) {
+      return known.clone();
+    }
+    let n = site_normal(m, &Site::Face(f));
+    let side = sides.at(ctx, m, centroid, n).filter(|(key, _)| {
+      let mut inset = corners.iter().map(|p| p.lerp(&centroid, 0.1));
+      inset.all(|p| sides.at(ctx, m, p, n).is_some_and(|s| s.0 == *key))
+    });
+    face_sides.borrow_mut().insert(bits(centroid), side.clone());
+    side
+  };
+  // A probe beside a cut reads its face's side of the jump: the cut's chords and the jump's
+  // curve part by up to the tolerance, and a probe in that sliver would see the other side. One
+  // on a cut edge also marks where it may leave a vertex.
+  let one_sided = |m: &LinkedMesh<()>, p: Vec3, site: &Site| -> Result<Option<f32>, ErrorStack> {
+    let on = |k: &VertexKey| torn.borrow().contains(&bits(m.vertices[*k].position));
+    let (face, along) = match *site {
+      Site::Edge(&[ek, ..]) if m.edges[ek].vertices.iter().any(on) => {
+        let e = &m.edges[ek];
+        (e.faces[0], e.faces.len() == 1 && e.vertices.iter().all(on))
+      }
+      Site::Face(f) if m.faces[f].vertices.iter().any(on) => (f, false),
+      _ => return Ok(None),
+    };
+    let Some((_, side)) = face_side(m, face) else {
+      return Ok(None);
+    };
+    if along {
+      torn.borrow_mut().insert(bits(p));
+    }
+    Sides::height(ctx, m, &side, p, site_normal(m, site))
+      .map(Some)
+      .map_err(wrap_err)
+  };
   let sample = |m: &LinkedMesh<()>, p: Vec3, site: Site| -> Result<Lanes, ErrorStack> {
+    if let Some(h) = one_sided(m, p, &site)? {
+      return Ok([h, 0., 0., 0.]);
+    }
     let d = dist_at(dist, ctx, m, p, &site)?;
     let h = height.at(ctx, p, site_normal(m, &site), d);
     Ok([h.map_err(wrap_err)?, 0., 0., 0.])
@@ -357,22 +553,21 @@ fn refine_height(
         .map(|(i, &(p, n))| height.at(ctx, p, n, ds.as_ref().map(|ds| ds[i])))
         .collect(),
     };
-    Some(
-      hs.map(|hs| hs.into_iter().map(|h| [h, 0., 0., 0.]).collect())
-        .map_err(wrap_err),
-    )
+    Some(hs.map_err(wrap_err).and_then(|mut hs: Vec<f32>| {
+      if !torn.borrow().is_empty() {
+        for (h, (p, site)) in hs.iter_mut().zip(probes) {
+          if let Some(own) = one_sided(m, *p, site)? {
+            *h = own;
+          }
+        }
+      }
+      Ok(hs.into_iter().map(|h| [h, 0., 0., 0.]).collect())
+    }))
   };
   let batched = vectorized || dist.is_some_and(|d| d.batches(ctx));
   let probes = Waves(sample, batched.then_some(wave));
 
   let creases = RefCell::new(Creases::default());
-  let closure = match callback {
-    Value::Callable(cb) => match &**cb {
-      Callable::Closure(closure) => Some(closure),
-      _ => None,
-    },
-    _ => None,
-  };
   let Some(closure) = closure else {
     refine_region_with(out, xf, vals, r, None, region, None, probes)?;
     return Ok(creases.into_inner());
@@ -409,7 +604,6 @@ fn refine_height(
     all.truncate(FEATURE);
     Some(all)
   };
-  let bits = |p: Vec3| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
   let at_vertex: RefCell<FxHashMap<VertexKey, Option<Guards>>> = RefCell::default();
   // Vertices by position, current while creases are being placed.
   let twins: RefCell<FxHashMap<[u32; 3], SmallVec<[VertexKey; 2]>>> = RefCell::default();
@@ -491,6 +685,8 @@ fn refine_height(
   };
 
   let proven = Cell::new(0u16);
+  let jump_eps = r.tol * 1e-2;
+  let world_len = |v: Vec3| xf.transform_vector(&v).norm();
   // One edge: where a crease of the height crosses it, split it there (or slide its near end
   // onto the crease). `sweep` 0 judges by the edge's ends alone; 1 is for the guards that turned
   // out to mark real creases, on edges whose ends agree, which are then sampled inside too; 2
@@ -647,9 +843,15 @@ fn refine_height(
       Ok::<_, ErrorStack>((lo + hi) * 0.5)
     };
     let mut crossing = None;
+    // An edge along a cut only wavers about the jump's curve.
+    let along = {
+      let on = |p: Vec3| creases.borrow().verts.get(&bits(p)).copied().unwrap_or(0);
+      on(pa) & on(pb)
+    };
     'guards: for i in (0..ga.len().min(gb.len())).chain(features.map(|_| FEATURE)) {
       let known = i == FEATURE || proven.get() & (1 << i) != 0;
-      if (sweep == 1 && i == FEATURE) || (sweep != 0 && !known) {
+      let cut = along & (1 << i) != 0 && sides.as_ref().is_some_and(|s| s.jumps(i));
+      if (sweep == 1 && i == FEATURE) || (sweep != 0 && !known) || cut {
         continue;
       }
       let at = samples(i)?;
@@ -692,6 +894,11 @@ fn refine_height(
     // sliding would disturb something else: a border or seam, the region's outline, another
     // crease (such an end still counts as on this one, a little up one side)...
     let target = pa.lerp(&pb, t);
+    let cut_end = |p: Vec3| torn.borrow().contains(&bits(p));
+    // Beside a cut the jump's curve and its chords part by up to the tolerance; an edge from a
+    // cut vertex that crosses the curve there is crossing that sliver.
+
+    let on_tear = e.faces.len() == 1 && cut_end(pa) && cut_end(pb);
     let near = |k: VertexKey| {
       (out.vertices[k].position - target).norm() < (0.1 * r.min_edge).max(0.02 * len)
     };
@@ -795,6 +1002,9 @@ fn refine_height(
       vals.insert(v, [h, 0., 0., 0.]);
       twins.borrow_mut().entry(bits(p)).or_default().push(v);
       *creases.borrow_mut().verts.entry(bits(p)).or_default() |= 1 << i;
+      if on_tear {
+        torn.borrow_mut().insert(bits(p));
+      }
     }
     let vm = vm.unwrap();
     Ok(Crease::Split(vm, [a, b]))
@@ -839,6 +1049,328 @@ fn refine_height(
       })
       .fold(0, |bits, i| bits | 1 << i)
   };
+
+  // Cuts the mesh along the edges the height jumps across: each side gets its own copy of the
+  // vertices there, with its own height, which leaves the refinement nothing to chase.
+  let cut_jumps =
+    |out: &mut LinkedMesh<()>, vals: &mut FxHashMap<VertexKey, Lanes>| -> Result<(), ErrorStack> {
+      let Some(sides) = &sides else {
+        return Ok(());
+      };
+      let on = |out: &LinkedMesh<()>, k: VertexKey| {
+        let verts = &creases.borrow().verts;
+        verts
+          .get(&bits(out.vertices[k].position))
+          .copied()
+          .unwrap_or(0)
+      };
+      let jump_guard = |mask: u16| (0..FEATURE).find(|&i| mask & 1 << i != 0 && sides.jumps(i));
+      let work: Vec<[VertexKey; 2]> = out
+        .edges
+        .values()
+        .filter(|e| e.faces.len() == 2)
+        .filter(|e| jump_guard(on(out, e.vertices[0]) & on(out, e.vertices[1])).is_some())
+        .map(|e| e.vertices)
+        .collect();
+      let mut jumps: FxHashSet<[[u32; 3]; 2]> = FxHashSet::default();
+      for [a, b] in work {
+        let Some(ek) = out.get_edge_key([a, b]) else {
+          continue;
+        };
+        let &[f0, f1] = &out.edges[ek].faces[..] else {
+          continue;
+        };
+        let (Some((k0, s0)), Some((k1, s1))) = (face_side(out, f0), face_side(out, f1)) else {
+          continue;
+        };
+        if k0 == k1 {
+          continue;
+        }
+        let (pa, pb) = (out.vertices[a].position, out.vertices[b].position);
+        let mid = (pa + pb) * 0.5;
+        let n = match reads_normal {
+          true => unit(edge_dir(out, &[ek])),
+          false => Vec3::zeros(),
+        };
+        let mut differs = false;
+        for p in [pa, mid, pb] {
+          let h = |side| Sides::height(ctx, out, side, p, n).map_err(wrap_err);
+          differs |= (h(&s0)? - h(&s1)?).abs() > jump_eps;
+        }
+        if !differs {
+          continue;
+        }
+        let (x, y) = (bits(pa), bits(pb));
+        jumps.insert([x.min(y), x.max(y)]);
+      }
+      if jumps.is_empty() {
+        return Ok(());
+      }
+
+      let ends: FxHashSet<[u32; 3]> = jumps.iter().flatten().copied().collect();
+      torn.borrow_mut().extend(ends.iter().copied());
+      let keys: Vec<VertexKey> = out
+        .vertices
+        .iter()
+        .filter(|(_, v)| ends.contains(&bits(v.position)))
+        .map(|(k, _)| k)
+        .collect();
+      for v in keys {
+        let p = out.vertices[v].position;
+        let mut rest: SmallVec<[FaceKey; 12]> = SmallVec::new();
+        for &e in &out.vertices[v].edges {
+          for &f in &out.edges[e].faces {
+            if !rest.contains(&f) {
+              rest.push(f);
+            }
+          }
+        }
+        // The runs of faces around the vertex between jump edges (and borders).
+        let mut sectors: SmallVec<[SmallVec<[FaceKey; 12]>; 4]> = SmallVec::new();
+        while let Some(seed) = rest.pop() {
+          let mut sector: SmallVec<[FaceKey; 12]> = SmallVec::from_slice(&[seed]);
+          let mut i = 0;
+          while i < sector.len() {
+            for e in out.faces[sector[i]].edges {
+              let edge = &out.edges[e];
+              if !edge.vertices.contains(&v) || edge.faces.len() != 2 {
+                continue;
+              }
+              let [x, y] = edge.vertices.map(|k| bits(out.vertices[k].position));
+              if jumps.contains(&[x.min(y), x.max(y)]) {
+                continue;
+              }
+              for &g in &edge.faces {
+                if let Some(j) = rest.iter().position(|&r| r == g) {
+                  sector.push(rest.swap_remove(j));
+                }
+              }
+            }
+            i += 1;
+          }
+          sectors.push(sector);
+        }
+        if sectors.len() < 2 {
+          continue;
+        }
+        let n = normal_at(out, v);
+        let mut hs: SmallVec<[f32; 4]> = SmallVec::new();
+        for sector in &sectors {
+          let Some((_, side)) = sector.iter().find_map(|&f| face_side(out, f)) else {
+            break;
+          };
+          hs.push(Sides::height(ctx, out, &side, p, n).map_err(wrap_err)?);
+        }
+        if hs.len() < sectors.len() || (hs.len() == 2 && (hs[0] - hs[1]).abs() <= jump_eps) {
+          continue;
+        }
+        vals.insert(v, [hs[0], 0., 0., 0.]);
+        for (sector, &h) in sectors.iter().zip(&hs).skip(1) {
+          let clone = out.split_off_faces(v, sector);
+          vals.insert(clone, [h, 0., 0., 0.]);
+        }
+      }
+      Ok(())
+    };
+  // A vertex on a jump's curve with one side around it (a step drawn along the mesh's border)
+  // takes that side's height.
+  let settle_on_jumps =
+    |out: &LinkedMesh<()>, vals: &mut FxHashMap<VertexKey, Lanes>| -> Result<(), ErrorStack> {
+      let Some(sides) = &sides else {
+        return Ok(());
+      };
+      for (k, v) in out.vertices.iter() {
+        let p = v.position;
+        let mask = creases.borrow().verts.get(&bits(p)).copied().unwrap_or(0);
+        let jumpy = (0..FEATURE).any(|i| mask & 1 << i != 0 && sides.jumps(i));
+        if !jumpy || torn.borrow().contains(&bits(p)) {
+          continue;
+        }
+        let mut around = (v.edges.iter())
+          .flat_map(|&e| &out.edges[e].faces)
+          .map(|&f| face_side(out, f));
+        let Some(Some((key, side))) = around.next() else {
+          continue;
+        };
+        if around.all(|s| s.is_some_and(|s| s.0 == key)) {
+          torn.borrow_mut().insert(bits(p));
+          let h = Sides::height(ctx, out, &side, p, normal_at(out, k)).map_err(wrap_err)?;
+          vals.insert(k, [h, 0., 0., 0.]);
+        }
+      }
+      Ok(())
+    };
+
+  // Jumps are cut into the mesh before anything is refined by height: along each jump guard's
+  // zero set as `emboss` cuts a field's contour (refined where the guard bends, then marching
+  // triangles), which leaves the height continuous over every face.
+  if let Some(sides) = &sides {
+    let was: FxHashMap<VertexKey, [u32; 3]> = (out.vertices.iter())
+      .map(|(k, v)| (k, bits(v.position)))
+      .collect();
+    let uncut = |why: &str| {
+      let loc = ctx.resolve_loc(crate::tex_vectorize::body_loc(sides.closure));
+      ctx.push_warning(
+        loc,
+        &format!("displace: {why}; it is left as a ramp, not cut into a wall"),
+      );
+    };
+    let jumpy = (sides.sites.iter().enumerate()).filter(|(i, _)| *i < FEATURE && sides.jumps(*i));
+    for (i, site) in jumpy {
+      let step = site.kind.is_step();
+      let src = match (step, &sides.raw) {
+        (true, Some(raw)) => raw,
+        (true, None) => continue,
+        _ => &sides.guards,
+      };
+      let Ok(cb) = VertexCb::new(ctx, "displace", src, Sides::FIXED, out) else {
+        continue;
+      };
+      let field = |p: Vec3, n: Vec3| -> Option<f32> {
+        let all = cb.invoke_fixed(ctx, &height_args(p, n, None)).ok()?;
+        all.as_sequence()?.consume(ctx).nth(i)?.ok()?.as_float()
+      };
+      let at: Option<FxHashMap<VertexKey, f32>> = (out.vertices.iter())
+        .map(|(k, v)| Some((k, field(v.position, normal_at(out, k))?)))
+        .collect();
+      let Some(mut at) = at else {
+        uncut("the height jumps on a vector's components");
+        continue;
+      };
+      // Edge midpoints count too: a ring's guard is the same at every corner of a face around it.
+      let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+      let mut slope = (0., 0);
+      for (ek, e) in out.edges.iter() {
+        let [a, b] = e.vertices;
+        let (pa, pb) = (out.vertices[a].position, out.vertices[b].position);
+        let (x, y, len) = (at[&a], at[&b], world_len(pb - pa));
+        let n = match reads_normal {
+          true => unit(edge_dir(out, &[ek])),
+          false => Vec3::zeros(),
+        };
+        let mid = field((pa + pb) * 0.5, n).unwrap_or(x);
+        (lo, hi) = (lo.min(x).min(y).min(mid), hi.max(x).max(y).max(mid));
+        if len > 0. {
+          slope = (
+            slope.0 + 2. * (mid - x).abs().max((mid - y).abs()) / len,
+            slope.1 + 1,
+          );
+        }
+      }
+      if slope.0 == 0. {
+        continue;
+      }
+      // A step's lattice has a level at every integer (half-integer for `round`).
+      let half = if site.kind == SiteKind::Round {
+        0.5
+      } else {
+        0.
+      };
+      let levels: Vec<f32> = match step {
+        true if hi - lo < 64. => (((lo - half).ceil() as i32)..=((hi - half).floor() as i32))
+          .map(|k| k as f32 + half)
+          .collect(),
+        true => {
+          uncut("the height steps through more than 64 levels");
+          continue;
+        }
+        false => vec![0.],
+      };
+      // The guard's own units, by its mean slope over the mesh.
+      let tol = Refine {
+        tol: r.tol * slope.0 / slope.1 as f32,
+        ..*r
+      };
+      for level in levels {
+        let old: FxHashSet<VertexKey> = out.vertices.keys().collect();
+        let mut lanes: FxHashMap<VertexKey, Lanes> =
+          at.iter().map(|(&k, &v)| (k, [v, 0., 0., 0.])).collect();
+        let one = |m: &LinkedMesh<()>, p: Vec3, site: Site| -> Result<Lanes, ErrorStack> {
+          let g = field(p, site_normal(m, &site));
+          Ok([g.unwrap_or(level), 0., 0., 0.])
+        };
+        let none = |_: &LinkedMesh<()>, _: &[(Vec3, Site)]| None;
+        refine_field(
+          out,
+          xf,
+          &mut lanes,
+          &tol,
+          Some(level),
+          Waves(one, false.then_some(none)),
+        )?;
+        at = lanes.into_iter().map(|(k, v)| (k, v[0])).collect();
+        // Split at the guard's own zero rather than its chord's: the cut's vertices then sit on
+        // the jump's curve, and only the chords between them stand off it.
+        let n = Vec3::zeros();
+        cut_contour_at(out, &mut at, level, |lo, hi, t| {
+          let (mut a, mut b) = (0f32, 1f32);
+          for _ in 0..16 {
+            let mid = 0.5 * (a + b);
+            match field(lo.lerp(&hi, mid), n) {
+              Some(g) if g < level => a = mid,
+              Some(_) => b = mid,
+              None => return t,
+            }
+          }
+          0.5 * (a + b)
+        });
+        let scale = if step {
+          level.abs().max(1.)
+        } else {
+          lo.abs().max(hi.abs())
+        };
+        let mut creases = creases.borrow_mut();
+        for (k, _) in at
+          .iter()
+          .filter(|(_, v)| (**v - level).abs() <= 1e-5 * scale)
+        {
+          *creases
+            .verts
+            .entry(bits(out.vertices[*k].position))
+            .or_default() |= 1 << i;
+        }
+        // A vertex this cut put on an edge of an earlier one is on that cut too.
+        let mut fresh: Vec<VertexKey> = out.vertices.keys().filter(|k| !old.contains(k)).collect();
+        loop {
+          let before = fresh.len();
+          fresh.retain(|&k| {
+            let p = out.vertices[k].position;
+            let ends: SmallVec<[(Vec3, u16); 8]> = (out.vertices[k].edges.iter())
+              .map(|&e| out.edges[e].vertices)
+              .map(|[a, b]| out.vertices[if a == k { b } else { a }].position)
+              .filter_map(|q| Some((q - p, *creases.verts.get(&bits(q))?)))
+              .collect();
+            let straight = |a: Vec3, b: Vec3| {
+              a.dot(&b) < 0.
+                && a.cross(&b).norm_squared() <= 1e-8 * a.norm_squared() * b.norm_squared()
+            };
+            let mask = (ends.iter().enumerate())
+              .flat_map(|(j, a)| ends[..j].iter().map(move |b| (a, b)))
+              .filter(|(a, b)| straight(a.0, b.0))
+              .fold(0, |m, (a, b)| m | (a.1 & b.1));
+            let had = creases.verts.get(&bits(p)).copied().unwrap_or(0);
+            if mask & !had != 0 {
+              creases.verts.insert(bits(p), had | mask);
+            }
+            mask & !had == 0
+          });
+          if fresh.len() == before {
+            break;
+          }
+        }
+      }
+    }
+    let moved: Vec<VertexKey> = (out.vertices.iter())
+      .filter(|(k, v)| was.get(k) != Some(&bits(v.position)))
+      .map(|(k, _)| k)
+      .collect();
+    for k in moved {
+      let h = height.at_vertex(ctx, out, k, normal_at(out, k), None);
+      vals.insert(k, [h.map_err(wrap_err)?, 0., 0., 0.]);
+    }
+    cut_jumps(out, vals)?;
+    settle_on_jumps(out, vals)?;
+  }
 
   // Creases go onto edges before the tolerance refinement, during it, and after. Before, so a
   // height is smooth over each face from the start and a straight crease needs no refinement at
@@ -937,6 +1469,46 @@ fn refine_height(
       }
     }
   }
+  // The refinement's own values on a cut are a probe's or a crossing's, whichever side those
+  // happened to read; every vertex there takes its own side's.
+  let torn = torn.into_inner();
+  if !torn.is_empty() {
+    let keys: Vec<VertexKey> = out
+      .vertices
+      .iter()
+      .filter(|(_, v)| torn.contains(&bits(v.position)))
+      .map(|(k, _)| k)
+      .collect();
+    for k in keys {
+      let face = (out.vertices[k].edges.first()).and_then(|&e| out.edges[e].faces.first());
+      let Some((_, side)) = face.and_then(|&f| face_side(out, f)) else {
+        continue;
+      };
+      let h = Sides::height(ctx, out, &side, out.vertices[k].position, normal_at(out, k));
+      vals.insert(k, [h.map_err(wrap_err)?, 0., 0., 0.]);
+    }
+    // Where a jump fades out along its cut the two sides meet again.
+    let mut twins: Vec<[VertexKey; 2]> = (cut_rims(out, &torn).into_iter())
+      .flat_map(|[a, b, a2, b2]| [[a, a2], [b, b2]])
+      .collect();
+    twins.sort_unstable();
+    twins.dedup();
+    let mut into: FxHashMap<VertexKey, VertexKey> = FxHashMap::default();
+    for [a, b] in twins {
+      let find = |mut k| {
+        while let Some(&to) = into.get(&k) {
+          k = to;
+        }
+        k
+      };
+      let (a, b) = (find(a), find(b));
+      if a != b && (vals[&a][0] - vals[&b][0]).abs() <= jump_eps {
+        out.merge_vertices(a, b);
+        vals.remove(&b);
+        into.insert(b, a);
+      }
+    }
+  }
   let mut creases = creases.into_inner();
 
   // Vertices that were already on a guard's zero (a crease along existing mesh edges) straddle
@@ -982,6 +1554,7 @@ fn refine_height(
     }
   }
   creases.edges.extend(found);
+  creases.torn = torn;
   Ok(creases)
 }
 
@@ -1099,7 +1672,12 @@ fn height_offsets<'a>(
     .flat_map(|group| {
       let h = group.iter().map(|k| vals[k][0]).sum::<f32>() / group.len() as f32;
       let dir = group_dir(&out, group, |_| true);
-      group.iter().map(move |&k| (k, dir, h))
+      let p = out.vertices[group[0]].position;
+      let torn = creases
+        .torn
+        .contains(&[p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
+      let vals = &vals;
+      (group.iter()).map(move |&k| (k, dir, if torn { vals[&k][0] } else { h }))
     })
     .collect();
   Ok(Offsets {
@@ -1211,8 +1789,55 @@ fn displaced(
       .map(|(k, _)| k)
       .collect()
   };
+  let home = |m: &LinkedMesh<()>, k: VertexKey| -> [u32; 3] {
+    m.vertices[k].position.map(f32::to_bits).into()
+  };
+  let walls: Vec<_> = (cut_rims(&out, &o.creases.torn).into_iter())
+    .map(|w| (w, [home(&out, w[0]), home(&out, w[1])]))
+    .collect();
+  let mut stacks: FxHashMap<[u32; 3], SmallVec<[VertexKey; 4]>> = FxHashMap::default();
+  for (k, _) in out.vertices.iter() {
+    let at = home(&out, k);
+    if o.creases.torn.contains(&at) {
+      stacks.entry(at).or_default().push(k);
+    }
+  }
   for &(k, dir, h) in &o.offsets {
     out.vertices[k].position += dir * h;
+  }
+  // Where cuts cross, more than two copies of a vertex stand in one line, and each wall's end
+  // takes in the ones between its own two.
+  let run = |m: &LinkedMesh<()>, from: VertexKey, to: VertexKey, at: &[u32; 3]| {
+    let (p, d) = (
+      m.vertices[from].position,
+      m.vertices[to].position - m.vertices[from].position,
+    );
+    let mut mid: SmallVec<[(f32, VertexKey); 4]> = (stacks[at].iter())
+      .map(|&k| ((m.vertices[k].position - p).dot(&d) / d.norm_squared(), k))
+      .filter(|(t, _)| *t > 1e-5 && *t < 1. - 1e-5)
+      .collect();
+    mid.sort_unstable_by(|x, y| x.0.total_cmp(&y.0));
+    let mid = mid.into_iter().map(|(_, k)| k);
+    std::iter::once(from)
+      .chain(mid)
+      .chain([to])
+      .collect::<SmallVec<[VertexKey; 4]>>()
+  };
+  for ([a, b, a2, b2], [at_a, at_b]) in walls {
+    let (side_a, side_b) = (run(&out, a, a2, &at_a), run(&out, b2, b, &at_b));
+    let fans = (side_a.windows(2).map(|w| [b, w[0], w[1]]))
+      .chain(side_b.windows(2).map(|w| [a2, w[0], w[1]]));
+    for tri in fans.collect::<SmallVec<[_; 4]>>() {
+      let [p, q, r] = tri.map(|k| out.vertices[k].position);
+      if p != q && q != r && r != p {
+        out.add_face(tri, ());
+      }
+    }
+    for ends in [[a, b], [a2, b2]] {
+      if let Some(e) = out.get_edge_key(ends) {
+        out.edges[e].sharp = true;
+      }
+    }
   }
   mark_creased(&mut out, creased);
   if !o.shade {

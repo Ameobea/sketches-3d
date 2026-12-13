@@ -1068,6 +1068,52 @@ pub const DEFS: &[FnDef] = &[
         ]
       ),
     ]),
+  def("contour_region")
+    .imp(imp!(contour::contour_region_impl(
+      ctx, def_ix, arg_refs, args, kwargs
+    )))
+    .sigs(sigs![
+      sig(
+        "path",
+        "The part of `bounds` where `field(uv)` is below `level` (or above it, with `side`), as \
+         closed loops: `contour`'s curves joined along the stretches of the bounds on that side, \
+         so the result fills, booleans and extrudes like any closed path.  Outer loops wind \
+         counter-clockwise and holes clockwise.  Where the whole of `bounds` is on that side it \
+         comes back as it is; where none is, the path is empty.  Tracing limits are `contour`'s.",
+        args![
+          arg("field", "|uv: vec2|: num").doc("Scalar field over the plane."),
+          arg("bounds", "path | seq<vec2 | seq<vec2>>")
+            .doc("Closed region to trace inside (subpaths combine even-odd)."),
+          arg("level", "num")
+            .default(|| Value::Float(0.))
+            .doc("Iso-value separating the two sides."),
+          arg("tolerance", "num | nil").default(|| Value::Nil).doc(
+            "Max distance between the loops and the true curve.  Defaults to 0.1% of the bounds' \
+             diagonal."
+          ),
+          arg("side", "str")
+            .default(|| Value::String("below".into()))
+            .doc("Which side to keep: `\"below\"` (`field < level`) or `\"above\"`."),
+        ]
+      ),
+      sig(
+        "path",
+        "Bounds-first form for pipelines: `rect(v2(0), v2(1)) | contour_region(|p| len(p) - 0.5)`.",
+        args![
+          arg("bounds", "path | seq<vec2 | seq<vec2>>").doc("Closed region to trace inside."),
+          arg("field", "|uv: vec2|: num").doc("Scalar field over the plane."),
+          arg("level", "num")
+            .default(|| Value::Float(0.))
+            .doc("Iso-value separating the two sides."),
+          arg("tolerance", "num | nil")
+            .default(|| Value::Nil)
+            .doc("Max distance between the loops and the true curve."),
+          arg("side", "str")
+            .default(|| Value::String("below".into()))
+            .doc("Which side to keep: `\"below\"` (`field < level`) or `\"above\"`."),
+        ]
+      ),
+    ]),
   def("discretize_path")
     .imp(imp!(trace_path::discretize_path_impl(
       ctx, def_ix, arg_refs, args, kwargs
