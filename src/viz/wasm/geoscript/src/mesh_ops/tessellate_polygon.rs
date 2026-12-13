@@ -1,9 +1,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use fxhash::{FxHashMap, FxHashSet};
+use fxhash::FxHashMap;
 use mesh::{
-  linked_mesh::{DisplacementNormalMethod, EdgeSplitPos, FaceKey, Vec3, Vertex, VertexKey},
+  linked_mesh::{DisplacementNormalMethod, EdgeSplitPos, Vec3, VertexKey},
   LinkedMesh,
 };
 
@@ -620,7 +620,7 @@ pub(super) struct SurfPt {
 
 /// Which probed surface a refinement pass measures (and which one positions its mesh).  `Both`
 /// (max deviation, top positions) is the shared-CDT behavior; `Top`/`Off` drive the per-cap
-/// independent interiors of [`tessellate_2d_paths_embedded_two_caps`].
+/// independent interiors of `tessellate_regions_two_caps`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SurfSel {
   Both,
@@ -1388,32 +1388,6 @@ pub(super) fn refine_cap(
   Ok((mesh, domain_uvs, stats))
 }
 
-/// One boundary loop of a two-cap solid: per ring slot, the top-cap / offset-cap vertex index
-/// (each cap's own `ix` space).  Both rails follow the same domain point sequence in
-/// wall-canonical direction (the border-edge orientation inside the *assembled*, flipped top-cap
-/// face), so slot k pairs 1:1 for wall stitching.
-pub struct TessRing {
-  pub top: Vec<usize>,
-  pub off: Vec<usize>,
-}
-
-/// The assembled closed solid from [`tessellate_2d_paths_embedded_two_caps`], plus everything
-/// `embed_path` needs to sharp-mark and author attributes onto it.  Top-cap vertices are
-/// `VertexKey::dense(i)` aligned with `top_uvs`; offset-cap vertex keys are listed in `off_vkeys`,
-/// aligned with `off_uvs`.  Wall faces are the ones in neither face set.
-pub struct TwoCapSolid {
-  pub mesh: LinkedMesh<()>,
-  pub top_uvs: Vec<Vec2>,
-  pub off_uvs: Vec<Vec2>,
-  pub off_vkeys: Vec<VertexKey>,
-  pub top_faces: FxHashSet<FaceKey>,
-  pub off_faces: FxHashSet<FaceKey>,
-  pub top_crease: CreaseUvs,
-  pub off_crease: CreaseUvs,
-  pub rings: Vec<TessRing>,
-  pub stats: RefineStats,
-}
-
 pub(super) struct CapBorder {
   adj: FxHashMap<usize, Vec<usize>>,
   ix_by_uv: FxHashMap<[u32; 2], usize>,
@@ -1660,196 +1634,6 @@ pub(super) fn conform_ring_pair(
   }
 
   Ok(Some((out_a, out_b)))
-}
-
-/// Whether `ring`'s direction matches the border-edge orientation inside its (pre-reversal) cap
-/// face.  The wall-canonical direction is the *opposite*: `extrude_with_offsets` reverses the
-/// original faces before deriving the border direction, so its walls follow the flipped cycle.
-fn ring_matches_face_winding(mesh: &LinkedMesh<()>, ring: &[usize]) -> Option<bool> {
-  let va = VertexKey::dense(ring[0] as u32);
-  let vb = VertexKey::dense(ring[1] as u32);
-  let ek = mesh.get_edge_key([va, vb])?;
-  let &fk = mesh.edges[ek].faces.first()?;
-  let vs = mesh.faces[fk].vertices;
-  Some((0..3).any(|i| vs[i] == va && vs[(i + 1) % 3] == vb))
-}
-
-/// §12.2b per-cap independent interior tessellation: refines the top cap for φ's curvature only
-/// and the offset cap for Ψ's, sharing just the densified boundary (which still tracks the worse
-/// of both surfaces — the walls are ruled between the rails), then assembles the closed solid
-/// directly — both caps plus ruled wall strips — instead of mirroring one CDT via extrusion.  A
-/// spatially-varying thickness no longer duplicates its crease/curvature Steiner points onto the
-/// (often much flatter) top cap.
-///
-/// `guards_top` is the embed-sourced guard subset: thickness creases don't kink φ, so the top
-/// pass must not chase them (nor edge-split them in the crease post-pass).  The boundary pass
-/// keeps the full set — thickness creases crossing the boundary kink the walls.
-///
-/// Returns `Ok(None)` when a topology precondition fails (boundary loops touching at a vertex);
-/// the caller falls back to the shared-CDT path.
-#[allow(clippy::too_many_arguments)]
-pub fn tessellate_2d_paths_embedded_two_caps(
-  paths: &[Vec<Vec2>],
-  flipped: bool,
-  tol: f32,
-  embed: impl Fn(Vec2) -> Result<Vec3, ErrorStack>,
-  offset_surface: &dyn Fn(Vec2) -> Result<Vec3, ErrorStack>,
-  guards: Option<GuardEval>,
-  guards_top: Option<GuardEval>,
-) -> Result<Option<TwoCapSolid>, ErrorStack> {
-  if paths.is_empty() {
-    return Ok(None);
-  }
-
-  let probe_cache: RefCell<FxHashMap<[u32; 2], SurfPt>> = RefCell::new(FxHashMap::default());
-  let probe = |uv: Vec2| -> Result<SurfPt, ErrorStack> {
-    let key = uv_bits(uv);
-    if let Some(&hit) = probe_cache.borrow().get(&key) {
-      return Ok(hit);
-    }
-    let pt = SurfPt {
-      top: embed(uv)?,
-      off: offset_surface(uv)?,
-    };
-    probe_cache.borrow_mut().insert(key, pt);
-    Ok(pt)
-  };
-
-  let mut boundary_crease = CreaseUvs::default();
-  let dense = paths
-    .iter()
-    .map(|path| {
-      let with_roots = guards
-        .and_then(|g| insert_boundary_guard_roots(path, g, &mut boundary_crease))
-        .unwrap_or_else(|| path.clone());
-      densify_loop_under_embed(
-        &with_roots,
-        &probe,
-        guards,
-        tol,
-        SurfSel::Both,
-        &mut boundary_crease,
-      )
-    })
-    .collect::<Result<Vec<_>, _>>()?;
-  let (coords, subpath_lengths) = flatten_paths(&dense)?;
-  let (min_split_edge, dedup_radius) = domain_scales(&coords);
-  let env = RefineEnv {
-    probe: &probe,
-    coords: &coords,
-    subpath_lengths: &subpath_lengths,
-    flipped,
-    tol,
-    min_split_edge,
-    dedup_radius,
-  };
-
-  let mut top_crease = boundary_crease.clone();
-  let mut off_crease = boundary_crease;
-  let (mut mesh_top, mut top_uvs, stats_top) =
-    refine_cap(&env, SurfSel::Top, guards_top, &mut top_crease)?;
-  let (mut mesh_off, mut off_uvs, stats_off) =
-    refine_cap(&env, SurfSel::Off, guards, &mut off_crease)?;
-  let stats = RefineStats {
-    stalled: stats_top.stalled + stats_off.stalled,
-    budget_hit: stats_top.budget_hit || stats_off.budget_hit,
-    converged: stats_top.converged && stats_off.converged,
-  };
-
-  let walked: Option<Vec<(Vec<usize>, Vec<usize>)>> = {
-    let border_top = cap_border(&mesh_top, &top_uvs);
-    let border_off = cap_border(&mesh_off, &off_uvs);
-    dense
-      .iter()
-      .map(|dr| {
-        Some((
-          walk_boundary_ring(&border_top, dr)?,
-          walk_boundary_ring(&border_off, dr)?,
-        ))
-      })
-      .collect()
-  };
-  let Some(walked) = walked else {
-    return Ok(None);
-  };
-
-  let mut rings: Vec<TessRing> = Vec::with_capacity(dense.len());
-  for (dense_ring, (ring_top, ring_off)) in dense.iter().zip(&walked) {
-    let Some((top, off)) = conform_ring_pair(
-      dense_ring,
-      ring_top,
-      &mut mesh_top,
-      &mut top_uvs,
-      SurfSel::Top,
-      ring_off,
-      &mut mesh_off,
-      &mut off_uvs,
-      SurfSel::Off,
-      &probe,
-    )?
-    else {
-      return Ok(None);
-    };
-    rings.push(TessRing { top, off });
-  }
-
-  // Wall-canonical direction is the border edge's orientation in the *assembled* (flipped)
-  // top-cap face — `extrude_with_offsets` derives it after reversing the originals — so a ring
-  // aligned with the pre-reversal face here must be reversed, else the walls wind inward.
-  for ring in &mut rings {
-    match ring_matches_face_winding(&mesh_top, &ring.top) {
-      Some(true) => {
-        ring.top.reverse();
-        ring.off.reverse();
-      }
-      Some(false) => {}
-      None => return Ok(None),
-    }
-  }
-
-  // Assemble, mirroring `extrude_along_normals`' conventions: the top cap's faces flip to face
-  // outward, the offset cap keeps the tessellator winding, and walls follow the post-flip
-  // border-edge direction.
-  let top_faces: FxHashSet<FaceKey> = mesh_top.faces.keys().collect();
-  let mut mesh = mesh_top;
-  for &fk in &top_faces {
-    mesh.faces[fk].flip_winding();
-  }
-  let off_vkeys: Vec<VertexKey> = (0..off_uvs.len())
-    .map(|j| {
-      let pos = mesh_off.vertices[VertexKey::dense(j as u32)].position;
-      mesh.vertices.insert(Vertex::new(pos))
-    })
-    .collect();
-  let mut off_faces = FxHashSet::default();
-  for face in mesh_off.faces.values() {
-    let vs = face.vertices.map(|vk| off_vkeys[vk.ix() as usize]);
-    off_faces.insert(mesh.add_face(vs, ()));
-  }
-  for ring in &rings {
-    let m = ring.top.len();
-    for k in 0..m {
-      let v0 = VertexKey::dense(ring.top[k] as u32);
-      let v1 = VertexKey::dense(ring.top[(k + 1) % m] as u32);
-      let nv0 = off_vkeys[ring.off[k]];
-      let nv1 = off_vkeys[ring.off[(k + 1) % m]];
-      mesh.add_face([nv1, v1, v0], ());
-      mesh.add_face([nv0, nv1, v0], ());
-    }
-  }
-
-  Ok(Some(TwoCapSolid {
-    mesh,
-    top_uvs,
-    off_uvs,
-    off_vkeys,
-    top_faces,
-    off_faces,
-    top_crease,
-    off_crease,
-    rings,
-    stats,
-  }))
 }
 
 /// Which surface-normal source `embed_path` uses — always for the thickening offset direction, and
@@ -2127,18 +1911,30 @@ mod native_tests {
       out_xy[i * 2 + 1] = p.y as f32;
     }
 
+    // Even-odd by constraint crossings from the outer face: a centroid test misreads the sliver
+    // a barely reflex boundary vertex leaves outside the loop.
+    let mut adj: FxHashMap<usize, Vec<(usize, bool)>> = FxHashMap::default();
+    for e in cdt.directed_edges() {
+      let constraint = cdt.is_constraint_edge(e.as_undirected().fix());
+      (adj.entry(e.face().fix().index()).or_default())
+        .push((e.rev().face().fix().index(), constraint));
+    }
+    let outer = cdt.outer_face().fix().index();
+    let mut depth: FxHashMap<usize, u32> = FxHashMap::default();
+    depth.insert(outer, 0);
+    let mut stack = vec![outer];
+    while let Some(f) = stack.pop() {
+      for &(g, constraint) in adj.get(&f).into_iter().flatten() {
+        if !depth.contains_key(&g) {
+          depth.insert(g, depth[&f] + constraint as u32);
+          stack.push(g);
+        }
+      }
+    }
     let mut indices = Vec::new();
     for f in cdt.inner_faces() {
-      let vs = f.vertices();
-      let [a, b, c] = [vs[0].position(), vs[1].position(), vs[2].position()];
-      let centroid = Vec2::new(
-        ((a.x + b.x + c.x) / 3.) as f32,
-        ((a.y + b.y + c.y) / 3.) as f32,
-      );
-      if crate::contour::inside(centroid, &loops) {
-        for v in vs {
-          indices.push(v.fix().index() as u32);
-        }
+      if depth.get(&f.fix().index()).is_some_and(|d| d % 2 == 1) {
+        indices.extend(f.vertices().map(|v| v.fix().index() as u32));
       }
     }
     Ok((out_xy, indices, Vec::new()))

@@ -7,16 +7,16 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use fxhash::FxHashMap;
+use fxhash::{FxHashMap, FxHashSet};
 use mesh::{
-  linked_mesh::{DisplacementNormalMethod, EdgeSplitPos, Vec3, Vertex, VertexKey},
+  linked_mesh::{DisplacementNormalMethod, EdgeSplitPos, FaceKey, Vec3, Vertex, VertexKey},
   LinkedMesh,
 };
 
 use super::tessellate_polygon::{
   cap_border, conform_ring_pair, densify_segment_under_embed, domain_scales, flatten_paths,
-  refine_cap, segment_guard_roots, uv_bits, walk_boundary_ring, CreaseUvs, GuardEval, RefineEnv,
-  RefineStats, SurfPt, SurfSel, RING_SNAP_T,
+  refine_cap, segment_guard_roots, uv_bits, walk_boundary_ring, CreaseUvs, EmbedFrame, GuardEval,
+  RefineEnv, RefineStats, SurfPt, SurfSel, RING_SNAP_T,
 };
 use crate::{ErrorStack, Vec2};
 
@@ -31,6 +31,36 @@ pub struct Creases<'a> {
   pub edge_bits: &'a dyn Fn(Vec2, Vec2, u16) -> u16,
   /// A surface's two-sided mean across the creases `bits` at `uv`.
   pub mean: &'a dyn Fn(Surf, Vec2, u16) -> Option<Vec3>,
+}
+
+pub struct CapVert {
+  pub uv: Vec2,
+  /// The region whose offset cap it belongs to; `None` on the top cap.
+  pub region: Option<usize>,
+  pub crease: u16,
+}
+
+/// A path loop or feature curve, as the top-surface vertex at each of its boundary slots.  Walls
+/// hang off rails: their UVs run along one.
+pub struct Rail {
+  pub closed: bool,
+  pub top: Vec<VertexKey>,
+}
+
+/// The assembled solid with what attribute authoring needs to know about it.
+pub struct RegionSolid {
+  pub mesh: LinkedMesh<()>,
+  pub stats: RefineStats,
+  pub top_faces: FxHashSet<FaceKey>,
+  pub off_faces: FxHashSet<FaceKey>,
+  pub wall_rail: FxHashMap<FaceKey, usize>,
+  /// Every cap vertex, and the wall-only vertices of junction columns (as offset vertices).
+  pub caps: FxHashMap<VertexKey, CapVert>,
+  pub rails: Vec<Rail>,
+  /// (rail, vertex of one of its walls) → slot along the rail.
+  pub rail_slot: FxHashMap<(usize, VertexKey), usize>,
+  /// Offset-cap vertex → frame of its region's offset surface; filled by the caller.
+  pub psi: FxHashMap<VertexKey, EmbedFrame>,
 }
 
 struct RegionProbe<'a> {
@@ -67,6 +97,24 @@ struct Edge {
   b: usize,
   regions: Vec<usize>,
   chain: Vec<Vec2>,
+}
+
+/// Where three or more regions meet inside the domain.  Classes are the offset vertices on the
+/// shared fiber.
+struct Junction {
+  /// Region → its column's class.
+  of: FxHashMap<usize, usize>,
+  /// Edge → (the region its chain starts from, the classes its wall's end runs through).
+  walls: FxHashMap<usize, (usize, Vec<usize>)>,
+  pos: Vec<Vec3>,
+}
+
+fn root(class: &mut [usize], mut i: usize) -> usize {
+  while class[i] != i {
+    class[i] = class[class[i]];
+    i = class[i];
+  }
+  i
 }
 
 struct Region {
@@ -149,11 +197,11 @@ fn zipper(l: &[VertexKey], r: &[VertexKey]) -> Vec<[VertexKey; 3]> {
   out
 }
 
-fn add_oriented(mesh: &mut LinkedMesh<()>, l: &[VertexKey], r: &[VertexKey]) {
+fn add_oriented(mesh: &mut LinkedMesh<()>, l: &[VertexKey], r: &[VertexKey]) -> Vec<FaceKey> {
   let flip = has_directed(mesh, l[0], r[0]);
-  for [a, b, c] in zipper(l, r) {
-    mesh.add_face(if flip { [c, b, a] } else { [a, b, c] }, ());
-  }
+  (zipper(l, r).into_iter())
+    .map(|[a, b, c]| mesh.add_face(if flip { [c, b, a] } else { [a, b, c] }, ()))
+    .collect()
 }
 
 /// `regions` are an outer loop plus hole loops each, of indices into `pts`; neighbouring regions
@@ -163,13 +211,14 @@ fn add_oriented(mesh: &mut LinkedMesh<()>, l: &[VertexKey], r: &[VertexKey]) {
 pub fn tessellate_regions_two_caps(
   pts: &[Vec2],
   regions: &[Vec<Vec<usize>>],
+  chains: &[(Vec<usize>, bool)],
   flipped: bool,
   tol: f32,
   embed: Surf,
   offsets: &[Surf],
   cr: &Creases,
   quiet: &[Vec<bool>],
-) -> Result<Option<(LinkedMesh<()>, RefineStats)>, ErrorStack> {
+) -> Result<Option<RegionSolid>, ErrorStack> {
   let top_guards = |uv: Vec2| {
     let mut v = (cr.guards)(uv)?;
     v.truncate(cr.n_embed);
@@ -511,12 +560,128 @@ pub fn tessellate_regions_two_caps(
     })
     .collect::<Result<_, _>>()?;
 
+  // Interior junctions.  Every region's column lies on one fiber, and each wall covers the span
+  // between its two regions' levels, so a span can be covered by more than two walls (a
+  // checkerboard corner; two curves touching).  Walls bounding the same solid sector over a span
+  // share its edge, and the vertices at each level are split to match, which leaves every edge
+  // with two faces: solids that meet only along the fiber come out pinched apart.
+  let mut at_pt: FxHashMap<usize, Vec<(usize, Vec3, f32)>> = FxHashMap::default();
+  for (r, reg) in regs.iter().enumerate() {
+    for (ring, keys) in reg.rings.iter().zip(&keys[r]) {
+      for (&(ti, oi), &slot) in ring.rail.iter().zip(keys) {
+        if let Slot::Pt(p) = slot {
+          let at = |m: &LinkedMesh<()>, i: usize| m.vertices[VertexKey::dense(i as u32)].position;
+          let op = at(&reg.off, oi);
+          let col = at_pt.entry(p).or_default();
+          col.push((r, op, (op - at(&reg.top, ti)).norm()));
+        }
+      }
+    }
+  }
+  let mut incident: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+  for (ei, e) in edges.iter().enumerate() {
+    incident.entry(e.a).or_default().push(ei);
+    incident.entry(e.b).or_default().push(ei);
+  }
+  let mut junctions: FxHashMap<usize, Junction> = FxHashMap::default();
+  for (&p, col) in at_pt.iter().filter(|(_, col)| col.len() >= 3) {
+    let mut inc = incident[&p].clone();
+    let n = inc.len();
+    if n != col.len() || inc.iter().any(|&ei| edges[ei].regions.len() != 2) {
+      continue;
+    }
+    let ang = |ei: &usize| {
+      let e = &edges[*ei];
+      let d = pts[if e.a == p { e.b } else { e.a }] - pts[p];
+      d.y.atan2(d.x)
+    };
+    inc.sort_by(|a, b| ang(a).total_cmp(&ang(b)));
+    // `around[k]` lies between walls `inc[k]` and `inc[k + 1]`.
+    let around: Option<Vec<&(usize, Vec3, f32)>> = (0..n)
+      .map(|k| {
+        let (a, b) = (&edges[inc[k]].regions, &edges[inc[(k + 1) % n]].regions);
+        let mut common = a.iter().filter(|r| b.contains(r));
+        let r = *common.next()?;
+        common
+          .next()
+          .is_none()
+          .then(|| col.iter().find(|c| c.0 == r))?
+      })
+      .collect();
+    let Some(around) = around else { continue };
+    let mut levels: Vec<(f32, Vec3)> = around.iter().map(|c| (c.2, c.1)).collect();
+    levels.sort_by(|a, b| a.0.total_cmp(&b.0));
+    levels.dedup_by(|b, a| b.0 - a.0 <= eps);
+    let lvl: Vec<usize> = (around.iter())
+      .map(|c| levels.iter().rposition(|l| l.0 <= c.2 + eps).unwrap_or(0))
+      .collect();
+    let mut class: Vec<usize> = (0..levels.len() * n).collect();
+    let mut join = |a: usize, b: usize| {
+      let (a, b) = (root(&mut class, a), root(&mut class, b));
+      class[a.max(b)] = a.min(b);
+    };
+    for k in 0..n {
+      join(lvl[k] * n + k, lvl[k] * n + (k + 1) % n);
+    }
+    for j in 0..levels.len() - 1 {
+      let solid = |k: usize| lvl[k % n] > j;
+      for s in (0..n).filter(|&s| solid(s) && !solid(s + n - 1)) {
+        let t = (s..s + n).find(|&t| !solid(t + 1)).unwrap();
+        for l in [j, j + 1] {
+          join(l * n + s, l * n + (t + 1) % n);
+        }
+      }
+    }
+    let walls = (0..n)
+      .map(|k| {
+        let (from, to) = (lvl[(k + n - 1) % n], lvl[k]);
+        let span: Vec<usize> = if from <= to {
+          (from..=to).collect()
+        } else {
+          (to..=from).rev().collect()
+        };
+        let chain = span.iter().map(|l| root(&mut class, l * n + k)).collect();
+        (inc[k], (around[(k + n - 1) % n].0, chain))
+      })
+      .collect();
+    let of = (0..n)
+      .map(|k| (around[k].0, root(&mut class, lvl[k] * n + k)))
+      .collect();
+    junctions.insert(
+      p,
+      Junction {
+        of,
+        walls,
+        pos: (0..levels.len() * n).map(|c| levels[c / n].1).collect(),
+      },
+    );
+  }
+
   let mut mesh = LinkedMesh::default();
   let mut top_v: FxHashMap<Slot, VertexKey> = FxHashMap::default();
   let mut off_v: FxHashMap<Slot, Vec<(usize, VertexKey)>> = FxHashMap::default();
   let mut fused: FxHashMap<VertexKey, (Vec3, f32)> = FxHashMap::default();
   // Crease vertices: (domain point, guard bits, on the top cap).
   let mut cv: FxHashMap<VertexKey, (Vec2, u16, bool)> = FxHashMap::default();
+  let mut junction_v: FxHashMap<(usize, usize), VertexKey> = FxHashMap::default();
+  for (&p, j) in &junctions {
+    for &c in j.of.values().chain(j.walls.values().flat_map(|w| &w.1)) {
+      junction_v
+        .entry((p, c))
+        .or_insert_with(|| mesh.vertices.insert(Vertex::new(j.pos[c])));
+    }
+  }
+  let mut caps: FxHashMap<VertexKey, CapVert> = (junction_v.iter())
+    .map(|(&(p, _), &vk)| {
+      let cap = CapVert {
+        uv: pts[p],
+        region: Some(at_pt[&p][0].0),
+        crease: 0,
+      };
+      (vk, cap)
+    })
+    .collect();
+  let (mut top_faces, mut off_faces) = (FxHashSet::default(), FxHashSet::default());
   let mut rail_vk: Vec<Vec<Vec<(VertexKey, VertexKey)>>> = Vec::with_capacity(regs.len());
   for (r, reg) in regs.iter().enumerate() {
     let mut tmap: Vec<Option<VertexKey>> = vec![None; reg.top_uvs.len()];
@@ -532,16 +697,23 @@ pub fn tessellate_regions_two_caps(
         let op = reg.off.vertices[VertexKey::dense(oi as u32)].position;
         let force = matches!(slot, Slot::Dense(ei, _) | Slot::Extra(ei, ..) if kink[ei]);
         let list = off_v.entry(slot).or_default();
-        let ov = match list
-          .iter()
-          .find(|&&(r2, vk)| r2 != r && (force || (mesh.vertices[vk].position - op).norm() <= eps))
-        {
-          Some(&(_, vk)) => {
-            let acc = fused.entry(vk).or_insert((mesh.vertices[vk].position, 1.));
-            acc.0 += op;
-            acc.1 += 1.;
-            vk
-          }
+        let placed = match slot {
+          Slot::Pt(p) => junctions.get(&p).map(|j| junction_v[&(p, j.of[&r])]),
+          _ => None,
+        };
+        let ov = match placed.or_else(|| {
+          (list.iter())
+            .find(|&&(r2, vk)| {
+              r2 != r && (force || (mesh.vertices[vk].position - op).norm() <= eps)
+            })
+            .map(|&(_, vk)| {
+              let acc = fused.entry(vk).or_insert((mesh.vertices[vk].position, 1.));
+              acc.0 += op;
+              acc.1 += 1.;
+              vk
+            })
+        }) {
+          Some(vk) => vk,
           None => mesh.vertices.insert(Vertex::new(op)),
         };
         list.push((r, ov));
@@ -558,7 +730,7 @@ pub fn tessellate_regions_two_caps(
           .insert(Vertex::new(m.vertices[VertexKey::dense(i as u32)].position))
       })
     };
-    let top_faces: Vec<[VertexKey; 3]> = reg
+    let top_tris: Vec<[VertexKey; 3]> = reg
       .top
       .faces
       .values()
@@ -567,7 +739,7 @@ pub fn tessellate_regions_two_caps(
           .map(|vk| remap(&mut tmap, &reg.top, vk.ix() as usize))
       })
       .collect();
-    let off_faces: Vec<[VertexKey; 3]> = reg
+    let off_tris: Vec<[VertexKey; 3]> = reg
       .off
       .faces
       .values()
@@ -581,22 +753,97 @@ pub fn tessellate_regions_two_caps(
       (&omap, &reg.off_uvs, &reg.off_crease, false),
     ] {
       for (vk, uv) in map.iter().zip(uvs) {
-        if let (Some(vk), Some(&b)) = (vk, crease.get(&uv_bits(*uv))) {
-          cv.entry(*vk).or_insert((*uv, 0, top)).1 |= b;
+        let Some(vk) = *vk else { continue };
+        let cap = caps.entry(vk).or_insert(CapVert {
+          uv: *uv,
+          region: (!top).then_some(r),
+          crease: 0,
+        });
+        if let Some(&b) = crease.get(&uv_bits(*uv)) {
+          cap.crease |= b;
+          cv.entry(vk).or_insert((*uv, 0, top)).1 |= b;
         }
       }
     }
-    for [a, b, c] in top_faces {
-      mesh.add_face([c, b, a], ());
-    }
-    for vs in off_faces {
-      mesh.add_face(vs, ());
-    }
+    top_faces.extend(
+      top_tris
+        .into_iter()
+        .map(|[a, b, c]| mesh.add_face([c, b, a], ())),
+    );
+    off_faces.extend(off_tris.into_iter().map(|vs| mesh.add_face(vs, ())));
     rail_vk.push(rvs);
   }
   for (vk, (sum, n)) in fused {
     mesh.vertices[vk].position = sum / n;
   }
+
+  // Each edge's slots in `a → b` order, read off the first ring that runs along it.
+  let mut edge_slots: Vec<Vec<Slot>> = vec![Vec::new(); edges.len()];
+  for (ring, keys) in (regs.iter().zip(&keys)).flat_map(|(reg, keys)| reg.rings.iter().zip(keys)) {
+    let n = keys.len();
+    for (s, &(ei, _, fwd)) in ring.segs.iter().enumerate() {
+      if s > 0 && ring.segs[s - 1].0 == ei || !edge_slots[ei].is_empty() {
+        continue;
+      }
+      let end = (s..ring.segs.len())
+        .find(|&t| ring.segs[t].0 != ei)
+        .map_or(n, |t| ring.anchors[t]);
+      let mut slots: Vec<Slot> = (ring.anchors[s]..=end).map(|i| keys[i % n]).collect();
+      if !fwd {
+        slots.reverse();
+      }
+      edge_slots[ei] = slots;
+    }
+  }
+  let mut rails: Vec<Rail> = Vec::with_capacity(chains.len());
+  let mut rail_slot: FxHashMap<(usize, VertexKey), usize> = FxHashMap::default();
+  let mut edge_rail: FxHashMap<usize, usize> = FxHashMap::default();
+  for (ids, closed) in chains {
+    let n = ids.len();
+    let mut slots: Vec<Slot> = Vec::new();
+    for k in 0..if *closed { n } else { n - 1 } {
+      let (p, q) = (ids[k], ids[(k + 1) % n]);
+      let Some(&ei) = edge_ix.get(&(p.min(q), p.max(q))) else {
+        continue;
+      };
+      edge_rail.entry(ei).or_insert(rails.len());
+      let es = &edge_slots[ei];
+      slots.pop();
+      if p == edges[ei].a {
+        slots.extend(es);
+      } else {
+        slots.extend(es.iter().rev());
+      }
+    }
+    if *closed {
+      slots.pop();
+    }
+    for (k, slot) in slots.iter().enumerate() {
+      let on_wall = (top_v.get(slot).into_iter().copied())
+        .chain(off_v.get(slot).into_iter().flatten().map(|v| v.1))
+        .chain(match slot {
+          Slot::Pt(p) if junctions.contains_key(p) => (junction_v
+            .iter()
+            .filter(|(k, _)| k.0 == *p)
+            .map(|(_, &vk)| vk))
+          .collect(),
+          _ => Vec::new(),
+        });
+      for vk in on_wall {
+        rail_slot.insert((rails.len(), vk), k);
+      }
+    }
+    rails.push(Rail {
+      closed: *closed,
+      top: slots.iter().filter_map(|s| top_v.get(s).copied()).collect(),
+    });
+  }
+  let mut wall_rail: FxHashMap<FaceKey, usize> = FxHashMap::default();
+  let mut on_rail = |ei: usize, faces: Vec<FaceKey>| {
+    if let Some(&rail) = edge_rail.get(&ei) {
+      wall_rail.extend(faces.into_iter().map(|f| (f, rail)));
+    }
+  };
 
   let pos = |mesh: &LinkedMesh<()>, vk: VertexKey| mesh.vertices[vk].position;
   let mut sharp: Vec<[VertexKey; 2]> = Vec::new();
@@ -639,7 +886,7 @@ pub fn tessellate_regions_two_caps(
         let (Some(l), Some(rr)) = (chain(&mesh, i), chain(&mesh, k)) else {
           return Ok(None);
         };
-        add_oriented(&mut mesh, &l, &rr);
+        on_rail(ei, add_oriented(&mut mesh, &l, &rr));
         sharp.push([l[0], rr[0]]);
         sharp.push([l[l.len() - 1], rr[rr.len() - 1]]);
         for (c, j) in [(&l, i), (&rr, k)] {
@@ -650,12 +897,21 @@ pub fn tessellate_regions_two_caps(
       } else if r == edges[ei].regions[0] {
         let other = edges[ei].regions[1];
         let at = |i: usize| -> Vec<VertexKey> {
+          if let Some((p, (first, chain))) = match keys[i] {
+            Slot::Pt(p) => junctions.get(&p).and_then(|j| Some((p, j.walls.get(&ei)?))),
+            _ => None,
+          } {
+            let mut vs: Vec<VertexKey> = chain.iter().map(|&c| junction_v[&(p, c)]).collect();
+            vs.dedup();
+            if *first != r {
+              vs.reverse();
+            }
+            return vs;
+          }
           let own = rail_vk[i].1;
-          let theirs = off_v[&keys[i]]
-            .iter()
+          let theirs = (off_v[&keys[i]].iter())
             .find(|&&(r2, _)| r2 == other)
-            .map(|&(_, vk)| vk)
-            .unwrap_or(own);
+            .map_or(own, |&(_, vk)| vk);
           if theirs == own {
             vec![own]
           } else {
@@ -664,8 +920,11 @@ pub fn tessellate_regions_two_caps(
         };
         let (l, rr) = (at(i), at(k));
         if l.len() + rr.len() > 2 {
-          add_oriented(&mut mesh, &l, &rr);
+          on_rail(ei, add_oriented(&mut mesh, &l, &rr));
           sharp.push([l[l.len() - 1], rr[rr.len() - 1]]);
+          for c in [&l, &rr].into_iter().filter(|c| c.len() > 2) {
+            sharp.extend(c.windows(2).map(|w| [w[0], w[1]]));
+          }
         }
         sharp.push([l[0], rr[0]]);
       }
@@ -687,5 +946,15 @@ pub fn tessellate_regions_two_caps(
       mesh.edges[ek].sharp = true;
     }
   }
-  Ok(Some((mesh, stats)))
+  Ok(Some(RegionSolid {
+    mesh,
+    stats,
+    top_faces,
+    off_faces,
+    wall_rail,
+    caps,
+    rails,
+    rail_slot,
+    psi: FxHashMap::default(),
+  }))
 }

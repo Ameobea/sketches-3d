@@ -2920,13 +2920,14 @@ fn split_wall_wrap_seam(
   mesh: &mut LinkedMesh<()>,
   verts_by_pos: &FxHashMap<[u32; 3], Vec<VertexKey>>,
   classify: impl Fn(&LinkedMesh<()>, VertexKey) -> FanKind,
-  seam_positions: [Vec3; 2],
-  last_positions: [Vec3; 2],
+  seam_positions: &[Vec3],
+  last_positions: &[Vec3],
+  in_rail: impl Fn(FaceKey) -> bool,
   frame_normal: Vec3,
   perim: f32,
 ) {
-  let vlast_keys = last_positions.map(pos_key);
-  for seam_pos in seam_positions {
+  let vlast_keys: Vec<[u32; 3]> = last_positions.iter().map(|&p| pos_key(p)).collect();
+  for &seam_pos in seam_positions {
     let Some(keys) = verts_by_pos.get(&pos_key(seam_pos)) else {
       continue;
     };
@@ -2956,10 +2957,11 @@ fn split_wall_wrap_seam(
         .iter()
         .copied()
         .filter(|&fk| {
-          mesh.faces[fk]
-            .vertices
-            .iter()
-            .any(|&fv| vlast_keys.contains(&pos_key(mesh.vertices[fv].position)))
+          in_rail(fk)
+            && mesh.faces[fk]
+              .vertices
+              .iter()
+              .any(|&fv| vlast_keys.contains(&pos_key(mesh.vertices[fv].position)))
         })
         .collect();
       if wrap.is_empty() {
@@ -2989,10 +2991,9 @@ fn embed_path_impl(
 ) -> Result<Value, ErrorStack> {
   use crate::mesh_ops::tessellate_polygon::{
     estimate_embed_frame, tessellate_2d_paths_embedded, tessellate_2d_paths_embedded_refined,
-    tessellate_2d_paths_embedded_two_caps, AutodiffEmbedFrame, CgalCdtOptions, CreaseUvs,
-    EmbedFrame, NormalMode, RefineStats, TwoCapSolid,
+    AutodiffEmbedFrame, CgalCdtOptions, CreaseUvs, EmbedFrame, NormalMode, RefineStats,
   };
-  use crate::mesh_ops::tessellate_regions::{Creases, Surf};
+  use crate::mesh_ops::tessellate_regions::{Creases, RegionSolid, Surf};
 
   match def_ix {
     0 => {
@@ -3364,27 +3365,240 @@ fn embed_path_impl(
         (cnt != 0).then(|| acc / cnt as f32)
       };
 
-      if let (Some(tol), Value::Callable(tcb), Some(guards)) =
-        (tolerance, &thickness_val, guard_eval)
-      {
-        let skip = if split_seams {
-          Err("split_seams=true")
-        } else if normal_mode == NormalMode::Mesh {
-          Err("normal_mode=\"mesh\"")
-        } else {
-          // The first evaluation fixes the guard mask; it is also the unsplit path's first.
-          let n_embed = guards(paths[0][0]).map(|_| guard_state.borrow().n_embed_masked);
-          let unlatch = || guard_state.borrow_mut().latch = false;
-          let edge_bits = |ua, ub, common| {
-            unlatch();
-            crease_edge_bits(ua, ub, common)
+      // Authored normals, UVs and tangents for `split_seams=true`: caps from the surface frames
+      // (domain-coordinate UVs), walls from the rail they hang off (arc length along it × depth
+      // below the top surface).
+      let author = |solid: RegionSolid| -> Result<LinkedMesh<()>, ErrorStack> {
+        let RegionSolid {
+          mut mesh,
+          top_faces,
+          off_faces,
+          wall_rail,
+          caps,
+          rails,
+          rail_slot,
+          psi,
+          stats: _,
+        } = solid;
+        if !split_seams {
+          return Ok(mesh);
+        }
+        let embed_guard_mask: u16 =
+          ((1u32 << guard_state.borrow().n_embed_masked.min(16)) - 1) as u16;
+
+        struct RailAttrs {
+          top: Vec<Vec3>,
+          arclen: Vec<f32>,
+          tangent: Vec<Vec3>,
+          perim: f32,
+        }
+        let rail_attrs: Vec<RailAttrs> = rails
+          .iter()
+          .map(|rail| {
+            let top: Vec<Vec3> = (rail.top.iter())
+              .map(|&vk| mesh.vertices[vk].position)
+              .collect();
+            let m = top.len() as isize;
+            let at = |k: isize| {
+              top[if rail.closed {
+                k.rem_euclid(m)
+              } else {
+                k.clamp(0, m - 1)
+              } as usize]
+            };
+            let mut arclen = Vec::with_capacity(top.len());
+            let mut cum = 0.;
+            for k in 0..m {
+              arclen.push(cum);
+              cum += (at(k + 1) - at(k)).norm();
+            }
+            let tangent = (0..m)
+              .map(|k| {
+                let t = at(k + 1) - at(k - 1);
+                if t.norm() > 1e-9 {
+                  t.normalize()
+                } else {
+                  Vec3::x()
+                }
+              })
+              .collect();
+            RailAttrs {
+              top,
+              arclen,
+              tangent,
+              perim: cum,
+            }
+          })
+          .collect();
+
+        // Normal splitting duplicates vertices in place, so the originals are found by position.
+        let mut by_pos: FxHashMap<[u32; 3], (VertexKey, EmbedFrame)> = FxHashMap::default();
+        for (&vk, cap) in &caps {
+          let frame = embed_frame(cap.uv)?;
+          if frame.normal.norm() >= 1e-9 {
+            by_pos.insert(pos_key(mesh.vertices[vk].position), (vk, frame));
+          }
+        }
+        let mut seams: Vec<[Vec<Vec3>; 2]> = rails.iter().map(|_| Default::default()).collect();
+        for (&(r, vk), &k) in &rail_slot {
+          let p = mesh.vertices[vk].position;
+          if k == 0 {
+            seams[r][0].push(p);
+          }
+          if k + 1 == rails[r].top.len() {
+            seams[r][1].push(p);
+          }
+        }
+
+        mesh.mark_edge_sharpness(ctx.read_sharp_angle_threshold_degrees().to_radians());
+        mesh.separate_vertices_and_compute_normals();
+
+        let classify = |mesh: &LinkedMesh<()>, vk: VertexKey| {
+          classify_fan(mesh, vk, |fk| {
+            if top_faces.contains(&fk) {
+              FanKind::PhiCap
+            } else if off_faces.contains(&fk) {
+              FanKind::OffsetCap
+            } else {
+              FanKind::Wall
+            }
+          })
+        };
+        let fan_rail = |mesh: &LinkedMesh<()>, vk: VertexKey| {
+          (mesh.vertices[vk].edges.iter())
+            .flat_map(|&ek| mesh.edges[ek].faces.iter())
+            .find_map(|fk| wall_rail.get(fk).copied())
+        };
+
+        let mut uv_ch = uv_channel().with_capacity(mesh.vertex_slots());
+        let mut tan_ch = tangent_channel().with_capacity(mesh.vertex_slots());
+        for vk in mesh.vertices.keys().collect::<Vec<_>>() {
+          let p = mesh.vertices[vk].position;
+          let Some(&(vk0, frame)) = by_pos.get(&pos_key(p)) else {
+            continue;
           };
-          let mean = |surf: Surf, uv, bits| {
-            unlatch();
-            crease_mean(surf, uv, bits)
+          let cap = &caps[&vk0];
+          let is_off = cap.region.is_some();
+          let (a, du, dv) = (frame.normal, frame.du, frame.dv);
+          let cn = mesh.shading_normals.get(vk).copied().unwrap_or(a);
+          let is_cap = match classify(&mesh, vk) {
+            FanKind::PhiCap | FanKind::OffsetCap => true,
+            FanKind::Wall => false,
+            FanKind::Mixed => a.dot(&cn).abs() > 0.5,
           };
-          match n_embed {
-            Some(n_embed) => embed_regions::try_region_split(
+
+          let (uv, t_raw, n_shade, b_target) = if is_cap {
+            // Crease-split fans keep their per-side topological normals: the frame is the smooth
+            // surface's.  The φ cap only kinks for embed-sourced guards, the offset cap for any.
+            let keep_topo = if is_off {
+              cap.crease != 0
+            } else {
+              cap.crease & embed_guard_mask != 0
+            };
+            if keep_topo {
+              (cap.uv, du, cn, dv)
+            } else {
+              let (n_raw, t_psi, b_psi) = match psi.get(&vk0).filter(|f| f.normal.norm() > 1e-9) {
+                Some(f) if is_off => (f.normal, f.du, f.dv),
+                _ => (a, du, dv),
+              };
+              let nsign = if n_raw.dot(&cn) < 0. { -n_raw } else { n_raw };
+              mesh.set_shading_normal(vk, Some(nsign));
+              (cap.uv, t_psi, nsign, b_psi)
+            }
+          } else {
+            let slot = fan_rail(&mesh, vk).and_then(|r| Some((r, *rail_slot.get(&(r, vk0))?)));
+            let (u, v, tan) = match slot {
+              Some((r, k)) => {
+                let ra = &rail_attrs[r];
+                (ra.arclen[k], (p - ra.top[k]).norm(), ra.tangent[k])
+              }
+              None => (0., 0., any_perp(cn)),
+            };
+            // The wall bitangent target is the thickening direction: the frame normal on the
+            // offset side of φ.
+            (Vec2::new(u, v), tan, cn, a * offset_sign)
+          };
+
+          let t = t_raw - n_shade * n_shade.dot(&t_raw);
+          let t = if t.norm() > 1e-9 {
+            t.normalize()
+          } else {
+            any_perp(n_shade)
+          };
+          let w = if n_shade.cross(&t).dot(&b_target) < 0. {
+            -1.
+          } else {
+            1.
+          };
+          uv_ch.set(vk, [uv.x, uv.y, 0., 0.]);
+          tan_ch.set(vk, [t.x, t.y, t.z, w]);
+        }
+        mesh.vertex_channels.insert(attrs::UV.to_owned(), uv_ch);
+        mesh
+          .vertex_channels
+          .insert(attrs::TANGENT.to_owned(), tan_ch);
+
+        // U runs 0 → perimeter around a closed rail; its closing wall faces get their own copy of
+        // the first slot's vertices at U = perimeter.
+        let mut verts_by_pos: FxHashMap<[u32; 3], Vec<VertexKey>> = FxHashMap::default();
+        for vk in mesh.vertices.keys() {
+          verts_by_pos
+            .entry(pos_key(mesh.vertices[vk].position))
+            .or_default()
+            .push(vk);
+        }
+        for (r, rail) in rails.iter().enumerate() {
+          if !rail.closed || rail.top.len() < 2 {
+            continue;
+          }
+          let normal = by_pos
+            .get(&pos_key(rail_attrs[r].top[0]))
+            .map_or(Vec3::y(), |f| f.1.normal);
+          split_wall_wrap_seam(
+            &mut mesh,
+            &verts_by_pos,
+            &classify,
+            &seams[r][0],
+            &seams[r][1],
+            |fk| wall_rail.get(&fk) == Some(&r),
+            normal,
+            rail_attrs[r].perim,
+          );
+        }
+        mesh.flags |= mesh_flags::NO_WELD;
+        Ok(mesh)
+      };
+
+      // Variable thickness on an analytic frame: each cap refines for its own surface over shared
+      // boundaries (§12.2b), in regions cut along the thickness's jump curves when it has any.
+      // `None` (touching loops) falls through to the shared-CDT path below.
+      if let (Some(tol), true) = (tolerance, offset_probe.is_some()) {
+        let unlatch = || guard_state.borrow_mut().latch = false;
+        let edge_bits = |ua, ub, common| {
+          unlatch();
+          crease_edge_bits(ua, ub, common)
+        };
+        let mean = |surf: Surf, uv, bits| {
+          unlatch();
+          crease_mean(surf, uv, bits)
+        };
+        let no_guards = |_: Vec2| Some(Vec::new());
+        // The first evaluation fixes the guard mask.
+        let n_embed =
+          guard_eval.and_then(|g| g(paths[0][0]).map(|_| guard_state.borrow().n_embed_masked));
+        let cr = Creases {
+          guards: guard_eval
+            .filter(|_| n_embed.is_some())
+            .unwrap_or(&no_guards),
+          n_embed: n_embed.unwrap_or(0),
+          edge_bits: &edge_bits,
+          mean: &mean,
+        };
+        let psi_step = split_seams.then_some(fd_step);
+        let split = match (&thickness_val, guard_eval) {
+          (Value::Callable(tcb), Some(_)) if n_embed.is_some() => {
+            Some(embed_regions::try_region_split(
               ctx,
               &paths,
               &embed_cb,
@@ -3394,337 +3608,28 @@ fn embed_path_impl(
               offset_sign,
               flipped,
               tol,
-              &Creases {
-                guards,
-                n_embed,
-                edge_bits: &edge_bits,
-                mean: &mean,
-              },
-            ),
-            None => Err("guards failed to evaluate"),
+              &cr,
+              psi_step,
+            ))
+          }
+          (Value::Callable(_), Some(_)) => Some(Err("guards failed to evaluate")),
+          _ => None,
+        };
+        let solid = match split {
+          Some(Ok(solid)) => Some(solid),
+          skipped => {
+            if let Some(Err(why)) = skipped {
+              #[cfg(test)]
+              embed_regions::LAST_SKIP.with(|c| c.set(Some(why)));
+              split_skip.set(Some(why));
+            }
+            embed_regions::unsplit(&paths, flipped, tol, &embed, &offset_surface, &cr, psi_step)?
           }
         };
-        match skip {
-          Ok((mesh, stats)) => {
-            warn_unconverged(&stats);
-            return Ok(finish(mesh));
-          }
-          Err(why) => {
-            #[cfg(test)]
-            embed_regions::LAST_SKIP.with(|c| c.set(Some(why)));
-            split_skip.set(Some(why))
-          }
-        }
-      }
-
-      // §12.2b per-cap independent interiors — engaged exactly when the offset cap can diverge
-      // from the top cap (variable thickness on an analytic frame).  `Ok(None)` (touching loops)
-      // falls through to the shared-CDT path below.
-      if let (Some(tol), true) = (tolerance, offset_probe.is_some()) {
-        let eval_guards_top = |uv: Vec2| -> Option<Vec<f32>> {
-          let mut v = eval_guards(uv)?;
-          let n_embed = guard_state.borrow().n_embed_masked;
-          if n_embed == 0 {
-            return None;
-          }
-          v.truncate(n_embed);
-          Some(v)
-        };
-        let guards_top: Option<crate::mesh_ops::tessellate_polygon::GuardEval> =
-          embed_guards.is_some().then_some(&eval_guards_top);
-        if let Some(solid) = tessellate_2d_paths_embedded_two_caps(
-          &paths,
-          flipped,
-          tol,
-          &embed,
-          &offset_surface,
-          guard_eval,
-          guards_top,
-        )? {
+        if let Some(solid) = solid {
           warn_unconverged(&solid.stats);
-          guard_state.borrow_mut().latch = false;
-
-          let TwoCapSolid {
-            mut mesh,
-            top_uvs,
-            off_uvs,
-            off_vkeys,
-            top_faces,
-            off_faces,
-            top_crease,
-            off_crease,
-            rings,
-            stats: _,
-          } = solid;
-          let n_top = top_uvs.len();
-          debug_assert!(off_vkeys
-            .iter()
-            .enumerate()
-            .all(|(j, vk)| vk.ix() as usize == n_top + j));
-          let top_bits = crease_bits_map(&top_uvs, &top_crease);
-          let off_bits = crease_bits_map(&off_uvs, &off_crease);
-
-          for (&j, &bits) in &off_bits {
-            if let Some(p) = crease_mean(&offset_surface, off_uvs[j], bits) {
-              mesh.vertices[off_vkeys[j]].position = p;
-            }
-          }
-
-          let top_pos: Vec<Vec3> = (0..n_top)
-            .map(|i| mesh.vertices[VertexKey::dense(i as u32)].position)
-            .collect();
-          let off_pos: Vec<Vec3> = off_vkeys
-            .iter()
-            .map(|&vk| mesh.vertices[vk].position)
-            .collect();
-          let bits_at = |map: &FxHashMap<usize, u16>, i: usize| map.get(&i).copied().unwrap_or(0);
-          let embed_guard_mask: u16 =
-            ((1u32 << guard_state.borrow().n_embed_masked.min(16)) - 1) as u16;
-
-          // Interior crease edges, marked directly per cap — each cap now has its own aligned
-          // crease topology, so there is no counterpart mapping.  The φ cap only kinks for
-          // embed-sourced guards; the offset cap for any.
-          for ek in mesh.edges.keys().collect::<Vec<_>>() {
-            let [va, vb] = mesh.edges[ek].vertices;
-            let (ia, ib) = (va.ix() as usize, vb.ix() as usize);
-            let sharp = if ia < n_top && ib < n_top {
-              let common = bits_at(&top_bits, ia) & bits_at(&top_bits, ib);
-              common != 0
-                && crease_edge_bits(top_uvs[ia], top_uvs[ib], common) & embed_guard_mask != 0
-            } else if ia >= n_top && ib >= n_top {
-              let (ja, jb) = (ia - n_top, ib - n_top);
-              let common = bits_at(&off_bits, ja) & bits_at(&off_bits, jb);
-              common != 0 && crease_edge_bits(off_uvs[ja], off_uvs[jb], common) != 0
-            } else {
-              false
-            };
-            if sharp {
-              mesh.edges[ek].sharp = true;
-            }
-          }
-
-          // Junction rings: both rails sharp, plus the vertical wall edge wherever a crease
-          // crosses the boundary.
-          let mark = |mesh: &mut LinkedMesh<()>, va: VertexKey, vb: VertexKey| {
-            if let Some(ek) = mesh.get_edge_key([va, vb]) {
-              mesh.edges[ek].sharp = true;
-            }
-          };
-          for ring in &rings {
-            let m = ring.top.len();
-            for k in 0..m {
-              let (i0, i1) = (ring.top[k], ring.top[(k + 1) % m]);
-              let (j0, j1) = (ring.off[k], ring.off[(k + 1) % m]);
-              mark(
-                &mut mesh,
-                VertexKey::dense(i0 as u32),
-                VertexKey::dense(i1 as u32),
-              );
-              mark(&mut mesh, off_vkeys[j0], off_vkeys[j1]);
-              if bits_at(&top_bits, i0) | bits_at(&off_bits, j0) != 0 {
-                mark(&mut mesh, VertexKey::dense(i0 as u32), off_vkeys[j0]);
-              }
-            }
-          }
-
-          if !split_seams {
-            return Ok(finish(mesh));
-          }
-
-          // Authoring, as in the shared-CDT path below but with per-side index spaces.  Ring
-          // attrs replace `embed_boundary_arclen_tangents` — the conformed rings are already
-          // ordered loops.
-          struct RingAttrs {
-            arclen: Vec<f32>,
-            tangent: Vec<Vec3>,
-            perim: f32,
-          }
-          let ring_attrs: Vec<RingAttrs> = rings
-            .iter()
-            .map(|ring| {
-              let m = ring.top.len();
-              let p = |k: usize| top_pos[ring.top[k % m]];
-              let mut arclen = Vec::with_capacity(m);
-              let mut cum = 0.;
-              for k in 0..m {
-                arclen.push(cum);
-                cum += (p(k + 1) - p(k)).norm();
-              }
-              let tangent = (0..m)
-                .map(|k| {
-                  let t = p(k + 1) - p(k + m - 1);
-                  if t.norm() > 1e-9 {
-                    t.normalize()
-                  } else {
-                    Vec3::x()
-                  }
-                })
-                .collect();
-              RingAttrs {
-                arclen,
-                tangent,
-                perim: cum,
-              }
-            })
-            .collect();
-          let mut ring_slot_top: FxHashMap<usize, (usize, usize)> = FxHashMap::default();
-          let mut ring_slot_off: FxHashMap<usize, (usize, usize)> = FxHashMap::default();
-          for (r, ring) in rings.iter().enumerate() {
-            for k in 0..ring.top.len() {
-              ring_slot_top.insert(ring.top[k], (r, k));
-              ring_slot_off.insert(ring.off[k], (r, k));
-            }
-          }
-
-          let frames_top: Vec<EmbedFrame> = top_uvs
-            .iter()
-            .map(|&uv| embed_frame(uv))
-            .collect::<Result<_, _>>()?;
-          let frames_off: Vec<EmbedFrame> = off_uvs
-            .iter()
-            .map(|&uv| embed_frame(uv))
-            .collect::<Result<_, _>>()?;
-
-          mesh.mark_edge_sharpness(ctx.read_sharp_angle_threshold_degrees().to_radians());
-          mesh.separate_vertices_and_compute_normals();
-
-          let mut by_pos: FxHashMap<[u32; 3], (bool, usize)> = FxHashMap::default();
-          for i in 0..n_top {
-            if frames_top[i].normal.norm() >= 1e-9 {
-              by_pos.insert(pos_key(top_pos[i]), (false, i));
-            }
-          }
-          for j in 0..off_uvs.len() {
-            if frames_off[j].normal.norm() >= 1e-9 {
-              by_pos.insert(pos_key(off_pos[j]), (true, j));
-            }
-          }
-
-          let classify = |mesh: &LinkedMesh<()>, vk: VertexKey| {
-            classify_fan(mesh, vk, |fk| {
-              if top_faces.contains(&fk) {
-                FanKind::PhiCap
-              } else if off_faces.contains(&fk) {
-                FanKind::OffsetCap
-              } else {
-                FanKind::Wall
-              }
-            })
-          };
-
-          let mut uv_ch = uv_channel().with_capacity(mesh.vertex_slots());
-          let mut tan_ch = tangent_channel().with_capacity(mesh.vertex_slots());
-          for vk in mesh.vertices.keys().collect::<Vec<_>>() {
-            let p = mesh.vertices[vk].position;
-            let Some(&(is_off, ix)) = by_pos.get(&pos_key(p)) else {
-              continue;
-            };
-            let frame = if is_off {
-              frames_off[ix]
-            } else {
-              frames_top[ix]
-            };
-            let (a, du, dv) = (frame.normal, frame.du, frame.dv);
-            let cn = mesh.shading_normals.get(vk).copied().unwrap_or(a);
-            let is_cap = match classify(&mesh, vk) {
-              FanKind::PhiCap | FanKind::OffsetCap => true,
-              FanKind::Wall => false,
-              FanKind::Mixed => a.dot(&cn).abs() > 0.5,
-            };
-
-            let (uv, t_raw, n_shade, b_target) = if is_cap {
-              let uv2 = if is_off { off_uvs[ix] } else { top_uvs[ix] };
-              let vbits = if is_off {
-                bits_at(&off_bits, ix)
-              } else {
-                bits_at(&top_bits, ix)
-              };
-              let keep_topo = if is_off {
-                vbits != 0
-              } else {
-                vbits & embed_guard_mask != 0
-              };
-              if keep_topo {
-                (uv2, du, cn, dv)
-              } else {
-                let (n_raw, t_psi, b_psi) = if is_off {
-                  let psi = estimate_embed_frame(uv2, fd_step, &offset_surface)?;
-                  if psi.normal.norm() > 1e-9 {
-                    (psi.normal, psi.du, psi.dv)
-                  } else {
-                    (a, du, dv)
-                  }
-                } else {
-                  (a, du, dv)
-                };
-                let nsign = if n_raw.dot(&cn) < 0. { -n_raw } else { n_raw };
-                mesh.set_shading_normal(vk, Some(nsign));
-                (uv2, t_psi, nsign, b_psi)
-              }
-            } else {
-              let slot = if is_off {
-                ring_slot_off.get(&ix)
-              } else {
-                ring_slot_top.get(&ix)
-              };
-              let (u, v, tan) = match slot {
-                Some(&(r, k)) => (
-                  ring_attrs[r].arclen[k],
-                  if is_off {
-                    (off_pos[ix] - top_pos[rings[r].top[k]]).norm()
-                  } else {
-                    0.
-                  },
-                  ring_attrs[r].tangent[k],
-                ),
-                None => (0., 0., any_perp(cn)),
-              };
-              // The wall bitangent target is the thickening direction: the frame normal on the
-              // offset side of φ.
-              (Vec2::new(u, v), tan, cn, a * offset_sign)
-            };
-
-            let t = t_raw - n_shade * n_shade.dot(&t_raw);
-            let t = if t.norm() > 1e-9 {
-              t.normalize()
-            } else {
-              any_perp(n_shade)
-            };
-            let w = if n_shade.cross(&t).dot(&b_target) < 0. {
-              -1.
-            } else {
-              1.
-            };
-            uv_ch.set(vk, [uv.x, uv.y, 0., 0.]);
-            tan_ch.set(vk, [t.x, t.y, t.z, w]);
-          }
-          mesh.vertex_channels.insert(attrs::UV.to_owned(), uv_ch);
-          mesh
-            .vertex_channels
-            .insert(attrs::TANGENT.to_owned(), tan_ch);
-
-          // Wrap-seam split per ring, à la the shared-CDT path below.
-          let mut verts_by_pos: FxHashMap<[u32; 3], Vec<VertexKey>> = FxHashMap::default();
-          for vk in mesh.vertices.keys() {
-            verts_by_pos
-              .entry(pos_key(mesh.vertices[vk].position))
-              .or_default()
-              .push(vk);
-          }
-          for (r, ring) in rings.iter().enumerate() {
-            let m = ring.top.len();
-            split_wall_wrap_seam(
-              &mut mesh,
-              &verts_by_pos,
-              &classify,
-              [top_pos[ring.top[0]], off_pos[ring.off[0]]],
-              [top_pos[ring.top[m - 1]], off_pos[ring.off[m - 1]]],
-              frames_top[ring.top[0]].normal,
-              ring_attrs[r].perim,
-            );
-          }
-          mesh.flags |= mesh_flags::NO_WELD;
-          return Ok(finish(mesh));
+          unlatch();
+          return Ok(finish(author(solid)?));
         }
       }
 
@@ -4053,11 +3958,12 @@ fn embed_path_impl(
             &mut mesh,
             &verts_by_pos,
             &classify,
-            [cap_positions[i], cap_positions[i] + a_i * thick[i]],
-            [
+            &[cap_positions[i], cap_positions[i] + a_i * thick[i]],
+            &[
               cap_positions[v_last],
               cap_positions[v_last] + frames[v_last].0 * thick[v_last],
             ],
+            |_| true,
             a_i,
             perim,
           );
@@ -10402,11 +10308,6 @@ mesh = embed_path({SQUARE}, embed=|uv| uv.x0y + v3(0, -0.2 * abs(uv.x), 0),
   fn embed_path_region_split_fallbacks() {
     for (t, why) in [
       (
-        "|pos, uv| 0.3 + (if uv.x > 1 + 0.4 * (uv.y - 0.125) { 0.08 } else { 0. }) + (if uv.x > 1 \
-         - 0.4 * (uv.y - 0.125) { 0.08 } else { 0. })",
-        "cross",
-      ),
-      (
         "|pos, uv| 0.3 + 0.01 * floor(uv.x * 60)",
         "a step lattice has too many lines",
       ),
@@ -10442,17 +10343,68 @@ mesh = embed_path({SQUARE}, embed=|uv| uv.x0y + v3(0, -0.2 * abs(uv.x), 0),
   fn embed_path_region_split_skip_reason_is_reported() {
     let ctx = parse_and_eval_program(
       "mesh = embed_path(path=[vec2(0, 0), vec2(2, 0), vec2(2, 0.25), vec2(0, 0.25)], embed=|p| \
-       v3(p.x, 0, p.y), thickness=|pos, uv| if uv.x + uv.y > 2.2 { 0.6 } else { 0.3 }, \
-       tolerance=0.05, split_seams=true)",
+       v3(p.x, 0, p.y), thickness=|pos, uv| if uv.x + uv.y > 2.2 || uv.y == 0.1 { 0.6 } else { \
+       0.3 }, tolerance=0.05)",
     )
     .unwrap();
     assert!(
       ctx.prints.borrow().iter().any(|msg| msg
         .contains("refinement stopped before reaching tolerance")
-        && msg.ends_with("; region split skipped: split_seams=true")),
+        && msg.contains("; region split skipped: ")
+        && msg.contains("can't be pinned")),
       "prints: {:?}",
       ctx.prints.borrow()
     );
+  }
+
+  // `split_seams=true` over regions: caps carry their surface's normal and domain UVs; walls,
+  // risers included, carry (arc length along their rail, depth below the top surface).
+  #[test]
+  fn embed_path_region_split_authors_attributes() {
+    let ctx = parse_and_eval_program(
+      "mesh = embed_path(path=[vec2(0, 0), vec2(2, 0), vec2(2, 2), vec2(0, 2)], embed=|p| v3(p.x, \
+       0, p.y), thickness=|pos, uv| if uv.x > 1 { 0.6 } else { 0.3 }, tolerance=0.05, \
+       split_seams=true)",
+    )
+    .unwrap();
+    let handle = ctx.get_global("mesh").unwrap();
+    let m = &handle.as_mesh().unwrap().mesh;
+    assert!(m.has_flag(mesh_flags::NO_WELD));
+    assert_eq!(m.shading_normals.len(), m.vertices.len());
+    let ChannelStore::Vec2(uvs) = &m.vertex_channels["uv"].store else {
+      panic!("uv channel missing");
+    };
+    let ChannelStore::Vec4(tans) = &m.vertex_channels["tangent"].store else {
+      panic!("tangent channel missing");
+    };
+    assert_eq!(uvs.len(), m.vertices.len());
+    let (mut riser_u, mut outer_u) = (0f32, 0f32);
+    for (vk, v) in m.vertices.iter() {
+      let (n, uv, t, p) = (m.shading_normals[vk], uvs[vk], tans[vk], v.position);
+      assert!(
+        ((t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt() - 1.).abs() < 1e-4 && t[3].abs() == 1.
+      );
+      if n.y.abs() > 0.99 {
+        assert!(
+          (uv[0] - p.x).abs() < 1e-4 && (uv[1] - p.z).abs() < 1e-4,
+          "cap uv {uv:?} at {p:?}"
+        );
+        continue;
+      }
+      assert!(n.y.abs() < 0.01, "normal neither cap nor wall: {n:?}");
+      assert!((uv[1] - p.y.abs()).abs() < 1e-4, "wall v {uv:?} at {p:?}");
+      if n.x.abs() > 0.99 && (p.x - 1.).abs() < 1e-4 {
+        riser_u = riser_u.max(uv[0]);
+        assert!(
+          (uv[0] - p.z).abs() < 1e-3 || (uv[0] - (2. - p.z)).abs() < 1e-3,
+          "riser u {uv:?} at {p:?}"
+        );
+      } else {
+        outer_u = outer_u.max(uv[0]);
+      }
+    }
+    assert!((riser_u - 2.).abs() < 1e-3, "riser u reaches {riser_u}");
+    assert!((outer_u - 8.).abs() < 1e-3, "outer u reaches {outer_u}");
   }
 
   /// Watertight, consistently wound, every face flat or vertical, and every offset vertex at the
@@ -10467,9 +10419,10 @@ mesh = embed_path({SQUARE}, embed=|uv| uv.x0y + v3(0, -0.2 * abs(uv.x), 0),
         continue;
       }
       assert!(
-        (0..=8).any(|i| {
-          let a = i as f32 * std::f32::consts::FRAC_PI_4;
-          let r = if i == 8 { 0. } else { 1.5 * tol };
+        (0..=16).any(|i| {
+          // Off the axes and diagonals, which the test fields' own borders run along.
+          let a = 0.2 + i as f32 * std::f32::consts::FRAC_PI_8;
+          let r = if i == 16 { 0. } else { 1.5 * tol };
           (s * p.y - t(p.x + r * a.cos(), p.z + r * a.sin())).abs() < 1e-5
         }),
         "{p:?} is not at its tread's level"
@@ -10561,6 +10514,131 @@ mesh = embed_path({SQUARE}, embed=|uv| uv.x0y + v3(0, -0.2 * abs(uv.x), 0),
     m.check_is_manifold::<true>().expect("watertight");
     assert!(consistent_winding(&m));
     assert_levels(&m, &[0., 0.3, 0.38]);
+  }
+
+  // Crossing jump curves: the junction is one top vertex with a column per region, and each
+  // wall's end is split by the columns between its two.
+  #[test]
+  fn embed_path_region_split_crossing_jumps() {
+    let step = |v: f32, at: f32| (v > at) as u8 as f32;
+    let holed = "path=[rect(v2(0), v2(30)), circle(v2(5, 4), 3)] | join";
+    let disc = |x: f32, z: f32, cx: f32, r: f32| (Vec2::new(x - cx, z).norm() < r) as u8 as f32;
+    let cases: [(&str, &str, f32, &dyn Fn(f32, f32) -> f32); 12] = [
+      // three curves through one point
+      (
+        SQUARE,
+        "1 + (if uv.x > 0 { 1 } else { 0 }) + (if uv.y > 0 { 0.5 } else { 0 }) + (if uv.y > uv.x \
+         { 0.25 } else { 0 })",
+        0.1,
+        &|x, z| 1. + step(x, 0.) + 0.5 * step(z, 0.) + 0.25 * step(z, x),
+      ),
+      // closed curves crossing each other
+      (
+        SQUARE,
+        "1 + (if len(uv - v2(-3, 0)) < 6 { 1 } else { 0 }) + (if len(uv - v2(3, 0)) < 6 { 0.5 } \
+         else { 0 })",
+        0.1,
+        &|x, z| 1. + disc(x, z, -3., 6.) + 0.5 * disc(x, z, 3., 6.),
+      ),
+      // a crossing whose arms end on a hole
+      (
+        holed,
+        "1 + (if uv.x > 5 { 1 } else { 0 }) + (if uv.y > 4 { 0.5 } else { 0 })",
+        0.1,
+        &|x, z| 1. + step(x, 5.) + 0.5 * step(z, 4.),
+      ),
+      // one curve switching two constructs, open and closed
+      (
+        SQUARE,
+        "1 + (if uv.x > 2 { 1 } else { 0 }) + (if uv.x > 2 { 0.5 } else { 0 })",
+        0.1,
+        &|x, _| 1. + 1.5 * step(x, 2.),
+      ),
+      (
+        SQUARE,
+        "1 + (if len(uv) < 6 { 1 } else { 0 }) + (if len(uv) < 6 { 0.5 } else { 0 })",
+        0.1,
+        &|x, z| 1. + 1.5 * disc(x, z, 0., 6.),
+      ),
+      // a condition over `fract` flips sign at the wrap without a zero, on the lattice's own line
+      (
+        SQUARE,
+        "1 + (if fract(uv.x * 0.1 + 0.2) > 0.5 { 1 } else { 0 }) + (if uv.y > 1 { 0.5 } else { 0 \
+         })",
+        0.1,
+        &|x, z| 1. + step((x * 0.1 + 0.2).fract(), 0.5) + 0.5 * step(z, 1.),
+      ),
+      // one guard whose zero set crosses itself: only two levels meet at each corner
+      (
+        SQUARE,
+        "1 + if cos(uv.x * 0.3) * cos(uv.y * 0.3) > 0 { 1 } else { 0 }",
+        0.1,
+        &|x, z| 1. + step((x * 0.3).cos() * (z * 0.3).cos(), 0.),
+      ),
+      (
+        SQUARE,
+        "1 + (if uv.x > 2 { 1 } else { 0 }) + (if uv.y > -3 { 0.5 } else { 0 })",
+        0.1,
+        &|x, z| 1. + step(x, 2.) + 0.5 * step(z, -3.),
+      ),
+      (
+        SQUARE,
+        "1 + (if uv.x > sin(uv.y * 0.2) * 2 { 1 } else { 0 }) + (if uv.y > sin(uv.x * 0.2) * 2 { \
+         0.5 } else { 0 })",
+        0.1,
+        &|x, z| 1. + step(x, (z * 0.2).sin() * 2.) + 0.5 * step(z, (x * 0.2).sin() * 2.),
+      ),
+      (
+        SQUARE,
+        "3 + 0.3 * floor(uv.x * 0.2 + 0.4) + 0.2 * floor(uv.y * 0.2 + 0.1)",
+        0.1,
+        &|x, z| 3. + 0.3 * (x * 0.2 + 0.4).floor() + 0.2 * (z * 0.2 + 0.1).floor(),
+      ),
+      (
+        SQUARE,
+        "1 + (if uv.x > 2 { 1 } else { 0 }) + (if uv.y > -3 { 1 } else { 0 })",
+        0.1,
+        &|x, z| 1. + step(x, 2.) + step(z, -3.),
+      ),
+      (
+        "path=[vec2(0, 0), vec2(2, 0), vec2(2, 0.25), vec2(0, 0.25)]",
+        "0.3 + (if uv.x > 1 + 0.4 * (uv.y - 0.125) { 0.08 } else { 0. }) + (if uv.x > 1 - 0.4 * \
+         (uv.y - 0.125) { 0.08 } else { 0. })",
+        0.05,
+        &|x, z| 0.3 + 0.08 * (step(x, 1. + 0.4 * (z - 0.125)) + step(x, 1. - 0.4 * (z - 0.125))),
+      ),
+    ];
+    for (path, t, tol, f) in cases {
+      let src = format!(
+        "mesh = embed_path({path}, embed=|uv| uv.x0y, thickness=|p, uv| {t}, tolerance={tol})"
+      );
+      super::embed_regions::LAST_SKIP.with(|c| c.set(None));
+      let m = eval_mesh(&src, true);
+      let skip = super::embed_regions::LAST_SKIP.with(|c| c.get());
+      assert!(skip.is_none(), "{t}: skipped because {skip:?}");
+      assert!(m.vertices.len() < 2000, "{t}: {} verts", m.vertices.len());
+      assert_terraced(&m, tol, f);
+    }
+  }
+
+  // A circle tangent to another jump curve: four regions meet at the touching point, the two
+  // wedges either side of it at one level.  No edge may carry more than two walls.
+  #[test]
+  fn embed_path_region_split_tangent_curves_stay_manifold() {
+    let src = format!(
+      "mesh = embed_path({SQUARE},
+  embed=|uv: vec2| uv.x0y + v3(0, -pow(uv.x * 0.2, 2) + -pow(uv.y * 0.2, 2), 0),
+  thickness=|p: vec3, uv: vec2| {{ 2 + (if uv.x > sin(uv.y * 0.2) * 2 {{ 1 }} else {{ 0 }})
+    + (if uv.y > cos(uv.x * 0.8) * 2 {{ 0.5 }} else {{ 0 }}) + cos(uv.x * 0.5) * cos(uv.y * 0.5)
+    + if distance(uv, v2(0)) < 2 {{ 1 }} else {{ 0 }} }},
+  tolerance=0.01)"
+    );
+    super::embed_regions::LAST_SKIP.with(|c| c.set(None));
+    let m = eval_mesh(&src, true);
+    let skip = super::embed_regions::LAST_SKIP.with(|c| c.get());
+    assert!(skip.is_none(), "skipped because {skip:?}");
+    m.check_is_manifold::<true>().expect("watertight");
+    assert!(consistent_winding(&m));
   }
 
   // A pinned `sqrt` branch probed in the sliver between chord and curve goes NaN; the unpinned

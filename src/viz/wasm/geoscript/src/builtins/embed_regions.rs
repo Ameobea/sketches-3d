@@ -8,16 +8,16 @@
 use std::{cell::RefCell, rc::Rc};
 
 use fxhash::{FxHashMap, FxHashSet};
-use mesh::{linked_mesh::Vec3, LinkedMesh};
+use mesh::linked_mesh::Vec3;
 
 use crate::{
   ast::BinOp,
-  contour::{bisect, inside, project, trace_contours, Contour, Field},
+  contour::{bisect, inside, trace_contours, Contour, Field},
   guards::{extract_guard_sites, has_opaque_calls, specialise, GuardSite, Guards, Pin, SiteKind},
   mesh_ops::{
     rail_sweep::point_in_polygon2d,
-    tessellate_polygon::{EmbedFrame, RefineStats},
-    tessellate_regions::{tessellate_regions_two_caps, Creases, Surf},
+    tessellate_polygon::{estimate_embed_frame, EmbedFrame},
+    tessellate_regions::{tessellate_regions_two_caps, Creases, RegionSolid, Surf},
   },
   Callable, ErrorStack, EvalCtx, Value, Vec2, EMPTY_KWARGS,
 };
@@ -29,6 +29,7 @@ const LATTICE_RUN_PTS: usize = 128;
 const TRACE_BUDGET: usize = 400_000;
 const MAX_CHECKS: usize = 64;
 const JUMP_SAMPLES: usize = 32;
+const MAX_REGIONS: usize = 512;
 
 #[cfg(test)]
 thread_local! {
@@ -131,7 +132,7 @@ fn insert_corners(
   k: usize,
   gv: &dyn Fn(Vec2) -> Option<Rc<Vec<f32>>>,
   snap: f32,
-  eps: f32,
+  found: &RefCell<Vec<((usize, usize), Vec2)>>,
 ) {
   if c.closed {
     c.pts.push(c.pts[0]);
@@ -148,11 +149,25 @@ fn insert_corners(
     let reach = (b - a).norm();
     for j in (0..ga.len()).filter(|&j| j != k && (ga[j] >= 0.) != (gb[j] >= 0.)) {
       let gj = |p: Vec2| gv(p).map(|v| v[j]);
-      let Some(q) = bisect(&gj, a, b, ga[j])
-        .and_then(|q0| polish(q0, &gk, &gj, reach, eps).filter(|q| (q - q0).norm() <= reach))
-      else {
+      // A guard whose zero set runs along this curve flips on rounding noise, not at a crossing.
+      let nrm = Vec2::new(a.y - b.y, b.x - a.x) * (snap * 1e-2 / reach);
+      let along = |p: Vec2| matches!((gj(p + nrm), gj(p - nrm)), (Some(u), Some(v)) if (u >= 0.) != (v >= 0.));
+      if along(a) && along(b) {
+        continue;
+      }
+      let Some(q0) = bisect(&gj, a, b, ga[j]) else {
         continue;
       };
+      let pair = (k.min(j), k.max(j));
+      let known = (found.borrow().iter())
+        .find(|c| c.0 == pair && (c.1 - q0).norm() <= 2. * snap)
+        .map(|c| c.1);
+      let Some(q) = known.or_else(|| polish(q0, (b - a) / reach, &gk, &gj, 2. * snap)) else {
+        continue;
+      };
+      if known.is_none() {
+        found.borrow_mut().push((pair, q));
+      }
       let v = if (q - a).norm() <= (q - b).norm() {
         i
       } else {
@@ -178,16 +193,32 @@ fn insert_corners(
   }
 }
 
-/// Alternating projection onto the zero sets of `f` and `g`, to their crossing.
-fn polish(mut q: Vec2, f: Field, g: Field, reach: f32, eps: f32) -> Option<Vec2> {
-  for _ in 0..32 {
-    let next = project(g, project(f, q, reach)?, reach)?;
-    if (next - q).norm() <= eps {
-      return Some(next);
+/// The crossing of the zero sets of `f` (running along unit `d` near `q`) and `g` (cutting across
+/// it): walks `g`'s zero set, found at each offset across `d` by bisecting along it, to where `f`
+/// flips.  Sign brackets only, so either may be kinked there or flip without passing through zero.
+fn polish(q: Vec2, d: Vec2, f: Field, g: Field, reach: f32) -> Option<Vec2> {
+  let n = Vec2::new(-d.y, d.x);
+  let on_g = |s: f32| -> Option<Vec2> {
+    let (a, b) = (q + n * s - d * (4. * reach), q + n * s + d * (4. * reach));
+    let (ga, gb) = (g(a)?, g(b)?);
+    ((ga >= 0.) != (gb >= 0.)).then(|| bisect(g, a, b, ga))?
+  };
+  let side = |s: f32| Some(f(on_g(s)?)? >= 0.);
+  // Shrinks until `g`'s zero set is still bracketed along `d` at both ends.
+  let (mut lo, mut hi, pos) = (0..4).find_map(|i| {
+    let r = reach * 0.5f32.powi(i);
+    let (l, h) = (side(-r)?, side(r)?);
+    (l != h).then_some((-r, r, l))
+  })?;
+  for _ in 0..16 {
+    let mid = (lo + hi) * 0.5;
+    if side(mid)? == pos {
+      lo = mid;
+    } else {
+      hi = mid;
     }
-    q = next;
   }
-  None
+  on_g((lo + hi) * 0.5)
 }
 
 fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f32 {
@@ -253,6 +284,128 @@ fn interior_samples(loops: &[Vec<Vec2>], margin: f32) -> Vec<Vec2> {
   Vec::new()
 }
 
+fn root(alias: &mut [usize], mut i: usize) -> usize {
+  while alias[i] != i {
+    alias[i] = alias[alias[i]];
+    i = alias[i];
+  }
+  i
+}
+
+/// Makes the drawing of the first `n_curves` chains planar.  Points of different curves within
+/// `weld` become one vertex (a crossing polished onto both curves lands a hair apart on each), and
+/// every remaining segment crossing gets a vertex on both curves: an endpoint within `snap` of it,
+/// else a new point.
+fn planarize(
+  pts: &mut Vec<Vec2>,
+  chains: &mut [(Vec<usize>, bool)],
+  n_curves: usize,
+  weld: f32,
+  snap: f32,
+) {
+  let mut alias: Vec<usize> = (0..pts.len()).collect();
+  let join = |alias: &mut Vec<usize>, a: usize, b: usize| {
+    let (a, b) = (root(alias, a), root(alias, b));
+    alias[a.max(b)] = a.min(b);
+  };
+  let cell = |p: Vec2| ((p.x / weld).floor() as i64, (p.y / weld).floor() as i64);
+  let mut grid: FxHashMap<(i64, i64), Vec<(usize, usize)>> = FxHashMap::default();
+  for (ci, (ids, _)) in chains[..n_curves].iter().enumerate() {
+    for &id in ids {
+      let (cx, cy) = cell(pts[id]);
+      for near in (-1..=1).flat_map(|dx| (-1..=1).map(move |dy| (cx + dx, cy + dy))) {
+        for &(other, cj) in grid.get(&near).into_iter().flatten() {
+          if cj != ci && (pts[other] - pts[id]).norm() <= weld {
+            join(&mut alias, id, other);
+          }
+        }
+      }
+      grid.entry((cx, cy)).or_default().push((id, ci));
+    }
+  }
+
+  struct Seg {
+    chain: usize,
+    ix: usize,
+    a: usize,
+    b: usize,
+    lo: Vec2,
+    hi: Vec2,
+  }
+  let segs: Vec<Seg> = (chains[..n_curves].iter().enumerate())
+    .flat_map(|(chain, (ids, closed))| {
+      let (n, pts) = (ids.len(), &*pts);
+      (0..if *closed { n } else { n - 1 }).map(move |ix| {
+        let (a, b) = (ids[ix], ids[(ix + 1) % n]);
+        Seg {
+          chain,
+          ix,
+          a,
+          b,
+          lo: pts[a].inf(&pts[b]) - Vec2::repeat(snap),
+          hi: pts[a].sup(&pts[b]) + Vec2::repeat(snap),
+        }
+      })
+    })
+    .collect();
+  let mut inserts: Vec<Vec<Vec<(f32, usize)>>> = (chains[..n_curves].iter())
+    .map(|(ids, _)| vec![Vec::new(); ids.len()])
+    .collect();
+  for (x, s) in segs.iter().enumerate() {
+    for o in &segs[x + 1..] {
+      if s.lo.x > o.hi.x || o.lo.x > s.hi.x || s.lo.y > o.hi.y || o.lo.y > s.hi.y {
+        continue;
+      }
+      let ends = [s.a, s.b, o.a, o.b].map(|i| root(&mut alias, i));
+      if ends[..2].iter().any(|e| ends[2..].contains(e)) {
+        continue;
+      }
+      let (a, c) = (pts[s.a], pts[o.a]);
+      let (d1, d2) = (pts[s.b] - a, pts[o.b] - c);
+      let den = d1.perp(&d2);
+      if den.abs() <= 1e-9 * d1.norm() * d2.norm() {
+        continue;
+      }
+      let (t, u) = ((c - a).perp(&d2) / den, (c - a).perp(&d1) / den);
+      let (et, eu) = (snap / d1.norm(), snap / d2.norm());
+      if t < -et || t > 1. + et || u < -eu || u > 1. + eu {
+        continue;
+      }
+      let at = a + d1 * t;
+      let near = |p: usize, q: usize| [p, q].into_iter().find(|&i| (pts[i] - at).norm() <= snap);
+      match (near(s.a, s.b), near(o.a, o.b)) {
+        (Some(p), Some(q)) => join(&mut alias, p, q),
+        (Some(p), None) => inserts[o.chain][o.ix].push((u, p)),
+        (None, Some(q)) => inserts[s.chain][s.ix].push((t, q)),
+        (None, None) => {
+          inserts[s.chain][s.ix].push((t, pts.len()));
+          inserts[o.chain][o.ix].push((u, pts.len()));
+          alias.push(pts.len());
+          pts.push(at);
+        }
+      }
+    }
+  }
+  for (ci, (ids, closed)) in chains.iter_mut().enumerate() {
+    let mut out: Vec<usize> = Vec::with_capacity(ids.len());
+    for (i, &id) in ids.iter().enumerate() {
+      let mut extra = inserts.get_mut(ci).map(|v| std::mem::take(&mut v[i]));
+      let extra = extra.get_or_insert_with(Vec::new);
+      extra.sort_by(|a, b| a.0.total_cmp(&b.0));
+      for id in std::iter::once(id).chain(extra.iter().map(|e| e.1)) {
+        let id = root(&mut alias, id);
+        if out.last() != Some(&id) {
+          out.push(id);
+        }
+      }
+    }
+    if *closed && out.len() > 1 && out[0] == out[out.len() - 1] {
+      out.pop();
+    }
+    *ids = out;
+  }
+}
+
 /// Faces of the planar graph drawn by `chains` (index paths into `pts`, closed ones wrapping), each
 /// as its CCW outer loop followed by the CW loops of the components nested directly inside it.
 /// Faces outside `domain` are dropped.  `None` when an edge has one face on both sides.
@@ -271,6 +424,9 @@ fn faces(
     }
   }
   for (v, ns) in nbrs.iter_mut().enumerate() {
+    ns.sort_unstable();
+    ns.dedup();
+    ns.retain(|&w| w != v);
     let ang = |w: &usize| {
       let d = pts[*w] - pts[v];
       d.y.atan2(d.x)
@@ -358,7 +514,8 @@ pub(crate) fn try_region_split(
   flipped: bool,
   tol: f32,
   cr: &Creases,
-) -> Result<(LinkedMesh<()>, RefineStats), &'static str> {
+  psi_step: Option<f32>,
+) -> Result<RegionSolid, &'static str> {
   #[cfg(test)]
   if DISABLED.with(|d| d.get()) {
     return Err("disabled");
@@ -494,22 +651,23 @@ pub(crate) fn try_region_split(
   let t_at = |p: Vec2| eval_t(thickness, embed(p).ok()?, p);
   let mut traced: Vec<(usize, Contour)> = Vec::new();
   let mut kept: FxHashSet<usize> = FxHashSet::default();
+  // A lattice traces on a triangle wave of its argument: same zeros as the `sin` guard, but
+  // linear between them, so the scan needn't subdivide around every line.
+  let field = |k: usize, p: Vec2| {
+    if !sites[k].kind.is_step() {
+      return gvals(p).map(|v| v[k]);
+    }
+    let v = rvals(p)?[k]
+      - if sites[k].kind == SiteKind::Round {
+        0.5
+      } else {
+        0.
+      };
+    let n = v.round();
+    Some(if n.rem_euclid(2.) == 0. { v - n } else { n - v })
+  };
   for &k in &can_jump {
-    // A lattice traces on a triangle wave of its argument: same zeros as the `sin` guard, but
-    // linear between them, so the scan needn't subdivide around every line.
-    let f = |p: Vec2| {
-      if !sites[k].kind.is_step() {
-        return gvals(p).map(|v| v[k]);
-      }
-      let v = rvals(p)?[k]
-        - if sites[k].kind == SiteKind::Round {
-          0.5
-        } else {
-          0.
-        };
-      let n = v.round();
-      Some(if n.rem_euclid(2.) == 0. { v - n } else { n - v })
-    };
+    let f = |p: Vec2| field(k, p);
     for c in trace_contours(&f, &bounds, tol_dom, TRACE_BUDGET)
       .map_err(|_| "tracing a guard failed or ran out of budget")?
     {
@@ -537,8 +695,40 @@ pub(crate) fn try_region_split(
   {
     return Err("too many feature curves");
   }
+  // Two constructs switching on the same curve (a condition used twice, a comparison against a
+  // `fract` at its wrap) trace it twice with different vertices: keep one.
+  let on_zero_set = |k: usize, c: &Contour, i: usize| {
+    let n = c.pts.len();
+    let d = c.pts[(i + 1).min(n - 1)] - c.pts[i.saturating_sub(1)];
+    let nrm = Vec2::new(-d.y, d.x).normalize() * (diag * 1e-5);
+    matches!(
+      (field(k, c.pts[i] + nrm), field(k, c.pts[i] - nrm)),
+      (Some(a), Some(b)) if (a >= 0.) != (b >= 0.)
+    )
+  };
+  let mut x = 0;
+  while x < curves.len() {
+    let (kx, cx) = &curves[x];
+    let dup = (0..curves.len()).any(|y| {
+      let (ky, cy) = &curves[y];
+      let n = cx.pts.len();
+      y != x
+        && (ky, cy.pts.len(), y) < (kx, n, x)
+        && cy.closed == cx.closed
+        && (0..n).step_by(n.div_ceil(16)).all(|i| {
+          let near = |w: &[Vec2]| seg_dist(cx.pts[i], w[0], w[1]) <= 2. * tol_dom;
+          cy.pts.windows(2).any(near) && on_zero_set(*ky, cx, i)
+        })
+    });
+    if dup {
+      curves.remove(x);
+    } else {
+      x += 1;
+    }
+  }
+  let crossings = RefCell::default();
   for (k, c) in &mut curves {
-    insert_corners(c, *k, &gvals, tol_dom, diag * 1e-6);
+    insert_corners(c, *k, &gvals, tol_dom, &crossings);
   }
 
   // Partition: splice open curve ends into the path loops, then take the faces of the drawing.
@@ -570,20 +760,21 @@ pub(crate) fn try_region_split(
       ends.sort_by(|a, b| a.0.total_cmp(&b.0));
       ids.push(base + e);
       let (v0, v1) = (base + e, base + (e + 1) % n);
-      let mut last = None;
+      let mut last: Option<usize> = None;
       for (i, &(_, id)) in ends.iter().enumerate() {
         let free = |v: usize| !alias.values().any(|&w| w == v);
-        if last.is_none() && (pts[id] - pts[v0]).norm() < snap && free(v0) {
+        let gap = (pts[id] - pts[last.unwrap_or(v0)]).norm();
+        if last.is_none() && gap < snap && free(v0) {
           alias.insert(id, v0);
         } else if i + 1 == ends.len() && (pts[v1] - pts[id]).norm() < snap && free(v1) {
           alias.insert(id, v1);
-        } else if (pts[id] - last.unwrap_or(pts[v0])).norm() < min_gap
-          || (i + 1 == ends.len() && (pts[v1] - pts[id]).norm() < min_gap)
-        {
+        } else if let Some(l) = last.filter(|_| gap < snap) {
+          alias.insert(id, l);
+        } else if gap < min_gap || (i + 1 == ends.len() && (pts[v1] - pts[id]).norm() < min_gap) {
           return Err(CRAMPED);
         } else {
           ids.push(id);
-          last = Some(pts[id]);
+          last = Some(id);
         }
       }
     }
@@ -595,9 +786,16 @@ pub(crate) fn try_region_split(
       *id = alias.get(id).copied().unwrap_or(*id);
     }
   }
-  const CROSS: &str = "feature curves cross";
-  let regions = faces(&pts, &chains, paths)
-    .ok_or("feature curves cross or one doesn't separate two regions")?;
+  planarize(&mut pts, &mut chains, curves.len(), diag * 1e-5, snap);
+  if chains.iter().any(|(ids, _)| ids.len() < 2) {
+    return Err(CRAMPED);
+  }
+  const CROSS: &str = "feature curves touch without crossing";
+  let regions =
+    faces(&pts, &chains, paths).ok_or("a feature curve doesn't separate two regions")?;
+  if regions.len() > MAX_REGIONS {
+    return Err("too many regions");
+  }
 
   // Clears the chord-vs-curve sliver, where the polygon and the true sign region disagree.
   let margin = (1.5 * tol_dom).max(diag * 1e-3);
@@ -613,6 +811,7 @@ pub(crate) fn try_region_split(
   // Per region, the guards rung 1 must ignore: pinned ones (constant inside, except in the chord
   // slivers along the border) and ones whose statement no longer reaches the result.
   let mut quiet: Vec<Vec<bool>> = Vec::with_capacity(regions.len());
+  let mut sign = 0;
   for region in &regions {
     let loops: Vec<Vec<Vec2>> = region
       .iter()
@@ -644,8 +843,13 @@ pub(crate) fn try_region_split(
       if (want - got).abs() > 1e-5 * (1. + want.abs()) {
         return Err("the pinned thickness disagrees with the original");
       }
+      sign |= if want > 0. { 1 } else { 2 };
     }
     specs.push(spec);
+  }
+
+  if sign == 3 {
+    return Err("the thickness is positive in some regions and zero or negative in others");
   }
 
   // A pinned branch probed a hair outside its validity (sliver between chord and curve) may NaN
@@ -665,9 +869,10 @@ pub(crate) fn try_region_split(
     })
     .collect();
   let offset_refs: Vec<Surf> = offsets.iter().map(|b| &**b as Surf).collect();
-  tessellate_regions_two_caps(
+  let mut solid = tessellate_regions_two_caps(
     &pts,
     &regions,
+    &chains,
     flipped,
     tol,
     embed,
@@ -676,5 +881,55 @@ pub(crate) fn try_region_split(
     &quiet,
   )
   .map_err(|_| "region tessellation failed")?
-  .ok_or("region boundaries didn't conform")
+  .ok_or("region boundaries didn't conform")?;
+  fill_psi(&mut solid, psi_step, &offset_refs);
+  Ok(solid)
+}
+
+/// Frames of each region's own offset surface at its smooth offset-cap vertices: the authored
+/// normals and tangents there.  Central differences are sound across a border because a region's
+/// surface extends smoothly past it.
+fn fill_psi(solid: &mut RegionSolid, step: Option<f32>, offsets: &[Surf]) {
+  let Some(h) = step else { return };
+  for (&vk, cap) in &solid.caps {
+    let Some(off) = cap.region.filter(|_| cap.crease == 0).map(|r| offsets[r]) else {
+      continue;
+    };
+    if let Ok(f) = estimate_embed_frame(cap.uv, h, &|uv| off(uv)) {
+      solid.psi.insert(vk, f);
+    }
+  }
+}
+
+/// The solid with no feature curves: one region per face of the path.  `Ok(None)` when the path's
+/// loops don't partition cleanly (touching loops).
+pub(crate) fn unsplit(
+  paths: &[Vec<Vec2>],
+  flipped: bool,
+  tol: f32,
+  embed: Surf,
+  offset: Surf,
+  cr: &Creases,
+  psi_step: Option<f32>,
+) -> Result<Option<RegionSolid>, ErrorStack> {
+  let pts = paths.concat();
+  let mut base = 0;
+  let chains: Vec<(Vec<usize>, bool)> = (paths.iter())
+    .map(|l| {
+      base += l.len();
+      ((base - l.len()..base).collect(), true)
+    })
+    .collect();
+  let Some(regions) = faces(&pts, &chains, paths) else {
+    return Ok(None);
+  };
+  let offsets = vec![offset; regions.len()];
+  let quiet = vec![Vec::new(); regions.len()];
+  let solid = tessellate_regions_two_caps(
+    &pts, &regions, &chains, flipped, tol, embed, &offsets, cr, &quiet,
+  )?;
+  Ok(solid.map(|mut solid| {
+    fill_psi(&mut solid, psi_step, &offsets);
+    solid
+  }))
 }

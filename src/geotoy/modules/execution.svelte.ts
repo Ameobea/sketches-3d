@@ -248,10 +248,9 @@ export class GeoscriptExecution<T extends RunInput = RunInput> {
     this.opts.onRunStart();
 
     const myGen = this.runGen;
+    // Last run's err/stats stay up until this one settles: clearing them now collapses the
+    // run output pane, and the editor's scroll position clamps against the taller viewport.
     this.isRunning = true;
-    this.err = null;
-    this.failedNodeIds = new Set();
-    this.runStats = null;
 
     // A queued requester's deferred is adopted by the trailing run it coalesced into.
     const settled = this.queuedSettled ?? deferred();
@@ -268,6 +267,9 @@ export class GeoscriptExecution<T extends RunInput = RunInput> {
       return settled.promise;
     }
 
+    this.err = null;
+    this.failedNodeIds = new Set();
+    this.runStats = null;
     if (outcome.type === 'ok') {
       this.runStats = outcome.result.stats;
       try {

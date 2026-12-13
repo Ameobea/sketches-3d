@@ -140,42 +140,35 @@ pub(crate) fn bisect(f: Field, a: Vec2, b: Vec2, ga: f32) -> Option<Vec2> {
   Some(a + (b - a) * ((lo + hi) * 0.5))
 }
 
-/// Newton-projects `p0` onto the zero set along the field gradient; `None` if it doesn't settle
-/// within `reach`.
-pub(crate) fn project(f: Field, p0: Vec2, reach: f32) -> Option<Vec2> {
-  let h = reach * 1e-3;
-  let mut p = p0;
-  for _ in 0..6 {
-    let g = f(p)?;
-    let grad = Vec2::new(
-      f(p + Vec2::new(h, 0.))? - f(p - Vec2::new(h, 0.))?,
-      f(p + Vec2::new(0., h))? - f(p - Vec2::new(0., h))?,
-    ) / (2. * h);
-    let n2 = grad.norm_squared();
-    if !(n2 > 1e-24) {
-      return None;
-    }
-    let step = grad * (g / n2);
-    p -= step;
-    if step.norm() <= 1e-6 * reach {
-      break;
-    }
-  }
-  ((p - p0).norm() <= reach).then_some(p)
-}
-
+/// Brackets the curve along the chord's normal through its midpoint and bisects, so a guard that
+/// flips sign without passing through zero (a comparison against `fract` at its wrap) is followed
+/// like any other; Newton on one lands on whatever real zero is nearest.
 fn refine_span(f: Field, a: Vec2, b: Vec2, tol: f32, depth: u32, out: &mut Vec<Vec2>) {
   let len = (b - a).norm();
   if depth == 0 || len <= tol {
     return;
   }
-  let mid = (a + b) * 0.5;
-  let Some(p) = project(f, mid, 0.5 * len) else {
-    return;
+  let (mid, d) = ((a + b) * 0.5, (b - a) / len);
+  let nrm = Vec2::new(-d.y, d.x);
+  let Some(g0) = f(mid) else { return };
+  let differs = |q: Vec2| f(q).map(|g| (g >= 0.) != (g0 >= 0.));
+  let mut s = tol;
+  let p = loop {
+    let (Some(up), Some(down)) = (differs(mid + nrm * s), differs(mid - nrm * s)) else {
+      return;
+    };
+    if s == tol && (up || down) || s > 0.5 * len {
+      return;
+    }
+    if up || down {
+      let q = mid + nrm * if up { s } else { -s };
+      match bisect(f, mid, q, g0) {
+        Some(p) => break p,
+        None => return,
+      }
+    }
+    s *= 2.;
   };
-  if (p - mid).norm() <= tol || cross(b - a, p - a).abs() > len * len {
-    return;
-  }
   refine_span(f, a, p, tol, depth - 1, out);
   out.push(p);
   refine_span(f, p, b, tol, depth - 1, out);
