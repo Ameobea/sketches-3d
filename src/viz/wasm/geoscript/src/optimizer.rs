@@ -2578,6 +2578,7 @@ fn fold_constants<'a>(
         Rc::clone(params),
         Rc::clone(body),
         return_type_hint.clone(),
+        None,
       ) else {
         fold_stat("closure-skip-resolve");
         return Ok(());

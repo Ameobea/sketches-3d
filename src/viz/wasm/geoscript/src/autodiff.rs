@@ -1720,6 +1720,7 @@ pub(crate) fn build_directional_derivative(
     Rc::clone(&input.params),
     Rc::new(ClosureBody(stmts)),
     None,
+    Some("autodiff derivative of this closure"),
   )
 }
 
@@ -1815,6 +1816,7 @@ pub(crate) fn build_gradient(ctx: &EvalCtx, input: &Closure) -> Result<Value, Er
     Rc::clone(&input.params),
     Rc::new(ClosureBody(stmts)),
     None,
+    Some("autodiff gradient of this closure"),
   )?;
   Ok(Value::Callable(Rc::new(Callable::Closure(closure))))
 }

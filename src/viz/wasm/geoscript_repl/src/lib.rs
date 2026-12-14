@@ -52,8 +52,24 @@ fn maybe_init() {
     }
   }));
   // Allocation failure aborts without a message by default; route it through the panic hook
-  // with the texture ledger, for the allocations that don't go through `tex_mem`.
+  // with the texture ledger, for the allocations that don't go through `tex_mem`. Building that
+  // report allocates, so a kernel helper notes the failure without allocating first, and a
+  // failure while reporting one aborts instead of recursing until the stack runs out.
   std::alloc::set_alloc_error_hook(|layout| {
+    thread_local! {
+      static REPORTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    #[cfg(target_arch = "wasm32")]
+    let heap_mb = (core::arch::wasm32::memory_size(0) << 16) >> 20;
+    #[cfg(not(target_arch = "wasm32"))]
+    let heap_mb = 0;
+    geoscript::par::note_message(format_args!(
+      "out of memory: could not allocate {} bytes (wasm heap {heap_mb} MB)",
+      layout.size()
+    ));
+    if REPORTING.replace(true) {
+      std::process::abort();
+    }
     panic!("{}", geoscript::tex_mem::report(layout.size()))
   });
   wasm_logger::init(wasm_logger::Config::new(log::Level::Info));

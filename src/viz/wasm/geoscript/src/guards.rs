@@ -872,6 +872,7 @@ fn synthesize(ctx: &EvalCtx, input: &Closure, mut stmts: Vec<Statement>) -> Opti
     Rc::clone(&input.params),
     Rc::new(ClosureBody(stmts)),
     None,
+    Some("crease guards derived from this closure"),
   )
   .ok()
 }

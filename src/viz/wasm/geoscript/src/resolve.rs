@@ -322,6 +322,7 @@ impl Resolver {
       ident_params: params
         .iter()
         .all(|p| matches!(p.ident, crate::ast::DestructurePattern::Ident(..))),
+      role: None,
     })
   }
 }
@@ -393,13 +394,15 @@ pub(crate) fn resolve_new_closure(
   mut params: Rc<Vec<ClosureArg>>,
   mut body: Rc<ClosureBody>,
   return_type_hint: Option<TypeHint>,
+  role: Option<&'static str>,
 ) -> Result<Closure, ErrorStack> {
   let mut r = Resolver::default();
   let meta = r.slot_closure(None, &mut params, &mut body);
   if let Some(err) = r.err {
     return Err(err);
   }
-  let meta = meta.unwrap();
+  let mut meta = meta.unwrap();
+  meta.role = role;
 
   let mut cap_vals = Vec::with_capacity(meta.captures.len());
   for (name, from) in &meta.captures {

@@ -2992,9 +2992,10 @@ fn embed_path_impl(
 ) -> Result<Value, ErrorStack> {
   use crate::mesh_ops::tessellate_polygon::{
     estimate_embed_frame, tessellate_2d_paths_embedded, tessellate_2d_paths_embedded_refined,
-    AutodiffEmbedFrame, CgalCdtOptions, CreaseUvs, EmbedFrame, NormalMode, RefineStats,
+    AutodiffEmbedFrame, CgalCdtOptions, CreaseUvs, EmbedFrame, NormalMode, Prime, RefineStats,
   };
   use crate::mesh_ops::tessellate_regions::{Creases, Join, RegionSolid, Surf};
+  use crate::tex_vectorize::{try_vectorized_floats, Floats};
 
   match def_ix {
     0 => {
@@ -3090,7 +3091,41 @@ fn embed_path_impl(
         .to_radians();
       let paths = discretize_fillable_paths(ctx, &path_val, curve_angle_radians, 64, "embed_path")?;
 
+      // User-callback results evaluated a batch at a time, by argument bits.  Only `prime` fills
+      // these, so a callback the vectorizer rejects (any impure one included) is never memoized.
+      #[derive(Default)]
+      struct Primed {
+        embed: FxHashMap<[u32; 2], Vec3>,
+        jac: FxHashMap<[u32; 2], (Vec3, Vec3)>,
+        dist: FxHashMap<[u32; 5], f32>,
+        dir: FxHashMap<[u32; 5], Vec3>,
+        /// Raw embed guards then thickness guards, and how many of them are embed guards.
+        guards: FxHashMap<[u32; 2], Rc<[f32]>>,
+        n_embed_guards: usize,
+        guards_off: bool,
+        /// Points whose frame, thickness and direction inputs have all been offered.
+        framed: FxHashSet<[u32; 2]>,
+        /// Callbacks (embed, jacobian, thickness, direction) that didn't vectorize.
+        off: [bool; 4],
+        mismatch: Option<String>,
+      }
+      let primed: RefCell<Primed> = Default::default();
+      let bits2 = |uv: Vec2| [uv.x.to_bits(), uv.y.to_bits()];
+      let bits5 = |p: Vec3, uv: Vec2| {
+        let [u, v] = bits2(uv);
+        [p.x.to_bits(), p.y.to_bits(), p.z.to_bits(), u, v]
+      };
+
       let embed = |uv: Vec2| -> Result<Vec3, ErrorStack> {
+        {
+          let primed = primed.borrow();
+          if let Some(why) = &primed.mismatch {
+            return Err(ErrorStack::new(why.clone()));
+          }
+          if let Some(&pos) = primed.embed.get(&bits2(uv)) {
+            return Ok(pos);
+          }
+        }
         let out = ctx
           .invoke_callable(&embed_cb, &[Value::Vec2(uv)], EMPTY_KWARGS)
           .map_err(|err| err.wrap("Error produced by `embed` callable in `embed_path`"))?;
@@ -3105,6 +3140,9 @@ fn embed_path_impl(
       let distance = |pos: Vec3, uv: Vec2| -> Result<f32, ErrorStack> {
         match &thickness_val {
           Value::Callable(cb) => {
+            if let Some(&d) = primed.borrow().dist.get(&bits5(pos, uv)) {
+              return Ok(d);
+            }
             let out = ctx
               .invoke_callable(cb, &[Value::Vec3(pos), Value::Vec2(uv)], EMPTY_KWARGS)
               .map_err(|err| err.wrap("Error produced by `thickness` callable in `embed_path`"))?;
@@ -3141,7 +3179,10 @@ fn embed_path_impl(
         ((hi - lo).norm() * 1e-3).max(max_abs * 1e-5)
       };
       let embed_frame = |uv: Vec2| match &autodiff_frame {
-        Some(f) => f.frame(ctx, uv),
+        Some(f) => match primed.borrow().jac.get(&bits2(uv)) {
+          Some(&(du, dv)) => Ok(EmbedFrame::from_partials(embed(uv)?, du, dv)),
+          None => f.frame(ctx, uv),
+        },
         None => estimate_embed_frame(uv, fd_step, &embed),
       };
 
@@ -3154,20 +3195,25 @@ fn embed_path_impl(
         let dir = match &direction_val {
           Value::Nil => return Ok(frame),
           Value::Vec3(d) => *d,
-          cb => {
-            let out = ctx
-              .invoke_callable(
-                cb.as_callable().unwrap(),
-                &[Value::Vec3(frame.pos), Value::Vec2(uv)],
-                EMPTY_KWARGS,
-              )
-              .map_err(|err| err.wrap("Error produced by `direction` callable in `embed_path`"))?;
-            *out.as_vec3().ok_or_else(|| {
-              ErrorStack::new(format!(
-                "Expected Vec3 from `direction` callable in `embed_path`, found: {out:?}"
-              ))
-            })?
-          }
+          cb => match primed.borrow().dir.get(&bits5(frame.pos, uv)) {
+            Some(&dir) => dir,
+            None => {
+              let out = ctx
+                .invoke_callable(
+                  cb.as_callable().unwrap(),
+                  &[Value::Vec3(frame.pos), Value::Vec2(uv)],
+                  EMPTY_KWARGS,
+                )
+                .map_err(|err| {
+                  err.wrap("Error produced by `direction` callable in `embed_path`")
+                })?;
+              *out.as_vec3().ok_or_else(|| {
+                ErrorStack::new(format!(
+                  "Expected Vec3 from `direction` callable in `embed_path`, found: {out:?}"
+                ))
+              })?
+            }
+          },
         };
         let unit = dir
           .try_normalize(1e-12)
@@ -3175,6 +3221,167 @@ fn embed_path_impl(
         frame.normal = unit * offset_sign;
         Ok(frame)
       };
+      // `cb` over `n` points as one vectorized pass, `arg(i, j)` being param `i` at point `j`.
+      let batch = |cb: &Rc<Callable>,
+                   arities: &[u8],
+                   n: usize,
+                   arg: &dyn Fn(usize, usize) -> Vec3,
+                   out: Option<usize>|
+       -> Option<Vec<Rc<crate::Plane>>> {
+        let Callable::Closure(closure) = &**cb else {
+          return None;
+        };
+        let arities = &arities[..closure.params.len().min(arities.len())];
+        let pack = || {
+          let planes = arities.iter().enumerate().flat_map(|(i, &arity)| {
+            (0..arity as usize)
+              .map(move |c| Rc::new(crate::Plane::adopt((0..n).map(|j| arg(i, j)[c]).collect())))
+          });
+          Some(planes.collect())
+        };
+        let planes = match out {
+          Some(out) => {
+            let (planes, _) = crate::tex_vectorize::try_vectorized_vertex(
+              ctx,
+              cb,
+              arities,
+              arities.len(),
+              &[],
+              None,
+              n,
+              pack,
+            )?
+            .ok()?;
+            (planes.len() == out).then_some(planes)?
+          }
+          None => try_vectorized_floats(ctx, cb, Floats::Scalars, arities, n, pack)?.ok()?,
+        };
+        if ctx.tex_vectorize.verify.get() {
+          for j in 0..n {
+            let args: Vec<Value> = (arities.iter().enumerate())
+              .map(|(i, &arity)| match arity {
+                2 => Value::Vec2(arg(i, j).xy()),
+                _ => Value::Vec3(arg(i, j)),
+              })
+              .collect();
+            let lanes: Vec<f32> = match ctx.invoke_callable(cb, &args, EMPTY_KWARGS) {
+              Ok(Value::Float(x)) => vec![x],
+              Ok(Value::Int(x)) => vec![x as f32],
+              Ok(Value::Vec3(v)) => v.iter().copied().collect(),
+              Ok(Value::Sequence(seq)) => {
+                let els = seq.consume(ctx).map(|v| v.ok().and_then(|v| v.as_float()));
+                els.collect::<Option<_>>().unwrap_or_default()
+              }
+              _ => continue,
+            };
+            let same = |(a, p): (&f32, &Rc<crate::Plane>)| {
+              a.to_bits() == p[j].to_bits() || a.is_nan() && p[j].is_nan()
+            };
+            if lanes.len() != planes.len() || !lanes.iter().zip(&planes).all(same) {
+              primed.borrow_mut().mismatch = Some(format!(
+                "VECTORIZE_VERIFY: vectorized `embed_path` callback at {args:?} gave {:?}, scalar \
+                 {lanes:?}",
+                planes.iter().map(|p| p[j]).collect::<Vec<_>>()
+              ));
+            }
+          }
+        }
+        Some(planes)
+      };
+      // Evaluates the callbacks at `uvs` ahead of the one-at-a-time calls that follow; `frames`
+      // covers what `offset_frame` and `distance` read there too.
+      let prime = |uvs: &[Vec2], frames: bool| {
+        use crate::tex_vectorize::MIN_TEXELS;
+        let fresh = |uvs: &mut dyn Iterator<Item = Vec2>, frames: bool| -> Vec<Vec2> {
+          let mut seen = FxHashSet::default();
+          let primed = primed.borrow();
+          let known = |k: [u32; 2]| match frames {
+            true => primed.framed.contains(&k),
+            false => primed.embed.contains_key(&k),
+          };
+          uvs
+            .filter(|&uv| !known(bits2(uv)) && seen.insert(bits2(uv)))
+            .collect()
+        };
+        let todo = fresh(&mut uvs.iter().copied(), frames);
+        let off = primed.borrow().off;
+        if off[0] || todo.len() < MIN_TEXELS {
+          return;
+        }
+        let v3 = |p: &[Rc<crate::Plane>], j: usize| Vec3::new(p[0][j], p[1][j], p[2][j]);
+        fn at(pts: &[Vec2]) -> impl Fn(usize, usize) -> Vec3 + '_ {
+          |_, j| Vec3::new(pts[j].x, pts[j].y, 0.)
+        }
+
+        let (dx, dy) = (Vec2::new(fd_step, 0.), Vec2::new(0., fd_step));
+        let stencil = frames && autodiff_frame.is_none();
+        let pts = fresh(
+          &mut todo.iter().flat_map(|&uv| {
+            let around = stencil.then_some([uv + dx, uv - dx, uv + dy, uv - dy]);
+            std::iter::once(uv).chain(around.into_iter().flatten())
+          }),
+          false,
+        );
+        if pts.len() >= MIN_TEXELS {
+          let Some(pos) = batch(&embed_cb, &[2], pts.len(), &at(&pts), Some(3)) else {
+            primed.borrow_mut().off[0] = true;
+            return;
+          };
+          let mut primed = primed.borrow_mut();
+          primed
+            .embed
+            .extend((0..pts.len()).map(|j| (bits2(pts[j]), v3(&pos, j))));
+        }
+        if !frames {
+          return;
+        }
+
+        let n = todo.len();
+        if let (Some(ad), false) = (&autodiff_frame, off[1]) {
+          let jac = |cb| batch(cb, &[2], n, &at(&todo), Some(3));
+          match (jac(&ad.du), jac(&ad.dv)) {
+            (Some(du), Some(dv)) => primed
+              .borrow_mut()
+              .jac
+              .extend((0..n).map(|j| (bits2(todo[j]), (v3(&du, j), v3(&dv, j))))),
+            _ => primed.borrow_mut().off[1] = true,
+          }
+        }
+        let Ok(pos) = todo
+          .iter()
+          .map(|&uv| embed(uv))
+          .collect::<Result<Vec<_>, _>>()
+        else {
+          return;
+        };
+        let at = |i: usize, j: usize| match i {
+          0 => pos[j],
+          _ => Vec3::new(todo[j].x, todo[j].y, 0.),
+        };
+        if let (Value::Callable(cb), false) = (&thickness_val, off[2]) {
+          match batch(cb, &[3, 2], n, &at, Some(1)) {
+            Some(d) => primed
+              .borrow_mut()
+              .dist
+              .extend((0..n).map(|j| (bits5(pos[j], todo[j]), d[0][j]))),
+            None => primed.borrow_mut().off[2] = true,
+          }
+        }
+        if let (Value::Callable(cb), false) = (&direction_val, off[3]) {
+          match batch(cb, &[3, 2], n, &at, Some(3)) {
+            Some(d) => primed
+              .borrow_mut()
+              .dir
+              .extend((0..n).map(|j| (bits5(pos[j], todo[j]), v3(&d, j)))),
+            None => primed.borrow_mut().off[3] = true,
+          }
+        }
+        primed
+          .borrow_mut()
+          .framed
+          .extend(todo.iter().map(|&uv| bits2(uv)));
+      };
+
       if directed {
         let grazing = paths.iter().flatten().any(|&uv| {
           let along = embed_frame(uv).and_then(|f| Ok(f.normal.dot(&direct(f, uv)?.normal)));
@@ -3242,6 +3449,10 @@ fn embed_path_impl(
           return None;
         }
         let raw = (|| -> Option<(Vec<Value>, usize)> {
+          if let Some(g) = primed.borrow().guards.get(&bits2(uv)) {
+            let raw = g.iter().map(|&x| Value::Float(x)).collect();
+            return Some((raw, primed.borrow().n_embed_guards));
+          }
           let mut raw = Vec::new();
           let run = |raw: &mut Vec<Value>, cb: &Rc<Callable>, args: &[Value]| -> Option<()> {
             let out = ctx.invoke_callable(cb, args, EMPTY_KWARGS).ok()?;
@@ -3504,6 +3715,8 @@ fn embed_path_impl(
           .collect();
 
         let mut frames: FxHashMap<VertexKey, EmbedFrame> = FxHashMap::default();
+        let unframed = caps.iter().filter(|(vk, _)| !phi.contains_key(vk));
+        prime(&unframed.map(|(_, cap)| cap.uv).collect::<Vec<_>>(), true);
         for (&vk, cap) in &caps {
           let frame = match phi.get(&vk) {
             Some(f) => *f,
@@ -3656,6 +3869,62 @@ fn embed_path_impl(
       // `None` (touching loops) falls through to the shared-CDT path below.
       let analytic = normal_mode != NormalMode::Mesh;
       let varying = offset_probe.is_some();
+      // Raw guard values at `uvs`, for `eval_guards` to read instead of calling the guards.
+      let prime_guards = |uvs: &[Vec2]| {
+        use crate::tex_vectorize::MIN_TEXELS;
+        let todo: Vec<Vec2> = {
+          let primed = primed.borrow();
+          if primed.guards_off {
+            return;
+          }
+          let mut seen = FxHashSet::default();
+          let fresh = uvs
+            .iter()
+            .filter(|&&uv| !primed.guards.contains_key(&bits2(uv)) && seen.insert(bits2(uv)));
+          fresh.copied().collect()
+        };
+        let n = todo.len();
+        if n < MIN_TEXELS {
+          return;
+        }
+        let uvs = |_: usize, j: usize| Vec3::new(todo[j].x, todo[j].y, 0.);
+        let eg = match &embed_guards {
+          Some(cb) => batch(cb, &[2], n, &uvs, None),
+          None => Some(Vec::new()),
+        };
+        let tg = match &thick_guards {
+          Some(cb) => {
+            prime(&todo, false);
+            let pos: Option<Vec<Vec3>> = todo.iter().map(|&uv| embed(uv).ok()).collect();
+            pos.and_then(|pos| {
+              let at = |i: usize, j: usize| match i {
+                0 => pos[j],
+                _ => Vec3::new(todo[j].x, todo[j].y, 0.),
+              };
+              batch(cb, &[3, 2], n, &at, None)
+            })
+          }
+          None => Some(Vec::new()),
+        };
+        let mut primed = primed.borrow_mut();
+        let (Some(eg), Some(tg)) = (eg, tg) else {
+          primed.guards_off = true;
+          return;
+        };
+        primed.n_embed_guards = eg.len();
+        let planes: Vec<_> = eg.into_iter().chain(tg).collect();
+        for (j, &uv) in todo.iter().enumerate() {
+          let vals: Rc<[f32]> = planes.iter().map(|p| p[j]).collect();
+          primed.guards.insert(bits2(uv), vals);
+        }
+      };
+      let prime_probes = |uvs: &[Vec2], what: Prime| match what {
+        Prime::Surface => prime(uvs, varying),
+        Prime::Frames => prime(uvs, true),
+        Prime::Guards if guard_eval.is_some() => prime_guards(uvs),
+        Prime::Guards => {}
+      };
+      let _primer = crate::mesh_ops::tessellate_polygon::primer_scope(&prime_probes);
       if let (Some(tol), true) = (tolerance, analytic && (varying || embed_guards.is_some())) {
         let unlatch = || guard_state.borrow_mut().latch = false;
         let edge_bits = |ua, ub, common| {
@@ -3757,6 +4026,9 @@ fn embed_path_impl(
       // exact under non-injective embeds (coincident cap positions) and the top-cap position
       // reconstruction in the seam-split pass matches bit-exactly even for an impure thickness
       // callable.
+      if analytic || matches!(thickness_val, Value::Callable(_)) {
+        prime(&domain_uvs, true);
+      }
       let thick: Vec<f32> = (0..n)
         .map(|i| distance(cap_positions[i], domain_uvs[i]))
         .collect::<Result<_, _>>()?;
@@ -11147,6 +11419,22 @@ mesh = embed_path({SQUARE}, embed=|uv| uv.x0y + v3(0, -0.2 * abs(uv.x), 0),
 
   // A pinned `sqrt` branch probed in the sliver between chord and curve goes NaN; the unpinned
   // value takes over there.
+  #[test]
+  fn synthesized_closures_report_their_role() {
+    let ctx = parse_and_eval_program(
+      "hs = [0., 0.5, 1.]\nmesh = embed_path(path=[vec2(0, 0), vec2(2, 0), vec2(2, 1), vec2(0, \
+       1)], embed=|p| { h = hs[int(p.x)]; v3(p.x, if p.y > 0.5 { h } else { 0. }, p.y) }, \
+       thickness=0.2, tolerance=0.05)",
+    )
+    .unwrap();
+    let reasons: Vec<String> = (ctx.tex_vectorize.reports.borrow().values())
+      .filter_map(|r| r.reason.clone())
+      .collect();
+    let role = "crease guards derived from this closure: ";
+    assert!(reasons.iter().any(|r| r.starts_with(role)), "{reasons:?}");
+    assert!(reasons.iter().any(|r| !r.contains(role)), "{reasons:?}");
+  }
+
   #[test]
   fn embed_path_region_split_nan_branch_falls_back() {
     let m = eval_mesh(

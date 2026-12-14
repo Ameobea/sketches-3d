@@ -31,7 +31,7 @@ use crate::{
     tessellate_polygon::clear_straddle,
   },
   take_mesh_data,
-  tex_vectorize::MIN_TEXELS,
+  tex_vectorize::{floats_at, Floats, MIN_TEXELS},
   vertex_cb::{lanes_value, VertexCb},
   ArgRef, Callable, Closure, ErrorStack, EvalCtx, MeshHandle, MeshShell, Sym, Value,
 };
@@ -572,8 +572,8 @@ fn refine_height(
     refine_region_with(out, xf, vals, r, None, region, None, probes)?;
     return Ok(creases.into_inner());
   };
-  let guards = extract_guards(ctx, closure).map(|g| Rc::new(Callable::Closure(g)));
-  if guards.is_none() && !dist.is_some_and(Dist::has_features) {
+  let guard_cb = extract_guards(ctx, closure).map(|g| Rc::new(Callable::Closure(g)));
+  if guard_cb.is_none() && !dist.is_some_and(Dist::has_features) {
     refine_region_with(out, xf, vals, r, None, region, None, probes)?;
     return Ok(creases.into_inner());
   }
@@ -581,14 +581,22 @@ fn refine_height(
     Some(_) => &["pos", "normal", "dist"],
     None => &["pos", "normal"],
   };
-  let guards = guards
+  let guards = guard_cb
     .as_ref()
     .map(|g| VertexCb::new(ctx, "displace", g, fixed, out))
     .transpose()?;
+  // Guard arrays by position and normal, evaluated ahead a batch at a time (no `dist`). Only
+  // `prefetch` fills it, so nothing here is ever a value the scalar call wouldn't give.
+  let ahead: RefCell<FxHashMap<([u32; 3], [u32; 3]), Guards>> = RefCell::default();
   // The callback's guards at a point (a vector-valued one counts per component), at most
   // `FEATURE` of them. `None` (the closure erroring off the surface it was written for) just
   // skips that edge.
   let eval = |p: Vec3, n: Vec3, d: Option<f32>| -> Option<Guards> {
+    if d.is_none() {
+      if let Some(g) = ahead.borrow().get(&(bits(p), bits(n))) {
+        return Some(g.clone());
+      }
+    }
     let Some(guards) = &guards else {
       return Some(Guards::new());
     };
@@ -603,6 +611,38 @@ fn refine_height(
     }
     all.truncate(FEATURE);
     Some(all)
+  };
+  // Fills `ahead` at `pts`, which it filters down to the ones it lacks.
+  let ahead_off = Cell::new(dist.is_some());
+  let fill_ahead = |pts: &mut Vec<(Vec3, Vec3)>| {
+    let Some(Callable::Closure(c)) = guard_cb.as_deref() else {
+      return;
+    };
+    // A bag parameter takes vertex data a point between vertices doesn't have.
+    if ahead_off.get() || c.params.len() > 2 {
+      return;
+    }
+    {
+      let (ahead, mut seen) = (ahead.borrow(), FxHashSet::default());
+      pts.retain(|&(p, n)| {
+        let k = (bits(p), bits(n));
+        !ahead.contains_key(&k) && seen.insert(k)
+      });
+    }
+    if pts.len() < MIN_TEXELS {
+      return;
+    }
+    let (ps, ns): (Vec<Vec3>, Vec<Vec3>) = pts.iter().copied().unzip();
+    let cb = guard_cb.as_ref().unwrap();
+    let Some(planes) = floats_at(ctx, cb, Floats::Flatten, &[3, 3], &[&ps, &ns]) else {
+      ahead_off.set(true);
+      return;
+    };
+    let mut ahead = ahead.borrow_mut();
+    for (j, &(p, n)) in pts.iter().enumerate() {
+      let g = planes.iter().take(FEATURE).map(|pl| pl[j]).collect();
+      ahead.insert((bits(p), bits(n)), g);
+    }
   };
   let at_vertex: RefCell<FxHashMap<VertexKey, Option<Guards>>> = RefCell::default();
   // Vertices by position, current while creases are being placed.
@@ -634,53 +674,117 @@ fn refine_height(
       .is_none_or(|r| faces.iter().any(|f| r.contains(f)))
   };
 
-  // The heights a sweep over every edge by its ends (sweep 0 below) will want for its slope
-  // tests, by edge ends, normal and position along it: evaluated ahead in one vectorized pass,
-  // as the mesh stands. Whatever the sweep has changed by the time it gets there misses and is
-  // evaluated as usual.
   const SPAN: f32 = 0.05;
+  // Slope-test heights by edge ends, normal and position along the edge.
   let bent: RefCell<FxHashMap<([u32; 3], [u32; 3], [u32; 3], u32), [f32; 3]>> = RefCell::default();
-  let foresee = |out: &LinkedMesh<()>, region: &Option<&mut FxHashSet<FaceKey>>| {
-    let mut bent = bent.borrow_mut();
-    bent.clear();
-    if !vectorized || dist.is_some() {
+
+  // What `try_edge` will ask on `edges` as the mesh stands, evaluated ahead in batches: the guards
+  // at their ends, the slope tests at each straddling guard's secant root, and every bisection
+  // `root_of` would run, in lockstep so each step is one batch. A later edit to the mesh just
+  // leaves the caches unread. With `every_edge` (a sweep, which reads the guards at every edge's
+  // ends anyway) a guard `fill_ahead` couldn't batch is read as `try_edge` reads it.
+  let prefetch = |out: &LinkedMesh<()>,
+                  region: &Option<&mut FxHashSet<FaceKey>>,
+                  edges: &[EdgeKey],
+                  every_edge: bool| {
+    if dist.is_some() {
       return;
     }
-    let (mut keys, mut pts) = (Vec::new(), Vec::new());
-    for (ek, e) in out
-      .edges
-      .iter()
+    let ends: Vec<_> = (edges.iter())
+      .filter_map(|&ek| out.edges.get(ek).map(|e| (ek, e)))
       .filter(|(_, e)| in_region(region, &e.faces))
-    {
-      let [mut a, mut b] = e.vertices;
-      if bits(out.vertices[a].position) > bits(out.vertices[b].position) {
-        std::mem::swap(&mut a, &mut b);
+      .map(|(ek, e)| {
+        let [mut a, mut b] = e.vertices;
+        if bits(out.vertices[a].position) > bits(out.vertices[b].position) {
+          std::mem::swap(&mut a, &mut b);
+        }
+        let n = match reads_normal {
+          true => unit(edge_dir(out, &[ek])),
+          false => Vec3::zeros(),
+        };
+        (a, b, n)
+      })
+      .collect();
+    let mut pts: Vec<_> = (ends.iter())
+      .flat_map(|&(a, b, _)| [a, b])
+      .map(|k| (out.vertices[k].position, normal_at(out, k)))
+      .collect();
+    fill_ahead(&mut pts);
+    let guards_of = |k: VertexKey| match every_edge {
+      true => guards_at(out, k),
+      false => {
+        let key = (bits(out.vertices[k].position), bits(normal_at(out, k)));
+        ahead.borrow().get(&key).cloned()
       }
-      let (pa, pb) = (out.vertices[a].position, out.vertices[b].position);
-      let (Some(ga), Some(gb)) = (guards_at(out, a), guards_at(out, b)) else {
+    };
+    struct Root {
+      pa: Vec3,
+      pb: Vec3,
+      n: Vec3,
+      i: usize,
+      lo: f32,
+      g_lo: f32,
+      hi: f32,
+    }
+    let mut roots = Vec::new();
+    let (mut keys, mut slopes) = (Vec::new(), Vec::new());
+    for &(a, b, n) in &ends {
+      let (Some(ga), Some(gb)) = (guards_of(a), guards_of(b)) else {
         continue;
       };
-      let n = match reads_normal {
-        true => unit(edge_dir(out, &[ek])),
-        false => Vec3::zeros(),
-      };
-      for (&g0, &g1) in ga
-        .iter()
-        .zip(&gb)
-        .filter(|(g0, g1)| clear_straddle(**g0, **g1))
-      {
+      let (pa, pb) = (out.vertices[a].position, out.vertices[b].position);
+      for (i, (&g0, &g1)) in ga.iter().zip(&gb).enumerate() {
+        if !clear_straddle(g0, g1) {
+          continue;
+        }
         let t = 0. + g0 / (g0 - g1) * (1. - 0.);
         let span = SPAN.min(t).min(1. - t);
         keys.push((bits(pa), bits(pb), bits(n), t.to_bits()));
-        pts.extend([t + span, t - span, t].map(|t| (pa.lerp(&pb, t), n)));
+        slopes.extend([t + span, t - span, t].map(|t| (pa.lerp(&pb, t), n)));
+        let (lo, g_lo, hi) = (0., g0, 1.);
+        roots.push(Root {
+          pa,
+          pb,
+          n,
+          i,
+          lo,
+          g_lo,
+          hi,
+        });
       }
     }
-    if pts.len() < MIN_TEXELS {
+    // A point the sweep would never have reached may be one the callback fails at.
+    if vectorized && slopes.len() >= MIN_TEXELS {
+      if let Some(Ok(hs)) = height.at_all(ctx, &slopes, None) {
+        bent
+          .borrow_mut()
+          .extend(keys.into_iter().zip(hs.as_chunks().0.iter().copied()));
+      }
+    }
+    if ahead_off.get() || guard_cb.is_none() {
       return;
     }
-    // A point the sweep would never have reached may be one the callback fails at.
-    if let Some(Ok(hs)) = height.at_all(ctx, &pts, None) {
-      bent.extend(keys.into_iter().zip(hs.as_chunks().0.iter().copied()));
+    // As `root_of` steps.
+    let at = |r: &Root| (r.pa.lerp(&r.pb, (r.lo + r.hi) * 0.5), r.n);
+    for _ in 0..16 {
+      fill_ahead(&mut roots.iter().map(at).collect());
+      let ahead = ahead.borrow();
+      roots.retain_mut(|r| {
+        let (p, n) = at(r);
+        let Some(&g) = ahead.get(&(bits(p), bits(n))).and_then(|g| g.get(r.i)) else {
+          return false;
+        };
+        let mid = (r.lo + r.hi) * 0.5;
+        if r.g_lo * g <= 0. {
+          r.hi = mid;
+        } else {
+          (r.lo, r.g_lo) = (mid, g);
+        }
+        true
+      });
+      if roots.is_empty() {
+        break;
+      }
     }
   };
 
@@ -1395,6 +1499,10 @@ fn refine_height(
             try_edge(out, vals, region, ek, 2, None)
           }
           Offer::Edge(_) => Ok(Crease::None),
+          Offer::Ahead(edges) => {
+            prefetch(out, region, &edges, false);
+            Ok(Crease::None)
+          }
           // The midpoint of an edge that ran along a crease belongs on the crease: on its chord
           // it would stand just off a curved one.
           Offer::Bisected(vm, ends, apexes) => {
@@ -1435,7 +1543,7 @@ fn refine_height(
     }
     drop(by_pos);
     if sweep == 0 {
-      foresee(out, &region);
+      prefetch(out, &region, &out.edges.keys().collect::<Vec<_>>(), true);
     }
     let mut edges: Vec<_> = out.edges.versioned_keys().collect();
     while !edges.is_empty() {

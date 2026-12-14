@@ -1104,6 +1104,40 @@ w = m -> |p| p * v3(1, 2, 1)
   }
 }
 
+type MeshDigest = (usize, Vec<([u32; 3], Option<[u32; 3]>)>);
+
+/// How many callback bodies vectorized, and each named mesh's face count and sorted vertex
+/// positions + shading normals as bits; `Err` if the program failed.
+fn mesh_digest(
+  src: &str,
+  names: &[&str],
+  no_vectorize: bool,
+) -> Result<(usize, Vec<MeshDigest>), String> {
+  let ctx = crate::EvalCtx::default();
+  ctx.tex_vectorize.no_vectorize.set(no_vectorize);
+  crate::parse_and_eval_program_with_ctx(src.to_string(), &ctx, false)
+    .map_err(|e| e.to_string())?;
+  let vectorized = (ctx.tex_vectorize.reports.borrow().values())
+    .filter(|r| r.vectorized)
+    .count();
+  let meshes = names.iter().map(|name| {
+    let mesh = ctx.get_global(name).unwrap();
+    let mesh = &mesh.as_mesh().unwrap().mesh;
+    let bits = |v: mesh::linked_mesh::Vec3| -> [u32; 3] { v.map(f32::to_bits).into() };
+    let mut verts: Vec<_> = (mesh.vertices.iter())
+      .map(|(k, v)| {
+        (
+          bits(v.position),
+          mesh.shading_normals.get(k).map(|&n| bits(n)),
+        )
+      })
+      .collect();
+    verts.sort();
+    (mesh.faces.len(), verts)
+  });
+  Ok((vectorized, meshes.collect()))
+}
+
 #[test]
 fn mesh_callbacks_ignore_vectorization() {
   let src = r#"
@@ -1125,37 +1159,13 @@ shell = icosphere(radius=1, resolution=3) | extrude_along_normals(|p| 0.1 + 0.05
     "roof", "ring", "nrm", "lumpy", "domed", "stamped", "cut", "halved", "bent", "tinted",
     "raised", "shell",
   ];
-  let digest = |no_vectorize: bool| {
-    let ctx = crate::EvalCtx::default();
-    ctx.tex_vectorize.no_vectorize.set(no_vectorize);
-    crate::parse_and_eval_program_with_ctx(src.to_string(), &ctx, false).unwrap();
-    let vectorized = ctx
-      .tex_vectorize
-      .reports
-      .borrow()
-      .values()
-      .filter(|r| r.vectorized)
-      .count();
-    let meshes = names.map(|name| {
-      let mesh = ctx.get_global(name).unwrap();
-      let mesh = &mesh.as_mesh().unwrap().mesh;
-      let bits = |v: mesh::linked_mesh::Vec3| -> [u32; 3] { v.map(f32::to_bits).into() };
-      let mut verts: Vec<_> = (mesh.vertices.iter())
-        .map(|(k, v)| {
-          (
-            bits(v.position),
-            mesh.shading_normals.get(k).map(|&n| bits(n)),
-          )
-        })
-        .collect();
-      verts.sort();
-      (mesh.faces.len(), verts)
-    });
-    (vectorized, meshes)
-  };
-  let (scalar, vectorized) = (digest(true), digest(false));
-  // Every callback body above, `lumpy`'s shading normals and the unrefined ones included.
-  assert_eq!((scalar.0, vectorized.0), (0, 14));
+  let (scalar, vectorized) = (
+    mesh_digest(src, &names, true).unwrap(),
+    mesh_digest(src, &names, false).unwrap(),
+  );
+  // Every callback body above, `lumpy`'s shading normals and the unrefined ones included, plus
+  // `ring`'s crease guards (the other guard batches are too small to vectorize).
+  assert_eq!((scalar.0, vectorized.0), (0, 15));
   assert!(scalar.1 == vectorized.1);
 }
 
@@ -1270,5 +1280,77 @@ fn displace_warns_about_a_jump_it_cannot_cut() {
       .iter()
       .any(|p| p.contains("warning@") && p.contains("left as a ramp")),
     "{prints:?}"
+  );
+}
+
+/// Random crease-heavy fields through the builtins that evaluate their callbacks (and the guards
+/// derived from them) ahead in batches: the meshes must be bit-identical with vectorization off.
+#[test]
+fn crease_caches_fuzz() {
+  use rand::RngExt;
+  let n_seeds: u64 = std::env::var("GEOSCRIPT_MESH_FUZZ_SEEDS")
+    .ok()
+    .and_then(|s| s.parse().ok())
+    .unwrap_or(12);
+  let mut skipped = 0;
+  for seed in 0..n_seeds {
+    let mut rng = rand_pcg::Pcg32::new(0xc7ea5e ^ seed, 0xf1e1d ^ (seed << 11));
+    let mut num = |lo: f32, hi: f32| format!("{:?}", lo + rng.random::<f32>() * (hi - lo));
+    let mut field = |x: &str, z: &str| {
+      let terms: Vec<String> = (0..2 + seed as usize % 2)
+        .map(|t| match (seed as usize * 7 + t * 3) % 10 {
+          0 => format!("abs({x} - {})", num(-0.5, 0.5)),
+          1 => format!("min({x} * {}, {z})", num(0.5, 2.)),
+          2 => format!("max({x}, {z} * {})", num(0.5, 2.)),
+          3 => format!("floor({x} * {}) * 0.1", num(1., 4.)),
+          4 => format!("fract({z} * {}) * 0.2", num(1., 3.)),
+          5 => format!("sin({x} * {}) * 0.2", num(2., 6.)),
+          6 => format!("((len(v2({x}, {z})) - {}) | max(0.))", num(0.3, 0.9)),
+          7 => format!("(if {x} > {} {{ 0.15 }} else {{ 0. }})", num(-0.4, 0.4)),
+          8 => format!("smoothstep({}, 0.6, {z}) * 0.3", num(-0.6, 0.2)),
+          _ => format!("(({x} * {}) | min({z}))", num(0.5, 2.)),
+        })
+        .collect();
+      format!("({}) * 0.3", terms.join(" + "))
+    };
+    let src = match seed % 4 {
+      0 => format!(
+        "m = grid(3, 3) | displace(|p| {}, refine=0.01, min_edge=0.03)",
+        field("p.x", "p.z")
+      ),
+      1 => format!(
+        "m = icosphere(radius=1, resolution=2) | displace(|p, n| {} * n.y, refine=0.01, \
+         min_edge=0.04)",
+        field("p.x", "p.z")
+      ),
+      2 => format!(
+        "m = box(3, 1, 3) | emboss(|p| {} - 0.05, |p, n, d| {} - d * 0.2, refine=0.02, \
+         min_edge=0.04)",
+        field("p.x", "p.z"),
+        field("p.z", "p.x")
+      ),
+      _ => format!(
+        "m = embed_path(path=[v2(-1, -1), v2(1, -1), v2(1, 1), v2(-1, 1)], embed=|uv| v3(uv.x, \
+         {}, uv.y), thickness=|p, uv| 0.2 + {} * 0.3, tolerance=0.02)",
+        field("uv.x", "uv.y"),
+        field("uv.y", "uv.x")
+      ),
+    };
+    match (
+      mesh_digest(&src, &["m"], true),
+      mesh_digest(&src, &["m"], false),
+    ) {
+      (Ok(a), Ok(b)) => assert!(a.1 == b.1, "seed {seed}: meshes differ\n{src}"),
+      (Err(_), Err(_)) => skipped += 1,
+      (a, b) => panic!(
+        "seed {seed}: one path failed: {:?} / {:?}\n{src}",
+        a.err(),
+        b.err()
+      ),
+    }
+  }
+  assert!(
+    skipped * 4 < n_seeds.max(4),
+    "{skipped}/{n_seeds} programs failed on both paths"
   );
 }

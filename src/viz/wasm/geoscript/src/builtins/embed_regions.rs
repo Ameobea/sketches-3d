@@ -15,9 +15,10 @@ use crate::{
   guards::{extract_guard_sites, has_opaque_calls, specialise, GuardSite, Pin, SiteKind},
   mesh_ops::{
     rail_sweep::point_in_polygon2d,
-    tessellate_polygon::{estimate_embed_frame, EmbedFrame},
+    tessellate_polygon::{estimate_embed_frame, prime, EmbedFrame, Prime},
     tessellate_regions::{tessellate_regions_two_caps, Creases, Join, RegionSolid, Surf},
   },
+  tex_vectorize::{floats_at, Floats, MIN_TEXELS},
   Callable, ErrorStack, EvalCtx, Value, Vec2, EMPTY_KWARGS,
 };
 
@@ -162,17 +163,23 @@ fn jumps(c: &Contour, g: Field, t: Field, tol_dom: f32, min_delta: f32, tol: f32
 /// may be seeing another kink that crosses `c` there.
 fn kinks(c: &Contour, normal: &dyn Fn(Vec2) -> Option<Vec3>, t: Field, off: f32, tol: f32) -> bool {
   let n = c.pts.len() - 1;
-  let torn = |j: &usize| {
-    let s = (*j as f32 + 0.5) / JUMP_SAMPLES as f32 * n as f32;
+  let sample = |j: usize| {
+    let s = (j as f32 + 0.5) / JUMP_SAMPLES as f32 * n as f32;
     let (a, b) = (c.pts[s as usize], c.pts[s as usize + 1]);
     let (d, m) = (b - a, a + (b - a) * s.fract());
-    let nrm = Vec2::new(-d.y, d.x) * (off / d.norm().max(1e-30));
+    (m, Vec2::new(-d.y, d.x) * (off / d.norm().max(1e-30)))
+  };
+  prime(Prime::Frames, || {
+    let pts = (0..JUMP_SAMPLES).map(sample);
+    pts.flat_map(|(m, nrm)| [m, m + nrm, m - nrm]).collect()
+  });
+  let torn = |&(m, nrm): &(Vec2, Vec2)| {
     matches!(
       (normal(m + nrm), normal(m - nrm), t(m)),
       (Some(u), Some(v), Some(t)) if t.abs() * (u - v).norm() > tol
     )
   };
-  (0..JUMP_SAMPLES).filter(torn).nth(1).is_some()
+  (0..JUMP_SAMPLES).map(sample).filter(torn).nth(1).is_some()
 }
 
 /// Puts the points where `c` (a zero set of guard `k`) crosses another guard's zero set, polished
@@ -694,6 +701,61 @@ pub(crate) fn try_region_split(
     cache.borrow_mut().insert(key, v.clone());
     v
   };
+  // `cached`'s values at all of `uvs` from one vectorized pass per source, where they vectorize.
+  let unvectorized = std::cell::Cell::new(false);
+  let fill = |cache: &Cache, uvs: &[Vec2], raw: bool| -> Option<()> {
+    if unvectorized.get() {
+      return None;
+    }
+    let bits = |uv: &Vec2| [uv.x.to_bits(), uv.y.to_bits()];
+    let todo: Vec<Vec2> = {
+      let (cache, mut seen) = (cache.borrow(), FxHashSet::default());
+      let fresh = uvs
+        .iter()
+        .filter(|uv| !cache.contains_key(&bits(uv)) && seen.insert(bits(uv)));
+      fresh.copied().collect()
+    };
+    if todo.len() < MIN_TEXELS {
+      return None;
+    }
+    let uv3: Vec<Vec3> = todo.iter().map(|p| Vec3::new(p.x, p.y, 0.)).collect();
+    let mut pos: Option<Vec<Vec3>> = None;
+    let mut out: Vec<Vec<f32>> = vec![Vec::with_capacity(sites.len()); todo.len()];
+    for src in &srcs {
+      let cb = match (raw, &src.raw) {
+        (false, _) => &src.guards,
+        (true, Some(cb)) => cb,
+        (true, None) => {
+          out
+            .iter_mut()
+            .for_each(|o| o.extend(std::iter::repeat_n(0., src.n)));
+          continue;
+        }
+      };
+      let planes = if src.embed {
+        floats_at(ctx, cb, Floats::Scalars, &[2], &[&uv3])
+      } else {
+        if pos.is_none() {
+          prime(Prime::Surface, || todo.clone());
+          pos = todo.iter().map(|&uv| embed(uv).ok()).collect();
+        }
+        let pos = pos.as_deref()?;
+        floats_at(ctx, cb, Floats::Scalars, &[3, 2], &[pos, &uv3])
+      };
+      let Some(planes) = planes.filter(|p| p.len() == src.n) else {
+        unvectorized.set(true);
+        return None;
+      };
+      for (j, o) in out.iter_mut().enumerate() {
+        o.extend(planes.iter().map(|p| p[j]));
+      }
+    }
+    let mut cache = cache.borrow_mut();
+    for (uv, o) in todo.iter().zip(out) {
+      cache.insert(bits(uv), Some(Rc::new(o)));
+    }
+    Some(())
+  };
   let (gcache, rcache) = (Cache::default(), Cache::default());
   let gvals = |uv: Vec2| cached(&gcache, uv, false);
   let any_raw = srcs.iter().any(|s| s.raw.is_some());
@@ -787,7 +849,14 @@ pub(crate) fn try_region_split(
   };
   for &k in &can_jump {
     let f = |p: Vec2| field(k, p);
-    for c in trace_contours(&f, &bounds, tol_dom, TRACE_BUDGET)
+    let prime_k = |uvs: &[Vec2]| {
+      match sites[k].kind.is_step() {
+        true => fill(&rcache, uvs, true),
+        false => fill(&gcache, uvs, false),
+      };
+      !unvectorized.get()
+    };
+    for c in trace_contours(&f, Some(&prime_k), &bounds, tol_dom, TRACE_BUDGET)
       .map_err(|_| "tracing a guard failed or ran out of budget")?
     {
       // A torn surface is always a border: each side gets its own top sheet.

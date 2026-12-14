@@ -53,21 +53,57 @@ thread_local! {
 }
 
 static HELPER_PANIC: Mutex<String> = Mutex::new(String::new());
+/// What `HELPER_PANIC` holds for each region, reserved up front: a helper out of memory can't
+/// allocate the room to say so.
+const HELPER_PANIC_ROOM: usize = 2048;
+
+/// Writes into a `String`'s spare capacity and drops what doesn't fit, never allocating.
+struct Bounded<'a>(&'a mut String);
+
+impl std::fmt::Write for Bounded<'_> {
+  fn write_str(&mut self, s: &str) -> std::fmt::Result {
+    let mut end = s.len().min(self.0.capacity() - self.0.len());
+    while !s.is_char_boundary(end) {
+      end -= 1;
+    }
+    self.0.push_str(&s[..end]);
+    Ok(())
+  }
+}
+
+/// Keeps a helper's message for its owner to raise (the first one: helpers waiting on the failed
+/// one's job fail after it), without allocating. Does nothing off a helper.
+pub fn note_message(msg: std::fmt::Arguments) {
+  if IS_HELPER.get() {
+    if let Ok(mut first) = HELPER_PANIC.lock() {
+      if first.is_empty() {
+        let _ = std::fmt::Write::write_fmt(&mut Bounded(&mut first), msg);
+      }
+    }
+  }
+}
 
 /// For the panic hook. A helper has no console to report to, so its message is kept for the
 /// owner to raise; an owner dying inside a region stops it so its helpers leave. Returns whether
 /// this thread is a helper.
 pub fn note_panic(info: &std::panic::PanicHookInfo) -> bool {
   if IS_HELPER.get() {
-    // The first one is the cause; helpers that were waiting on its job panic after it.
-    let mut first = HELPER_PANIC.lock().unwrap();
-    if first.is_empty() {
-      *first = info.to_string();
-    }
+    note_message(format_args!("{info}"));
   } else if let Some(region) = unsafe { REGION.get().as_ref() } {
     region.stop.store(1, SeqCst);
   }
   IS_HELPER.get()
+}
+
+/// The owner's account of a stopped region.
+fn aborted() -> String {
+  let why = HELPER_PANIC.lock().unwrap();
+  match why.is_empty() {
+    true => "a kernel helper trapped without a panic message (its error is logged to the console \
+             as 'kernel helper trapped')"
+      .to_owned(),
+    false => why.clone(),
+  }
 }
 
 struct Job<'a> {
@@ -315,6 +351,11 @@ mod host {
   use js::*;
 
   pub fn root(job: &Job) {
+    {
+      let mut why = HELPER_PANIC.lock().unwrap();
+      why.clear();
+      why.reserve(HELPER_PANIC_ROOM);
+    }
     let region = Region::new();
     let posted = Cell::new(false);
     region.run_root(job, || {
@@ -324,10 +365,7 @@ mod host {
       ))
     });
     if posted.get() && geoscript_par_end() {
-      panic!(
-        "kernel helper: {}",
-        std::mem::take(&mut *HELPER_PANIC.lock().unwrap())
-      );
+      panic!("kernel helper: {}", aborted());
     }
     if region.stopped() {
       panic!("parallel region aborted");
@@ -557,8 +595,7 @@ pub fn par_for(n: usize, grain: usize, body: impl Fn(Range<usize>) + Sync) {
     None => host::root(&job),
     Some(region) => {
       if !region.run(&job, || host::published(region)) {
-        let why = HELPER_PANIC.lock().unwrap().clone();
-        panic!("parallel region aborted: {why}");
+        panic!("parallel region aborted: {}", aborted());
       }
     }
   }

@@ -16,8 +16,9 @@ use mesh::{
 use super::displace;
 use super::tessellate_polygon::{
   cap_border, conform_ring_pair, densify_segment_under_embed, domain_scales, flatten_paths,
-  refine_cap, segment_guard_roots, uv_bits, walk_boundary_ring, CreaseUvs, EmbedFrame, GuardEval,
-  RefineEnv, RefineStats, SurfPt, SurfSel, RING_SNAP_T,
+  flattening_probes, guard_scan_points, prime, refine_cap, segment_guard_roots, uv_bits,
+  walk_boundary_ring, CreaseUvs, EmbedFrame, GuardEval, Prime, RefineEnv, RefineStats, SurfPt,
+  SurfSel, RING_SNAP_T,
 };
 use crate::{ErrorStack, Vec2};
 
@@ -294,6 +295,18 @@ pub fn tessellate_regions_two_caps(
     }
   }
   let mut edge_crease = CreaseUvs::default();
+  prime(Prime::Guards, || {
+    let scan = |e: &Edge| guard_scan_points(pts[e.a], pts[e.b]);
+    edges.iter().flat_map(scan).collect()
+  });
+  prime(Prime::Surface, || {
+    let probes = |e: &Edge| {
+      flattening_probes(pts[e.a], pts[e.b])
+        .into_iter()
+        .chain([pts[e.b]])
+    };
+    edges.iter().flat_map(probes).collect()
+  });
   for e in &mut edges {
     if e.regions.len() > 2 || (e.regions.len() == 2 && e.regions[0] == e.regions[1]) {
       return Ok(None);

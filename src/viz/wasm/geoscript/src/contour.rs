@@ -50,6 +50,43 @@ struct Scan<'a> {
   budget: usize,
 }
 
+fn sides(x: i32, y: i32, s: i32) -> [Lat; 4] {
+  let h = s / 2;
+  [(x + h, y), (x + s, y + h), (x + h, y + s), (x, y + h)]
+}
+
+/// Whether a cell of size `s` with corner values `g` and centre `gc` subdivides: only when a
+/// crossing could hide in it.  `None` when that hinges on its side midpoints (see [`bent`]).
+fn divides(unit: f32, s: i32, g: [f32; 4], gc: f32) -> Option<bool> {
+  if s <= 2 {
+    return Some(false);
+  }
+  let r = s as f32 * unit * FRAC_1_SQRT_2;
+  let slope = g.iter().map(|v| (v - gc).abs()).fold(0., f32::max) / r;
+  let pos = g.map(|v| v >= 0.);
+  let ambiguous = pos[0] == pos[2] && pos[1] == pos[3] && pos[0] != pos[1];
+  let curved = (gc - g.iter().sum::<f32>() * 0.25).abs() > 0.05 * slope * r;
+  let near = gc.abs() <= 1.5 * slope * r;
+  match (near, curved || ambiguous) {
+    (false, _) => Some(false),
+    (true, true) => Some(true),
+    (true, false) => None,
+  }
+}
+
+/// Where two branches of the zero set cross, the corners and centre can look like a single
+/// straight crossing; the field along the sides (`m`, in [`sides`] order) gives the kink or the
+/// second crossing away.
+fn bent(unit: f32, s: i32, g: [f32; 4], gc: f32, m: [f32; 4]) -> bool {
+  let r = s as f32 * unit * FRAC_1_SQRT_2;
+  let slope = g.iter().map(|v| (v - gc).abs()).fold(0., f32::max) / r;
+  (0..4).any(|i| {
+    let (a, b) = (g[i], g[(i + 1) % 4]);
+    (m[i] - 0.5 * (a + b)).abs() > 0.05 * slope * r
+      || ((a >= 0.) == (b >= 0.) && (m[i] >= 0.) != (a >= 0.))
+  })
+}
+
 impl Scan<'_> {
   fn at(&self, p: Lat) -> Vec2 {
     self.origin + Vec2::new(p.0 as f32, p.1 as f32) * self.unit
@@ -86,32 +123,92 @@ impl Scan<'_> {
       self.val((x, y + s))?,
     ];
     let gc = self.val((x + h, y + h))?;
-    if s > 2 {
-      let r = s as f32 * self.unit * FRAC_1_SQRT_2;
-      let slope = g.iter().map(|v| (v - gc).abs()).fold(0., f32::max) / r;
-      let pos = g.map(|v| v >= 0.);
-      let ambiguous = pos[0] == pos[2] && pos[1] == pos[3] && pos[0] != pos[1];
-      let curved = (gc - g.iter().sum::<f32>() * 0.25).abs() > 0.05 * slope * r;
-      let near = gc.abs() <= 1.5 * slope * r;
-      // Where two branches of the zero set cross, the corners and centre can look like a single
-      // straight crossing; the field along the sides gives the kink or the second crossing away.
-      let mut bent = false;
-      if near && !(curved || ambiguous) {
-        for (i, (dx, dy)) in [(h, 0), (s, h), (h, s), (0, h)].into_iter().enumerate() {
-          let (a, b, m) = (g[i], g[(i + 1) % 4], self.val((x + dx, y + dy))?);
-          bent |= (m - 0.5 * (a + b)).abs() > 0.05 * slope * r
-            || ((a >= 0.) == (b >= 0.) && (m >= 0.) != (a >= 0.));
+    let divides = match divides(self.unit, s, g, gc) {
+      Some(d) => d,
+      None => {
+        let mut m = [0.; 4];
+        for (i, p) in sides(x, y, s).into_iter().enumerate() {
+          m[i] = self.val(p)?;
         }
+        bent(self.unit, s, g, gc, m)
       }
-      if near && (curved || ambiguous || bent) {
-        for (dx, dy) in [(0, 0), (h, 0), (0, h), (h, h)] {
-          self.build(x + dx, y + dy, h, leaves)?;
-        }
-        return Ok(());
+    };
+    if divides {
+      for (dx, dy) in [(0, 0), (h, 0), (0, h), (h, h)] {
+        self.build(x + dx, y + dy, h, leaves)?;
       }
+      return Ok(());
     }
     leaves.push((x, y, s));
     Ok(())
+  }
+
+  /// Shows `prime` every point `build` will evaluate from `roots`, a quadtree level at a time, so
+  /// it can evaluate them in batches; `prime` returning false ends the pass.  Reads `f` without
+  /// touching `vals` or the budget, and stops at the first failure, which `build` then meets for
+  /// itself.
+  fn prefetch(&self, prime: &dyn Fn(&[Vec2]) -> bool, roots: Vec<(i32, i32, i32)>) {
+    let mut seen: FxHashMap<Lat, f32> = FxHashMap::default();
+    let fill = |pts: &mut dyn Iterator<Item = Lat>, seen: &mut FxHashMap<Lat, f32>| {
+      let mut fresh: Vec<Lat> = pts.filter(|p| !seen.contains_key(p)).collect();
+      fresh.sort_unstable();
+      fresh.dedup();
+      if seen.len() + fresh.len() > self.budget {
+        return false;
+      }
+      prime(&fresh.iter().map(|&p| self.at(p)).collect::<Vec<_>>())
+        && fresh.into_iter().all(|p| {
+          let v = (self.f)(self.at(p)).filter(|v| v.is_finite());
+          v.map(|v| seen.insert(p, v)).is_some()
+        })
+    };
+    let mut cells = roots;
+    while !cells.is_empty() {
+      let corners = cells.iter().flat_map(|&(x, y, s)| {
+        let h = s / 2;
+        [
+          (x, y),
+          (x + s, y),
+          (x + s, y + s),
+          (x, y + s),
+          (x + h, y + h),
+        ]
+      });
+      if !fill(&mut corners.into_iter(), &mut seen) {
+        return;
+      }
+      let at = |seen: &FxHashMap<Lat, f32>, (x, y, s): (i32, i32, i32)| {
+        let h = s / 2;
+        let g = [(x, y), (x + s, y), (x + s, y + s), (x, y + s)].map(|p| seen[&p]);
+        (g, seen[&(x + h, y + h)])
+      };
+      let shapes: Vec<_> = cells
+        .iter()
+        .map(|&c| {
+          let (g, gc) = at(&seen, c);
+          divides(self.unit, c.2, g, gc)
+        })
+        .collect();
+      let need = cells.iter().zip(&shapes).filter(|(_, d)| d.is_none());
+      if !fill(
+        &mut need.flat_map(|(&(x, y, s), _)| sides(x, y, s)),
+        &mut seen,
+      ) {
+        return;
+      }
+      cells = (cells.iter().zip(shapes))
+        .filter(|&(&(x, y, s), d)| {
+          d.unwrap_or_else(|| {
+            let (g, gc) = at(&seen, (x, y, s));
+            bent(self.unit, s, g, gc, sides(x, y, s).map(|p| seen[&p]))
+          })
+        })
+        .flat_map(|(&(x, y, s), _)| {
+          let h = s / 2;
+          [(0, 0), (h, 0), (0, h), (h, h)].map(|(dx, dy)| (x + dx, y + dy, h))
+        })
+        .collect();
+    }
   }
 
   /// Boundary cycle (CCW) of a leaf: its corners plus every smaller neighbour's corner on its
@@ -378,8 +475,10 @@ fn clip(f: Field, mut chain: Vec<Vec2>, closed: bool, bounds: &[Vec<Vec2>]) -> V
 
 /// Traces `f == 0` inside `bounds` (even-odd loops).  `tol` is the max domain distance between
 /// the returned polylines and the true curve; `budget` caps field evaluations.
+/// With `prime`, the scan first shows it each quadtree level's points (see [`Scan::prefetch`]).
 pub(crate) fn trace_contours(
   f: Field,
+  prime: Option<&dyn Fn(&[Vec2]) -> bool>,
   bounds: &[Vec<Vec2>],
   tol: f32,
   budget: usize,
@@ -408,6 +507,10 @@ pub(crate) fn trace_contours(
     budget,
   };
   let (nx, ny) = ((ext.x / cell).ceil() as i32, (ext.y / cell).ceil() as i32);
+  if let Some(prime) = prime {
+    let roots = (0..ny).flat_map(|j| (0..nx).map(move |i| (i * s0, j * s0, s0)));
+    scan.prefetch(prime, roots.collect());
+  }
   let mut leaves = Vec::new();
   for j in 0..ny {
     for i in 0..nx {
@@ -544,9 +647,10 @@ pub(crate) fn trace_region(
     let d = (b - a).normalize();
     (a + b) * 0.5 + Vec2::new(-d.y, d.x) * h
   };
-  let (curves, runs): (Vec<Contour>, Vec<Contour>) = (trace_contours(f, bounds, tol, budget)?)
-    .into_iter()
-    .partition(|c| c.closed);
+  let (curves, runs): (Vec<Contour>, Vec<Contour>) =
+    (trace_contours(f, None, bounds, tol, budget)?)
+      .into_iter()
+      .partition(|c| c.closed);
   let mut out = Vec::new();
 
   for mut c in curves {
@@ -781,7 +885,7 @@ fn trace_impl(
   let polylines = match region {
     Some(above) => trace_region(&f, &bounds, tol, 4_000_000, above)
       .map(|loops| loops.into_iter().map(|pts| (pts, true)).collect()),
-    None => trace_contours(&f, &bounds, tol, 4_000_000)
+    None => trace_contours(&f, None, &bounds, tol, 4_000_000)
       .map(|cs| cs.into_iter().map(|c| (c.pts, c.closed)).collect()),
   };
   match polylines {
@@ -811,7 +915,53 @@ mod tests {
   }
 
   fn trace(f: impl Fn(Vec2) -> f32, bounds: &[Vec<Vec2>], tol: f32) -> Vec<Contour> {
-    trace_contours(&|p| Some(f(p)), bounds, tol, 4_000_000).unwrap()
+    trace_contours(&|p| Some(f(p)), None, bounds, tol, 4_000_000).unwrap()
+  }
+
+  #[test]
+  fn prefetch_shows_every_point_build_evaluates() {
+    // Two crossing branches plus a small closed loop: ambiguous, curved and bent cells all occur.
+    let f = |p: Vec2| {
+      (p.x - 0.3 * p.y.sin())
+        * (p.y - 0.2 * (p.x * 3.).cos())
+        * ((p - Vec2::new(1.5, 1.5)).norm() - 0.4)
+    };
+    let bits = |p: Vec2| [p.x.to_bits(), p.y.to_bits()];
+    let shown: RefCell<FxHashSet<[u32; 2]>> = RefCell::default();
+    let prime = |pts: &[Vec2]| {
+      shown.borrow_mut().extend(pts.iter().map(|&p| bits(p)));
+      true
+    };
+    let field = |p: Vec2| Some(f(p));
+    let mut scan = Scan {
+      f: &field,
+      origin: Vec2::new(-2., -2.),
+      unit: 4. / 64. / 32.,
+      vals: FxHashMap::default(),
+      budget: 4_000_000,
+    };
+    let roots: Vec<_> = (0..64)
+      .flat_map(|j| (0..64).map(move |i| (i * 32, j * 32, 32)))
+      .collect();
+    scan.prefetch(&prime, roots.clone());
+    let mut leaves = Vec::new();
+    for &(x, y, s) in &roots {
+      scan.build(x, y, s, &mut leaves).unwrap();
+    }
+    assert!(leaves.len() > roots.len(), "the field never subdivided");
+    let shown = shown.borrow();
+    assert!(scan.vals.keys().all(|&p| shown.contains(&bits(scan.at(p)))));
+    assert_eq!(shown.len(), scan.vals.len());
+
+    let pts = |cs: &[Contour]| {
+      let c = cs
+        .iter()
+        .map(|c| c.pts.iter().map(|&p| bits(p)).collect::<Vec<_>>());
+      c.collect::<Vec<_>>()
+    };
+    let none = |_: &[Vec2]| false;
+    let with = trace_contours(&field, Some(&none), &sq(-2., 2.), 1e-3, 4_000_000).unwrap();
+    assert_eq!(pts(&with), pts(&trace(f, &sq(-2., 2.), 1e-3)));
   }
 
   /// Every vertex on the curve, every chord within `tol` of it (probed at chord quarter points by

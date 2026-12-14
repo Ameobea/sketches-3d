@@ -898,6 +898,9 @@ pub struct ResolvedBody {
   pub param_slots: Vec<u16>,
   /// Every param is a plain identifier, so positional args bind one slot each.
   pub ident_params: bool,
+  /// What a closure synthesized from a user's closure is, for diagnostics reported at the user's
+  /// closure; `None` for closures the user wrote.
+  pub role: Option<&'static str>,
 }
 
 pub(crate) fn next_resolved_body_id() -> u64 {

@@ -168,7 +168,9 @@ const scan = () => {
             Atomics.sub(region, REGION_INSIDE, 1);
           }
         } catch (err) {
-          console.error('kernel helper trapped', err);
+          // A wasm trap's stack names the functions it unwound through.
+          const heapMb = Math.round(target.memory.buffer.byteLength / 2 ** 20);
+          console.error('kernel helper trapped', (err as Error)?.stack ?? err, `heap ${heapMb} MB`);
           target.run = undefined;
           Atomics.store(ctl, base + TRAPPED, 1);
           Atomics.store(region, REGION_STOP, 2);

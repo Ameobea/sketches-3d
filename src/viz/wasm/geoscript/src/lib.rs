@@ -3051,7 +3051,7 @@ impl Args<'_> {
 
 /// (every required param is supplied, some param is supplied): a call binding some but not all
 /// required params partially applies.
-fn closure_binding(
+pub(crate) fn closure_binding(
   closure: &Closure,
   n_args: usize,
   kwargs: &FxHashMap<Sym, Value>,
@@ -9432,6 +9432,7 @@ fn test_unbound_capture_errors_at_creation() {
     &Scope::default(),
     Rc::clone(params),
     Rc::clone(body),
+    None,
     None,
   )
   .unwrap_err();

@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use fxhash::FxHashMap;
@@ -588,6 +588,10 @@ pub fn tessellate_2d_paths_embedded(
 
   let mut verts: Vec<Vec3> = Vec::with_capacity(out_vertices_xy.len() / 2);
   let mut domain_uvs: Vec<Vec2> = Vec::with_capacity(out_vertices_xy.len() / 2);
+  prime(Prime::Surface, || {
+    let xys = out_vertices_xy.chunks_exact(2);
+    xys.map(|xy| Vec2::new(xy[0], xy[1])).collect()
+  });
   for xy in out_vertices_xy.chunks_exact(2) {
     let uv = Vec2::new(xy[0], xy[1]);
     verts.push(embed(uv)?);
@@ -608,6 +612,60 @@ pub fn tessellate_2d_paths_embedded(
 }
 
 const DENSIFY_MAX_DEPTH: u32 = 12;
+
+/// What a primed batch of domain points is about to be evaluated for.
+#[derive(Clone, Copy)]
+pub enum Prime {
+  Surface,
+  /// Surface plus the offset frame and thickness, whether or not the thickness varies.
+  Frames,
+  Guards,
+}
+
+type Primer<'a> = *const (dyn Fn(&[Vec2], Prime) + 'a);
+
+thread_local! {
+  static PRIMER: Cell<Option<Primer<'static>>> = const { Cell::new(None) };
+}
+
+pub struct PrimerScope<'a>(Option<Primer<'static>>, std::marker::PhantomData<&'a ()>);
+
+impl Drop for PrimerScope<'_> {
+  fn drop(&mut self) {
+    PRIMER.with(|p| p.set(self.0));
+  }
+}
+
+/// Until the scope drops, `primer` is shown each batch of domain points the refiners are about to
+/// probe, so it can evaluate them together ahead of the one-at-a-time probes.
+pub fn primer_scope<'a>(primer: &'a dyn Fn(&[Vec2], Prime)) -> PrimerScope<'a> {
+  // SAFETY: the scope borrows `primer` and takes the pointer back out when it drops.
+  let primer = unsafe { std::mem::transmute::<Primer<'a>, Primer<'static>>(primer) };
+  PrimerScope(
+    PRIMER.with(|p| p.replace(Some(primer))),
+    std::marker::PhantomData,
+  )
+}
+
+/// `a` and the points the first two flattening levels of segment `[a, b]` probe, which is as deep
+/// as most segments go.
+pub(super) fn flattening_probes(a: Vec2, b: Vec2) -> [Vec2; 4] {
+  let mid = (a + b) * 0.5;
+  [a, mid, (a + mid) * 0.5, (mid + b) * 0.5]
+}
+
+pub(crate) fn prime(what: Prime, uvs: impl FnOnce() -> Vec<Vec2>) {
+  if let Some(primer) = PRIMER.with(|p| p.get()) {
+    // SAFETY: only set while a `PrimerScope` holds the borrow.
+    unsafe { (*primer)(&uvs(), what) }
+  }
+}
+
+/// The points `segment_guard_roots` scans on `a→b` before any bisection.
+pub(super) fn guard_scan_points(a: Vec2, b: Vec2) -> impl Iterator<Item = Vec2> {
+  (0..=GUARD_BOUNDARY_SCAN_SAMPLES)
+    .map(move |i| a + (b - a) * (i as f32 / GUARD_BOUNDARY_SCAN_SAMPLES as f32))
+}
 
 /// A domain point sampled on both surfaces sharing the cap boundary: the top cap φ(uv) and the
 /// offset cap φ(uv) ∓ t·N(uv).  When no offset surface is tracked `off == top`, so every deviation
@@ -1084,6 +1142,22 @@ pub fn tessellate_2d_paths_embedded_refined(
     Ok(pt)
   };
 
+  let segs = || {
+    let segs = paths
+      .iter()
+      .flat_map(|l| (0..l.len()).map(move |k| (l[k], l[(k + 1) % l.len()])));
+    segs.flat_map(|(a, b)| flattening_probes(a, b)).collect()
+  };
+  prime(Prime::Surface, segs);
+  if guards.is_some() {
+    prime(Prime::Guards, segs);
+    prime(Prime::Guards, || {
+      let segs = paths
+        .iter()
+        .flat_map(|l| (0..l.len()).map(move |k| (l[k], l[(k + 1) % l.len()])));
+      segs.flat_map(|(a, b)| guard_scan_points(a, b)).collect()
+    });
+  }
   let dense = paths
     .iter()
     .map(|path| {
@@ -1180,10 +1254,25 @@ pub(super) fn refine_cap(
       .chunks_exact(2)
       .map(|xy| Vec2::new(xy[0], xy[1]))
       .collect();
+    prime(Prime::Surface, || {
+      let tris = indices.chunks_exact(3).flat_map(|tri| {
+        let [a, b, c] = [0, 1, 2].map(|i| verts_2d[tri[i] as usize]);
+        [
+          (a + b) * 0.5,
+          (b + c) * 0.5,
+          (c + a) * 0.5,
+          (a + b + c) / 3.0,
+        ]
+      });
+      verts_2d.iter().copied().chain(tris).collect()
+    });
     let verts_3d: Vec<SurfPt> = verts_2d
       .iter()
       .map(|&p| probe(p))
       .collect::<Result<_, _>>()?;
+    if guards.is_some() {
+      prime(Prime::Guards, || verts_2d.clone());
+    }
 
     // Lazily evaluated + memoized by position bits so values survive re-triangulation (vertex
     // order changes across iterations, positions mostly don't).
@@ -1318,6 +1407,15 @@ pub(super) fn refine_cap(
         .or_insert_with(|| g(uv).map(Rc::new))
         .clone()
     };
+    prime(Prime::Guards, || {
+      let ends = mesh
+        .edges
+        .values()
+        .map(|e| e.vertices.map(|v| domain_uvs[v.ix() as usize]));
+      ends
+        .flat_map(|[pa, pb]| [0., 0.25, 0.5, 0.75, 1.].map(|t| pa + (pb - pa) * t))
+        .collect()
+    });
     for ek in mesh.edges.versioned_keys().collect::<Vec<_>>() {
       // border-adjacent edges can be dropped + recreated by an earlier split's face rebuild
       let Some(ek) = mesh.edges.resolve(ek) else {
@@ -1702,8 +1800,8 @@ pub fn estimate_embed_frame(
 /// of the T2 frame-source ladder (`user frame > autodiff > finite-diff`).
 pub struct AutodiffEmbedFrame {
   embed: Rc<Callable>,
-  du: Rc<Callable>,
-  dv: Rc<Callable>,
+  pub du: Rc<Callable>,
+  pub dv: Rc<Callable>,
 }
 
 impl AutodiffEmbedFrame {
@@ -1727,6 +1825,7 @@ impl AutodiffEmbedFrame {
           Rc::new(params),
           Rc::clone(&closure.body),
           closure.return_type_hint.clone(),
+          None,
         )
         .ok()
       }
@@ -1758,18 +1857,24 @@ impl AutodiffEmbedFrame {
     let pos = Self::eval_vec3(ctx, &self.embed, uv, "embed")?;
     let du = Self::eval_vec3(ctx, &self.du, uv, "d(embed)/du")?;
     let dv = Self::eval_vec3(ctx, &self.dv, uv, "d(embed)/dv")?;
+    Ok(EmbedFrame::from_partials(pos, du, dv))
+  }
+}
+
+impl EmbedFrame {
+  pub fn from_partials(pos: Vec3, du: Vec3, dv: Vec3) -> Self {
     let cross = du.cross(&dv);
     let normal = if cross.norm() > 1e-12 {
       cross.normalize()
     } else {
       Vec3::zeros()
     };
-    Ok(EmbedFrame {
+    EmbedFrame {
       pos,
       du,
       dv,
       normal,
-    })
+    }
   }
 }
 

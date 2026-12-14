@@ -469,7 +469,7 @@ enum Step {
 }
 
 enum PlanOut {
-  Chans(ArrayVec<Src, 4>),
+  Chans(Vec<Src>),
   Uniform(u16),
 }
 
@@ -1565,7 +1565,7 @@ impl<'a> Compiler<'a> {
         let v = self.compile_expr(lhs)?;
         self.lower_swizzle(&v, field, loc)
       }
-      Expr::Call { call, .. } => self.lower_call(call, loc),
+      Expr::Call { call, .. } => self.lower_call(call, loc, None),
       Expr::Block { statements, .. } => self.compile_statements(statements, loc),
       Expr::Conditional {
         cond,
@@ -1795,8 +1795,20 @@ impl<'a> Compiler<'a> {
     }
     // `|` is bit-or unless the rhs is a callable (or path/sdf2d, neither of which is an int).
     if !self.expr_is_uniform(rhs) {
+      if let Expr::Call { call, .. } = rhs {
+        return self.lower_call(call, loc, Some(lhs));
+      }
       let r = self.compile_expr(rhs)?;
       return self.lower_bitop(BinOp::Pipeline, lhs, r, loc);
+    }
+    if let Expr::Call { call, .. } = rhs {
+      let partial = match self.eval_uniform_now(rhs)? {
+        Value::Callable(c) => matches!(&*c, Callable::PartiallyAppliedFn(_)),
+        _ => false,
+      };
+      if partial {
+        return self.lower_call(call, loc, Some(lhs));
+      }
     }
     if self.is_int(&lhs) && !matches!(rhs, Expr::Closure { .. }) {
       let r = self.compile_expr(rhs)?;
@@ -1814,13 +1826,20 @@ impl<'a> Compiler<'a> {
     self.invoke(&cb, vec![lhs], loc)
   }
 
-  fn lower_call(&mut self, call: &FunctionCall, loc: SourceLoc) -> Result<AbsVal, CErr> {
+  /// `piped` is the lhs of `piped | f(..)`, which like `eval_call_pipeline` becomes the last
+  /// argument when `f(..)` alone would be a partial application.
+  fn lower_call(
+    &mut self,
+    call: &FunctionCall,
+    loc: SourceLoc,
+    piped: Option<AbsVal>,
+  ) -> Result<AbsVal, CErr> {
     if let Some((c, args, kwargs)) = self.peek_flat(call, loc) {
       if let Some(name) = seq_dispatch(&c, loc)? {
-        return self.lower_seq_call(name, &args, &kwargs, None, loc);
+        return self.lower_seq_call(name, &args, &kwargs, piped, loc);
       }
     }
-    let mut args = Vec::with_capacity(call.args.len());
+    let mut args = Vec::with_capacity(call.args.len() + 1);
     for a in &call.args {
       args.push(self.compile_expr(a)?);
     }
@@ -1828,7 +1847,57 @@ impl<'a> Compiler<'a> {
     for (k, v) in &call.kwargs {
       kwargs.insert(*k, self.compile_expr(v)?);
     }
+    if let Some(lhs) = piped {
+      if !self.is_partial_call(call, &args, &kwargs) {
+        let r = self.lower_call_with(call, args, kwargs, loc)?;
+        return self.lower_bitop(BinOp::Pipeline, lhs, r, loc);
+      }
+      args.push(lhs);
+    }
+    self.lower_call_with(call, args, kwargs, loc)
+  }
 
+  fn is_partial_call(
+    &self,
+    call: &FunctionCall,
+    args: &[AbsVal],
+    kwargs: &FxHashMap<Sym, AbsVal>,
+  ) -> bool {
+    let kw: FxHashMap<Sym, Value> = kwargs
+      .iter()
+      .map(|(k, v)| (*k, self.typed_value(v)))
+      .collect();
+    match self.peek_callee(call).as_deref() {
+      Some(Callable::Builtin {
+        fn_entry_ix,
+        pre_resolved_signature: None,
+        ..
+      }) => {
+        let vals: Vec<Value> = args.iter().map(|a| self.typed_value(a)).collect();
+        let sigs = fn_sigs().entries[*fn_entry_ix].1.signatures;
+        matches!(
+          get_args(
+            self.ctx,
+            fn_sigs().entries[*fn_entry_ix].0,
+            sigs,
+            &vals,
+            &kw
+          ),
+          Ok(GetArgsOutput::PartiallyApplied)
+        )
+      }
+      Some(Callable::Closure(c)) => crate::closure_binding(c, args.len(), &kw) == (false, true),
+      _ => false,
+    }
+  }
+
+  fn lower_call_with(
+    &mut self,
+    call: &FunctionCall,
+    args: Vec<AbsVal>,
+    kwargs: FxHashMap<Sym, AbsVal>,
+    loc: SourceLoc,
+  ) -> Result<AbsVal, CErr> {
     let (val, src) = match &call.target {
       FunctionCallTarget::Literal(c) => {
         return self.lower_callable_call(c, None, args, kwargs, loc)
@@ -4073,6 +4142,7 @@ impl Renamer<'_> {
               .collect::<Result<_, CErr>>()?,
             param_slots: m.param_slots.clone(),
             ident_params: m.ident_params,
+            role: m.role,
           })),
           None => None,
         },
@@ -5710,13 +5780,24 @@ enum CompileKind<'a> {
   Generator,
   /// Per-vertex callback `|fixed…, {bag}|`: the first `n_fixed` params bind to the leading
   /// inputs, then each bag entry binds its frame slot to an input index; `ix` names the
-  /// 1-channel input holding the vertex index (an int lane).
+  /// 1-channel input holding the vertex index (an int lane). With `floats`, the body instead
+  /// returns an array of numbers, one output plane per element (see [`Floats`]).
   Vertex {
     arities: &'a [u8],
     n_fixed: usize,
     bag: &'a [(u16, u8)],
     ix: Option<u8>,
+    floats: Option<Floats>,
   },
+}
+
+/// How an array body's vector elements become planes, matching how its caller reads them.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Floats {
+  /// Only scalar elements; a vector element bails.
+  Scalars,
+  /// vec2 / vec3 elements give a plane per component; vec4 bails.
+  Flatten,
 }
 
 impl<'a> CompileKind<'a> {
@@ -5738,7 +5819,8 @@ impl<'a> CompileKind<'a> {
         n_fixed,
         bag,
         ix,
-      } => (2u8, arities, n_fixed, bag, ix).hash(&mut h),
+        floats,
+      } => (2u8, arities, n_fixed, bag, ix, floats).hash(&mut h),
     }
     h.finish()
   }
@@ -5879,7 +5961,17 @@ fn compile(
   }
 
   let body_loc = body_loc(closure);
-  let result = compiler.compile_statements(&closure.body.0, body_loc);
+  let floats = match kind {
+    CompileKind::Vertex { floats, .. } => floats,
+    _ => None,
+  };
+  let result = match compiler.compile_statements(&closure.body.0, body_loc) {
+    // A uniform array is read per run like any captured sequence, then broadcast.
+    Ok(u @ AbsVal::U(_)) if floats.is_some() => {
+      compiler.seq_elements(&u, body_loc).map(AbsVal::Seq)
+    }
+    r => r,
+  };
   compiler.pop_frame();
   if !fence.verify_or_restore(ctx) {
     return bail("uniform subtree performed an observable effect", body_loc);
@@ -5887,8 +5979,32 @@ fn compile(
   let result = result?;
 
   let (out, out_int) = match result {
+    _ if floats.is_some() => {
+      let AbsVal::Seq(seq) = result else {
+        return bail("body doesn't evaluate to an array", body_loc);
+      };
+      let max_ar = if floats == Some(Floats::Flatten) {
+        3
+      } else {
+        1
+      };
+      let mut chans = Vec::with_capacity(seq.els.len());
+      for el in seq.els.iter() {
+        // An int element reads as `as_float` would read it: int lanes hold exact values.
+        let ar = match el {
+          AbsVal::V(vv) if !vv.mask => vv.chans.len() as u8,
+          AbsVal::U(uix) => num_arity(compiler.uni_val(*uix)).unwrap_or(0),
+          _ => 0,
+        };
+        if !(1..=max_ar).contains(&ar) {
+          return bail("array element is not a number", body_loc);
+        }
+        chans.extend((0..ar).map(|c| compiler.chan(el, c)));
+      }
+      (PlanOut::Chans(chans), false)
+    }
     AbsVal::V(vv) if vv.mask => return bail("texel body evaluates to a bool", body_loc),
-    AbsVal::V(vv) => (PlanOut::Chans(vv.chans), vv.int.is_some()),
+    AbsVal::V(vv) => (PlanOut::Chans(vv.chans.to_vec()), vv.int.is_some()),
     AbsVal::U(uix) => (PlanOut::Uniform(uix), false),
     AbsVal::Seq(_) => return bail("texel body evaluates to a sequence", body_loc),
   };
@@ -6204,8 +6320,86 @@ pub(crate) fn try_vectorized_vertex(
     n_fixed,
     bag,
     ix,
+    floats: None,
   };
   run_vectorized(ctx, cb, kind, (n, 1), input)
+}
+
+/// `cb` at the points `args` holds one column per param of (param `i` takes `arities[i]`
+/// components of each `Vec3`); `None` unless it vectorizes to an array of floats.  Columns past
+/// `cb`'s own params are dropped, as a scalar call drops extra args.  Under
+/// `GEOSCRIPT_VECTORIZE_VERIFY` every point is checked against a scalar call, panicking on a
+/// difference.
+pub(crate) fn floats_at(
+  ctx: &EvalCtx,
+  cb: &Rc<Callable>,
+  floats: Floats,
+  arities: &[u8],
+  args: &[&[Vec3]],
+) -> Option<Vec<Rc<Plane>>> {
+  let Callable::Closure(closure) = &**cb else {
+    return None;
+  };
+  let k = closure.params.len().min(arities.len());
+  let n = args[0].len();
+  let input = || {
+    let cols = (0..k).flat_map(|i| {
+      (0..arities[i] as usize)
+        .map(move |c| Rc::new(Plane::adopt(args[i].iter().map(|v| v[c]).collect())))
+    });
+    Some(cols.collect())
+  };
+  let planes = try_vectorized_floats(ctx, cb, floats, &arities[..k], n, input)?.ok()?;
+  if ctx.tex_vectorize.verify.get() {
+    for j in 0..n {
+      let vals: Vec<Value> = (0..k)
+        .map(|i| match arities[i] {
+          2 => Value::Vec2(args[i][j].xy()),
+          _ => Value::Vec3(args[i][j]),
+        })
+        .collect();
+      let Ok(Value::Sequence(seq)) = ctx.invoke_callable(cb, &vals, EMPTY_KWARGS) else {
+        continue;
+      };
+      let scalar: Vec<Option<f32>> = (seq.consume(ctx))
+        .flat_map(|v| match (v.ok(), floats) {
+          (Some(Value::Vec2(v)), Floats::Flatten) => v.iter().map(|&x| Some(x)).collect(),
+          (Some(Value::Vec3(v)), Floats::Flatten) => v.iter().map(|&x| Some(x)).collect(),
+          (v, _) => vec![v.and_then(|v| v.as_float())],
+        })
+        .collect();
+      let lanes: Vec<Option<f32>> = planes.iter().map(|p| Some(p[j])).collect();
+      let same = |(a, b): (&Option<f32>, &Option<f32>)| match (a, b) {
+        (Some(a), Some(b)) => a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan(),
+        _ => false,
+      };
+      assert!(
+        scalar.len() == lanes.len() && scalar.iter().zip(&lanes).all(same),
+        "VECTORIZE_VERIFY: vectorized float array at {vals:?} gave {lanes:?}, scalar {scalar:?}"
+      );
+    }
+  }
+  Some(planes)
+}
+
+/// A callback taking positional params only and returning an array of numbers, at `n` points:
+/// a plane per element, or per component as `floats` says. `None` ⇒ invoke per point.
+pub(crate) fn try_vectorized_floats(
+  ctx: &EvalCtx,
+  cb: &Rc<Callable>,
+  floats: Floats,
+  arities: &[u8],
+  n: usize,
+  input: impl FnOnce() -> Option<Vec<Rc<Plane>>>,
+) -> Option<Result<Vec<Rc<Plane>>, ErrorStack>> {
+  let kind = CompileKind::Vertex {
+    arities,
+    n_fixed: arities.len(),
+    bag: &[],
+    ix: None,
+    floats: Some(floats),
+  };
+  Some(run_vectorized(ctx, cb, kind, (n, 1), input)?.map(|(planes, _)| planes))
 }
 
 fn try_vectorized(
@@ -6289,6 +6483,10 @@ fn run_vectorized(
   let loc = ctx.resolve_loc(body_loc(closure));
   let report_with =
     |vectorized: bool, reason: Option<String>, loc: (u32, u32), plan: Option<String>| {
+      let reason = match closure.resolved.role {
+        Some(role) => reason.map(|r| format!("{role}: {r}")),
+        None => reason,
+      };
       state.reports.borrow_mut().insert(
         key.body_id,
         VectorizeReport {
@@ -6851,6 +7049,92 @@ sdf(mask, p * 2.) })
       "{reps:?}"
     );
     vec_ctx
+  }
+
+  #[test]
+  fn float_arrays_vectorize_one_plane_per_element() {
+    let ctx = crate::parse_and_eval_program(
+      "k = 0.25\nf = |p: vec2| [p.x, k, abs(p.x - 0.5), sin(p.y), p.x * p.y, p.y | \
+       min(p.x)]\nints = |p: vec2| [p.x, 1, int(p.y * 5.)]\nconst = |p: vec2| [k, k * 2.]\nnested \
+       = |p: vec2| [p.x, [p.y]]",
+    )
+    .unwrap();
+    let cb = |name| ctx.get_global(name).unwrap().as_callable().unwrap().clone();
+    let pts: Vec<Vec2> = (0..80)
+      .map(|i| Vec2::new(i as f32 * 0.05, 1. - i as f32 * 0.02))
+      .collect();
+    let input = || {
+      let plane = |c: usize| Rc::new(Plane::adopt(pts.iter().map(|p| p[c]).collect()));
+      Some(vec![plane(0), plane(1)])
+    };
+    for (name, n) in [("f", 6), ("ints", 3), ("const", 2)] {
+      let planes = try_vectorized_floats(&ctx, &cb(name), Floats::Scalars, &[2], pts.len(), input)
+        .unwrap()
+        .unwrap();
+      assert_eq!(planes.len(), n, "{name}");
+      for (j, p) in pts.iter().enumerate() {
+        let scalar = ctx
+          .invoke_callable(&cb(name), &[Value::Vec2(*p)], EMPTY_KWARGS)
+          .unwrap();
+        let scalar: Vec<u32> = (scalar.as_sequence().unwrap().consume(&ctx))
+          .map(|v| v.unwrap().as_float().unwrap().to_bits())
+          .collect();
+        let lanes: Vec<u32> = planes.iter().map(|pl| pl[j].to_bits()).collect();
+        assert_eq!(scalar, lanes, "{name} at {p:?}");
+      }
+    }
+    assert!(
+      try_vectorized_floats(&ctx, &cb("nested"), Floats::Scalars, &[2], pts.len(), input).is_none()
+    );
+
+    // Flattened: vec2 / vec3 elements give their components, as `displace` reads its guards.
+    let ctx = crate::parse_and_eval_program(
+      "f = |p: vec2| [p.x, floor(p * 3.), v3(p.y, 1, p.x * 2.)]\nv4 = |p: vec2| [v4(p.x, 0, 0, 1)]",
+    )
+    .unwrap();
+    let cb = |name| ctx.get_global(name).unwrap().as_callable().unwrap().clone();
+    let planes = (try_vectorized_floats(&ctx, &cb("f"), Floats::Flatten, &[2], pts.len(), input))
+      .unwrap()
+      .unwrap();
+    assert_eq!(planes.len(), 6);
+    for (j, p) in pts.iter().enumerate() {
+      let scalar = ctx
+        .invoke_callable(&cb("f"), &[Value::Vec2(*p)], EMPTY_KWARGS)
+        .unwrap();
+      let want: Vec<u32> = (scalar.as_sequence().unwrap().consume(&ctx))
+        .flat_map(|v| match v.unwrap() {
+          Value::Vec2(v) => v.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+          Value::Vec3(v) => v.iter().map(|x| x.to_bits()).collect(),
+          v => vec![v.as_float().unwrap().to_bits()],
+        })
+        .collect();
+      let lanes: Vec<u32> = planes.iter().map(|pl| pl[j].to_bits()).collect();
+      assert_eq!(want, lanes, "at {p:?}");
+    }
+    assert!(
+      try_vectorized_floats(&ctx, &cb("f"), Floats::Scalars, &[2], pts.len(), input).is_none()
+    );
+    assert!(
+      try_vectorized_floats(&ctx, &cb("v4"), Floats::Flatten, &[2], pts.len(), input).is_none()
+    );
+  }
+
+  #[test]
+  fn varying_lhs_pipes_into_partial_calls() {
+    assert_all_vectorized(
+      r#"
+sub_from = |a, b| a - b
+scaled = |k: float, x: float| x * k + 1.
+i = |x: int| x * 2
+[
+  texture(24, 20, |uv| abs(uv.x - 0.5) | min(abs(uv.y - 0.3))),
+  texture(24, 20, |uv| uv.x | sub_from(uv.y * 2.)),
+  texture(24, 20, |uv| uv.y | scaled(uv.x)),
+  texture(24, 20, |uv| uv.x * 3. | pow(uv.y + 1.)),
+  texture(24, 20, |uv| (uv * 4.) | max(uv.yx)),
+]
+"#,
+    );
   }
 
   fn assert_both_error(src: &str) {
@@ -8987,7 +9271,7 @@ mod property_tests {
         return self.leaf(arity);
       }
       let d = depth - 1;
-      match self.rng.random_range(0..13u32) {
+      match self.rng.random_range(0..14u32) {
         0..=2 => {
           // arithmetic; scalar broadcast only in the directions the language defines
           let op = ["+", "-", "*", "/"][self.rng.random_range(0..4usize)];
@@ -9110,6 +9394,17 @@ mod property_tests {
           3 => format!("shade3({})", self.expr(1, d)),
           _ => self.leaf(arity),
         },
+        // `a | f(b)` is `f(b, a)` when `f(b)` alone is partial.
+        11 => {
+          let (a, b) = (self.expr(arity, d), self.expr(arity, d));
+          match self.rng.random_range(0..4u32) {
+            0 => format!("({a} | min({b}))"),
+            1 => format!("({a} | max({b}))"),
+            2 if arity == 1 => format!("({a} | helper2({b}))"),
+            // The piped value is the exponent, which is always a scalar.
+            _ => format!("(abs({}) | pow({b}))", self.expr(1, d)),
+          }
+        }
         _ => {
           // conditionals: plain, else-if chains, and through a mask-param helper
           let c = self.cond(d.min(2));
@@ -9216,6 +9511,120 @@ mod property_tests {
       stmts.push(format!("res = {e}\n  res"));
       stmts.join("\n  ")
     }
+  }
+
+  /// Array-returning bodies through `try_vectorized_floats`, both ways of reading vector
+  /// elements, against a scalar call per point: int, uniform and all-uniform elements included.
+  #[test]
+  fn float_array_fuzz() {
+    let n_seeds: u64 = std::env::var("GEOSCRIPT_FUZZ_SEEDS")
+      .ok()
+      .and_then(|s| s.parse().ok())
+      .unwrap_or(120);
+    let pts: Vec<Vec2> = (0..80)
+      .map(|i| Vec2::new((i % 9) as f32 * 0.13 - 0.4, (i / 9) as f32 * 0.17 - 0.6))
+      .collect();
+    let input = || {
+      let plane = |c: usize| Rc::new(Plane::adopt(pts.iter().map(|p| p[c]).collect()));
+      Some(vec![plane(0), plane(1)])
+    };
+    let mut skipped = 0u64;
+    for seed in 0..n_seeds {
+      let floats = if seed % 2 == 0 {
+        Floats::Scalars
+      } else {
+        Floats::Flatten
+      };
+      let mut g = Gen {
+        rng: Pcg32::new(0x5eed_f10a7 ^ seed, 0x0dd_ba11 ^ (seed << 13)),
+        vars: vec![
+          ("uv".to_string(), 2),
+          ("cap".to_string(), 1),
+          ("cap3".to_string(), 3),
+        ],
+        bvars: Vec::new(),
+        next_local: 0,
+        no_int_leaf: false,
+      };
+      let max_ar = if floats == Floats::Flatten { 3 } else { 1 };
+      let uniform = g.rng.random_range(0..8u32) == 0;
+      let els: Vec<String> = (0..g.rng.random_range(1..=5u32))
+        .map(|_| {
+          let ar = g.rng.random_range(1..=max_ar);
+          match (uniform, g.rng.random_range(0..6u32)) {
+            (true, _) | (_, 0) => ["cap", "(cap * 2.)", "cap3", "3"][g.rng.random_range(0..4usize)]
+              .replace("cap3", if ar == 3 { "cap3" } else { "cap" }),
+            (_, 1) => format!("int({} * 4.)", g.expr(1, 2)),
+            _ => g.expr(ar, 2),
+          }
+        })
+        .collect();
+      let src = format!(
+        "cap = 1.37\ncap3 = v3(0.2, -1.1, 0.6)\nhelper1 = |x| sigmoid(x * 2.) - 0.25\nhelper2 = \
+         |a, b| a * b + abs(a)\nshade1 = ramp(stops=[[0., 0.], [0.5, 0.8], [1., 1.]])\nshade3 = \
+         color_ramp(stops=[srgb(0x102030), srgb(0xf0e0d0)])\npick = |m: bool, a, b| if m {{ a }} \
+         else {{ b }}\nflag_t = cap > 1.\nflag_f = cap < 0.\nf = |uv: vec2| [{}]\n",
+        els.join(", ")
+      );
+      let Ok(ctx) = crate::parse_and_eval_program(src.clone()) else {
+        skipped += 1;
+        continue;
+      };
+      let cb = ctx.get_global("f").unwrap().as_callable().unwrap().clone();
+      let scalar: Option<Vec<Vec<u32>>> = (pts.iter())
+        .map(|p| {
+          let out = ctx
+            .invoke_callable(&cb, &[Value::Vec2(*p)], EMPTY_KWARGS)
+            .ok()?;
+          let els = out.as_sequence()?.consume(&ctx).map(|v| v.ok());
+          let flat = els.flat_map(|v| match (v, floats) {
+            (Some(Value::Vec2(v)), Floats::Flatten) => {
+              v.iter().map(|x| Some(x.to_bits())).collect()
+            }
+            (Some(Value::Vec3(v)), Floats::Flatten) => {
+              v.iter().map(|x| Some(x.to_bits())).collect()
+            }
+            (v, _) => vec![v.and_then(|v| v.as_float()).map(f32::to_bits)],
+          });
+          flat.collect()
+        })
+        .collect();
+      let Some(scalar) = scalar else {
+        skipped += 1;
+        continue;
+      };
+      let planes = match try_vectorized_floats(&ctx, &cb, floats, &[2], pts.len(), input) {
+        Some(Ok(planes)) => planes,
+        other => panic!(
+          "seed {seed}: array body didn't vectorize: {:?} {:?}\n{src}",
+          other.map(|r| r.map(|_| ())),
+          ctx
+            .tex_vectorize
+            .reports
+            .borrow()
+            .values()
+            .map(|r| r.reason.clone())
+            .collect::<Vec<_>>()
+        ),
+      };
+      let nan = |b: u32| f32::from_bits(b).is_nan();
+      for (j, want) in scalar.iter().enumerate() {
+        let got: Vec<u32> = planes.iter().map(|pl| pl[j].to_bits()).collect();
+        assert!(
+          want.len() == got.len()
+            && want
+              .iter()
+              .zip(&got)
+              .all(|(a, b)| a == b || nan(*a) && nan(*b)),
+          "seed {seed}, point {:?}: vectorized {got:?} vs scalar {want:?}\n{src}",
+          pts[j]
+        );
+      }
+    }
+    assert!(
+      skipped * 10 < n_seeds,
+      "{skipped}/{n_seeds} generated programs were rejected"
+    );
   }
 
   /// Source for one `texture_zip` input of the given arity; `i`/`k` vary the pixels.

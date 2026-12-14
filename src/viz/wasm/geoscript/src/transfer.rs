@@ -961,6 +961,7 @@ impl<'a> Dec<'a> {
         id: crate::ast::next_resolved_body_id(),
         n_slots: d.u16(),
         ident_params: d.r.bool(),
+        role: None,
         param_slots: d.u16s(),
         captures: d.list(|d| {
           let sym = d.sym();

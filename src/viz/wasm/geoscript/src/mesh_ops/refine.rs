@@ -148,10 +148,12 @@ pub enum Crease {
 
 /// What a crease hook is asked about: a face's edge before the face is bisected, or a
 /// bisection's new vertex (with the ends it lies between and the split faces' other corners),
-/// which it may slide.
+/// which it may slide. `Ahead` lists, at the start of a batched wave, the edges of the faces
+/// it expects to offer, for a hook that can work on them together; it changes nothing.
 pub enum Offer {
   Edge(EdgeKey),
   Bisected(VertexKey, [VertexKey; 2], [VertexKey; 2]),
+  Ahead(Vec<EdgeKey>),
 }
 
 pub type Region<'a, 'b> = &'a mut Option<&'b mut FxHashSet<FaceKey>>;
@@ -325,6 +327,33 @@ pub fn refine_region_with<S: FieldSampler>(
         })
         .collect();
       centroids.extend(flat.iter().copied().zip(sampler.batch(out, &probes)?));
+
+      // Too few faces to fill a vectorized batch isn't worth announcing.
+      if let (Some(crease), true) = (&mut crease, wave.len() >= crate::tex_vectorize::MIN_TEXELS) {
+        let offers = |fk: &FaceKey| {
+          let f = &out.faces[*fk];
+          let bent = match centroids.get(fk) {
+            None => true,
+            Some(&c) => {
+              let mean = f.vertices.iter().fold([0.; 4], |acc, k| {
+                std::array::from_fn(|i| acc[i] + vals[k][i] / 3.)
+              });
+              lane_dist(c, mean) > r.tol
+            }
+          };
+          bent && edge_len(out, longest_edge(out, &coincident, *fk)) <= r.max_edge
+        };
+        let mut edges: Vec<EdgeKey> = (wave.iter())
+          .filter_map(|&v| out.faces.resolve(v))
+          .filter(|fk| region.as_ref().is_none_or(|r| r.contains(fk)))
+          .filter(|fk| edge_len(out, longest_edge(out, &coincident, *fk)) >= r.min_edge)
+          .filter(offers)
+          .flat_map(|fk| out.faces[fk].edges)
+          .collect();
+        edges.sort_unstable();
+        edges.dedup();
+        crease(out, vals, &mut region, Offer::Ahead(edges))?;
+      }
     }
     let Some(fk) = (if sampler.batched() {
       &mut wave
