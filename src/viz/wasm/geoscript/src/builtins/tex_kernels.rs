@@ -326,7 +326,7 @@ fn gather_w(
   wrap01: impl Fn(f32) -> f32 + Copy,
   u: &[f32],
   v: &[f32],
-  outs: &mut [Vec<f32>],
+  outs: &mut [&mut [f32]],
 ) {
   let n = u.len();
   match filter {
@@ -364,27 +364,89 @@ fn gather_w(
   }
 }
 
-/// Whole-field gather: `outs[c][i] = src.planes[c]` sampled at `(u[i], v[i])`. Addresses
-/// and weights resolve once per texel and feed every plane.
+/// Field gather: `outs[c][i] = src.planes[c]` sampled at `(u[i], v[i])`. Addresses and
+/// weights resolve once per texel and feed every plane.
 pub(crate) fn gather(
   src: &GatherSrc,
   filter: SampleFilter,
   u: &[f32],
   v: &[f32],
-  outs: &mut [Vec<f32>],
+  outs: &mut [&mut [f32]],
 ) {
-  let n = u.len();
-  let v = &v[..n];
-  for o in outs.iter_mut() {
-    o.clear();
-    o.resize(n, 0.);
-  }
+  let v = &v[..u.len()];
   with_wrap!(src.wrap, |f, rep| gather_w(src, filter, rep, f, u, v, outs))
+}
+
+/// An op's operand over some run of lanes.
+#[derive(Clone, Copy)]
+pub(crate) enum Arg<'a> {
+  /// The lanes already sit in the op's `out`.
+  Out,
+  S(&'a [f32]),
+  K(f32),
+}
+
+/// `out[i] = a[i] % b[i]` (`+ 0.` for int lanes), bit-identical to `fmodf` without calling
+/// it for the common cases. Integral operands below 2^24 divide and truncate exactly in f32;
+/// otherwise, for quotients below 2^28, `|a| - trunc(|a| / |b|) * |b|` is exact in f64 once a
+/// quotient rounded up across an integer is corrected. A block with any lane outside both
+/// goes to `fmodf` whole.
+pub(crate) fn rem(out: &mut [f32], a: Arg, b: Arg, int: bool) {
+  const LIM: f32 = (1 << 24) as f32;
+  let (mut xs, mut ys, mut rs) = ([0f32; BLK], [0f32; BLK], [0f32; BLK]);
+  for (arg, buf) in [(&a, &mut xs), (&b, &mut ys)] {
+    if let Arg::K(k) = arg {
+      buf.fill(*k);
+    }
+  }
+  let n = out.len();
+  for lo in (0..n).step_by(BLK) {
+    let m = (n - lo).min(BLK);
+    for (arg, buf) in [(&a, &mut xs), (&b, &mut ys)] {
+      match arg {
+        Arg::Out => buf[..m].copy_from_slice(&out[lo..lo + m]),
+        Arg::S(s) => buf[..m].copy_from_slice(&s[lo..lo + m]),
+        Arg::K(_) => {}
+      }
+    }
+    let mut ok = true;
+    for i in 0..m {
+      let (x, y) = (xs[i], ys[i]);
+      rs[i] = (x - (x / y).trunc() * y).copysign(x);
+      ok &= x.trunc() == x && y.trunc() == y && x.abs() < LIM && y.abs() < LIM && y != 0.;
+    }
+    if !ok {
+      ok = true;
+      for i in 0..m {
+        let (x, y) = (xs[i].abs() as f64, ys[i].abs() as f64);
+        let q = x / y;
+        let r = x - q.trunc() * y;
+        let r = if r < 0. { r + y } else { r };
+        rs[i] = (r as f32).copysign(xs[i]);
+        ok &= q < (1u64 << 28) as f64 && y <= f32::MAX as f64;
+      }
+    }
+    if !ok {
+      for i in 0..m {
+        rs[i] = xs[i] % ys[i];
+      }
+    }
+    let out = &mut out[lo..lo + m];
+    if int {
+      for i in 0..m {
+        out[i] = rs[i] + 0.;
+      }
+    } else {
+      out.copy_from_slice(&rs[..m]);
+    }
+  }
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  const LIM24: f32 = (1 << 24) as f32;
 
   #[test]
   fn select_is_bit_exact() {
@@ -416,6 +478,65 @@ mod tests {
         out[i].to_bits(),
         fbm_2d_tileable(7, 5, 3., 0.5, 2., 4., Vec2::new(px[i], py[i])).to_bits()
       );
+    }
+  }
+
+  #[test]
+  fn rem_matches_fmod() {
+    let mut s = 0x9E3779B97F4A7C15u64;
+    let mut rng = move || {
+      s ^= s << 13;
+      s ^= s >> 7;
+      s ^= s << 17;
+      s
+    };
+    let special = [
+      0f32,
+      -0.,
+      1.,
+      -3.,
+      0.5,
+      1e-45,
+      f32::MIN_POSITIVE,
+      f32::MAX,
+      f32::INFINITY,
+      f32::NAN,
+      16777215.,
+      16777216.,
+      268435456.,
+    ];
+    for round in 0..4000 {
+      let n = 1 + (rng() % 200) as usize;
+      let pick = |r: u64, t: u64| match (round + r % 2) % 7 {
+        0 => f32::from_bits(t as u32),
+        1 => (t % (1 << 25)) as f32 - LIM24,
+        2 => (t % 2000001) as f32 * 1e-3 - 1000.,
+        3 => (t % 517) as f32 - 258.,
+        4 => f32::from_bits(t as u32 & 0x80ffffff),
+        5 => special[t as usize % special.len()],
+        _ => (t % 97 + 1) as f32 * 0.25,
+      };
+      let (ra, rb) = (rng(), rng());
+      let a: Vec<f32> = (0..n).map(|_| pick(ra, rng())).collect();
+      let b: Vec<f32> = (0..n).map(|_| pick(rb, rng())).collect();
+      let k = b[0];
+      let same = |got: &[f32], want: &mut dyn Iterator<Item = f32>| {
+        assert!(got
+          .iter()
+          .zip(want)
+          .all(|(g, w)| g.to_bits() == w.to_bits()));
+      };
+      let mut out = vec![0f32; n];
+      rem(&mut out, Arg::S(&a), Arg::S(&b), false);
+      same(&out, &mut a.iter().zip(&b).map(|(x, y)| x % y));
+      rem(&mut out, Arg::S(&a), Arg::K(k), true);
+      same(&out, &mut a.iter().map(|x| x % k + 0.));
+      out.copy_from_slice(&a);
+      rem(&mut out, Arg::Out, Arg::S(&b), false);
+      same(&out, &mut a.iter().zip(&b).map(|(x, y)| x % y));
+      out.copy_from_slice(&b);
+      rem(&mut out, Arg::K(k), Arg::Out, false);
+      same(&out, &mut b.iter().map(|y| k % y));
     }
   }
 }

@@ -264,24 +264,54 @@ impl RampCallable {
     vals[idx - 1].lerp(&vals[idx], apply_ease_pure(&self.spec.eases[idx - 1], t))
   }
 
-  /// Whole-plane apply into `outs` (1 or 3 planes, overwritten).
-  pub(crate) fn fill_planes(&self, xs: &[f32], outs: &mut [Vec<f32>]) {
-    for o in outs.iter_mut() {
-      o.clear();
-      o.reserve(xs.len());
-    }
+  /// `outs[c][i] = self(xs[i])[c]` over 1 or 3 planes.
+  pub(crate) fn fill_planes(&self, xs: &[f32], outs: &mut [&mut [f32]]) {
     match outs {
-      [p] => p.extend(xs.iter().map(|&x| self.sample_pure(x).x)),
+      [p] => {
+        for (o, &x) in p.iter_mut().zip(xs) {
+          *o = self.sample_pure(x).x;
+        }
+      }
       [p0, p1, p2] => {
-        for &x in xs {
+        for (i, &x) in xs.iter().enumerate() {
           let v = self.sample_pure(x);
-          p0.push(v.x);
-          p1.push(v.y);
-          p2.push(v.z);
+          (p0[i], p1[i], p2[i]) = (v.x, v.y, v.z);
         }
       }
       _ => unreachable!("ramp output is 1 or 3 planes"),
     }
+  }
+
+  /// The ramp over every texel of a 1-channel texture.
+  pub(crate) fn apply_texture(&self, tex: &crate::TextureHandle) -> Result<Value, ErrorStack> {
+    let src = &tex.as_planes()[0];
+    let mut planes: Vec<Vec<f32>> = (0..if self.spec.scalar { 1 } else { 3 })
+      .map(|_| {
+        crate::tex_mem::try_reserve(src.len()).map(|mut p| {
+          p.resize(src.len(), 0.);
+          p
+        })
+      })
+      .collect::<Result<_, _>>()?;
+    self.par_fill_planes(src, &mut planes);
+    Ok(Value::Texture(std::rc::Rc::new(crate::TextureHandle {
+      channels: planes.len(),
+      storage: crate::TexStorage::from_plane_vecs(planes),
+      mips: Default::default(),
+      ..tex.clone()
+    })))
+  }
+
+  /// `fill_planes` over whole planes, spread across helpers.
+  pub(crate) fn par_fill_planes(&self, xs: &[f32], outs: &mut [Vec<f32>]) {
+    // Post-bake sampling never reaches the `Rc`s inside a custom ease.
+    struct Shared<'a>(&'a RampCallable);
+    unsafe impl Sync for Shared<'_> {}
+    let (this, _sized) = (Shared(self), crate::par::sized(xs.len() as f32 * 0.004));
+    crate::par::par_plane_chunks(outs, crate::par::TEXEL_GRAIN, |lo, outs| {
+      let this = &this;
+      this.0.fill_planes(&xs[lo..lo + outs[0].len()], outs)
+    });
   }
 }
 
@@ -319,19 +349,7 @@ impl DynamicCallable for RampCallable {
           tex.channels
         )));
       }
-      let out_ch = if self.spec.scalar { 1 } else { 3 };
-      let src = &tex.as_planes()[0];
-      let n = src.len();
-      let mut planes: Vec<Vec<f32>> = (0..out_ch)
-        .map(|_| crate::tex_mem::try_reserve(n))
-        .collect::<Result<_, _>>()?;
-      self.fill_planes(src, &mut planes);
-      return Ok(Value::Texture(std::rc::Rc::new(crate::TextureHandle {
-        storage: crate::TexStorage::from_plane_vecs(planes),
-        channels: out_ch,
-        mips: Default::default(),
-        ..(**tex).clone()
-      })));
+      return self.apply_texture(tex);
     }
     let x = x_val
       .as_float()

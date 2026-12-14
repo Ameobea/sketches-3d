@@ -3493,9 +3493,10 @@ impl Default for EvalCtx {
     };
     // Oldest values go first under memory pressure: previous runs' cached results, then
     // rebuildable per-run scratch.
-    let caches: [Rc<dyn tex_mem::Evict>; 3] = [
+    let caches: [Rc<dyn tex_mem::Evict>; 4] = [
       ctx.const_eval_cache.clone(),
       ctx.tex_vectorize.uv_planes.clone(),
+      ctx.tex_vectorize.ix_planes.clone(),
       ctx.uv_rasters.clone(),
     ];
     for (priority, cache) in caches.iter().enumerate() {

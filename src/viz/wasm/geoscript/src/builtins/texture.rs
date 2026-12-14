@@ -922,6 +922,15 @@ pub(crate) fn map_texture_impl(
   cb: &Rc<Callable>,
   tex: &TextureHandle,
 ) -> Result<Value, ErrorStack> {
+  let ramp = match &**cb {
+    Callable::Dynamic { inner, .. } => inner.as_any().downcast_ref::<super::ramp::RampCallable>(),
+    _ => None,
+  };
+  if let Some(ramp) = ramp {
+    if tex.channels == 1 && tex.width * tex.height > 0 && !ctx.tex_vectorize.no_vectorize.get() {
+      return ramp.apply_texture(tex);
+    }
+  }
   if let Some(res) = crate::tex_vectorize::try_vectorized_map(ctx, cb, tex) {
     if !ctx.tex_vectorize.verify.get() {
       return res;

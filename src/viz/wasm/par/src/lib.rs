@@ -693,6 +693,27 @@ pub fn par_fill_planes(
   });
 }
 
+/// Hands out equal-length `planes` together in consecutive `len`-sized pieces (the last may be
+/// short), with the index the piece starts at.
+pub fn par_plane_chunks(
+  planes: &mut [Vec<f32>],
+  len: usize,
+  f: impl Fn(usize, &mut [&mut [f32]]) + Sync,
+) {
+  let n = planes.first().map_or(0, Vec::len);
+  assert!(planes.len() <= 4 && planes.iter().all(|p| p.len() == n));
+  let slots: Vec<Out<f32>> = planes.iter_mut().map(|p| Out(p.as_mut_ptr())).collect();
+  par_for(n.div_ceil(len), 1, |r| {
+    for start in r.map(|c| c * len) {
+      let mut parts: [&mut [f32]; 4] = Default::default();
+      for (part, slot) in parts.iter_mut().zip(&slots) {
+        *part = unsafe { std::slice::from_raw_parts_mut(slot.0.add(start), len.min(n - start)) };
+      }
+      f(start, &mut parts[..slots.len()])
+    }
+  });
+}
+
 /// `out[i] = f(i)` for every slot.
 pub fn par_fill<T: Send>(out: &mut [T], grain: usize, f: impl Fn(usize) -> T + Sync) {
   let slots = Out(out.as_mut_ptr());

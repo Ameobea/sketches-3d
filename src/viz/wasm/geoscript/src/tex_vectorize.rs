@@ -73,6 +73,8 @@ pub struct VectorizeState {
   /// Shared per-(w,h) uv planes: `u = (x+0.5)/w`, `v = (y+0.5)/h` — every generator and
   /// uv-referencing map body at one size reads the same two read-only planes.
   pub(crate) uv_planes: Rc<UvPlanes>,
+  /// The pixel-index planes (`x`, `y` as floats) per size, cached like `uv_planes`.
+  pub(crate) ix_planes: Rc<UvPlanes>,
   pub no_vectorize: Cell<bool>,
   pub verify: Cell<bool>,
   /// Render each vectorized body's plan listing with per-step timings into its report.
@@ -127,6 +129,7 @@ impl VectorizeState {
   /// collide. `uv_planes` does not survive — 536 MB per 8192² entry, rebuilt in one pass.
   pub fn reset_per_run(&self) {
     self.uv_planes.borrow_mut().clear();
+    self.ix_planes.borrow_mut().clear();
     self.reports.borrow_mut().clear();
   }
 }
@@ -141,6 +144,7 @@ impl Default for VectorizeState {
       plans: RefCell::new(FxHashMap::default()),
       plan_order: RefCell::new(VecDeque::new()),
       uv_planes: Default::default(),
+      ix_planes: Default::default(),
       no_vectorize: Cell::new(env_on("GEOSCRIPT_NO_VECTORIZE")),
       verify: Cell::new(env_on("GEOSCRIPT_VECTORIZE_VERIFY")),
       profile: Cell::new(false),
@@ -489,6 +493,9 @@ pub(crate) struct Plan {
   n_noise: u16,
   /// Step index of the last read per register (`u32::MAX` = output, never freed).
   reg_last: Vec<u32>,
+  /// Non-output registers ordered by `reg_last`; step `i`'s end at `dying_end[i]`.
+  dying: Vec<u16>,
+  dying_end: Vec<u32>,
   out: PlanOut,
   /// Diagnostics: ops folded at emission, ops answered by CSE, steps removed as dead.
   n_folded: u16,
@@ -545,6 +552,14 @@ enum NoiseResolved {
 }
 
 impl NoiseResolved {
+  fn lane_us(&self) -> f32 {
+    match self {
+      NoiseResolved::Worley(..) => WORLEY_US,
+      NoiseResolved::Curl(o) => o.octaves as f32 * NOISE_OCTAVE_US * 4.,
+      NoiseResolved::Ridged(o, _) => o.octaves as f32 * NOISE_OCTAVE_US,
+    }
+  }
+
   #[inline]
   fn eval(&self, dim: u8, [x, y, z]: [f32; 3]) -> [f32; 3] {
     let (p2, p3) = (Vec2::new(x, y), Vec3::new(x, y, z));
@@ -918,28 +933,30 @@ const MAX_CACHED_UV_SIZES: usize = 4;
 /// newest entry is always kept even when it alone blows the budget.
 const UV_PLANE_BYTE_BUDGET: usize = 256 << 20;
 
-fn uv_planes_for(ctx: &EvalCtx, w: usize, h: usize) -> [Rc<Plane>; 2] {
+/// `cache`'s plane pair for `w × h`, built on a miss from `at(x, y)`.
+fn cached_planes(
+  cache: &UvPlanes,
+  w: usize,
+  h: usize,
+  at: impl Fn(usize, usize) -> (f32, f32) + Sync,
+) -> [Rc<Plane>; 2] {
   let key = (w as u32, h as u32);
-  if let Some((_, p)) = ctx
-    .tex_vectorize
-    .uv_planes
-    .borrow()
-    .iter()
-    .find(|(k, _)| *k == key)
-  {
+  if let Some((_, p)) = cache.borrow().iter().find(|(k, _)| *k == key) {
     return p.clone();
   }
   let n = w * h;
   let (mut u, mut v) = (Vec::with_capacity(n), Vec::with_capacity(n));
-  for y in 0..h {
-    let vy = (y as f32 + 0.5) / h as f32;
-    for x in 0..w {
-      u.push((x as f32 + 0.5) / w as f32);
-      v.push(vy);
-    }
+  {
+    let _sized = crate::par::sized(n as f32 * 0.002);
+    crate::par::par_rows_into(&mut u, w, h, |y, row| {
+      for (x, o) in row.iter_mut().enumerate() {
+        *o = at(x, y).0;
+      }
+    });
+    crate::par::par_rows_into(&mut v, w, h, |y, row| row.fill(at(0, y).1));
   }
   let planes = [Rc::new(Plane::adopt(u)), Rc::new(Plane::adopt(v))];
-  let mut cache = ctx.tex_vectorize.uv_planes.borrow_mut();
+  let mut cache = cache.borrow_mut();
   let bytes = |c: &VecDeque<((u32, u32), [Rc<Plane>; 2])>| {
     c.iter().map(|(_, p)| p[0].len() * 8).sum::<usize>()
   };
@@ -950,6 +967,18 @@ fn uv_planes_for(ctx: &EvalCtx, w: usize, h: usize) -> [Rc<Plane>; 2] {
   }
   cache.push_back((key, planes.clone()));
   planes
+}
+
+fn uv_planes_for(ctx: &EvalCtx, w: usize, h: usize) -> [Rc<Plane>; 2] {
+  cached_planes(&ctx.tex_vectorize.uv_planes, w, h, |x, y| {
+    ((x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32)
+  })
+}
+
+fn ix_planes_for(ctx: &EvalCtx, w: usize, h: usize) -> [Rc<Plane>; 2] {
+  cached_planes(&ctx.tex_vectorize.ix_planes, w, h, |x, y| {
+    (x as f32, y as f32)
+  })
 }
 
 fn dynamic_out_arity(c: &Callable) -> Option<u8> {
@@ -4723,12 +4752,49 @@ fn resolve_octaves(vals: &[Value], params: &[u16]) -> Option<FbmResolved> {
 // Executor
 // ---------------------------------------------------------------------------------------
 
+use kern::Arg;
+
+impl<'a> Arg<'a> {
+  fn lanes(self, lo: usize, len: usize) -> Self {
+    match self {
+      Arg::S(s) => Arg::S(&s[lo..lo + len]),
+      other => other,
+    }
+  }
+
+  fn src(self) -> RSrc<'a> {
+    match self {
+      Arg::S(s) => RSrc::S(s),
+      Arg::K(k) => RSrc::K(k),
+      Arg::Out => unreachable!("a stolen reg has one use"),
+    }
+  }
+}
+
+#[derive(Clone, Copy)]
 enum RSrc<'a> {
   S(&'a [f32]),
   K(f32),
 }
 
+impl RSrc<'_> {
+  #[inline(always)]
+  fn at(&self, i: usize) -> f32 {
+    match self {
+      RSrc::S(s) => s[i],
+      RSrc::K(k) => *k,
+    }
+  }
+}
+
+// Single-threaded µs per lane, for `par::sized`.
+const FBM_OCTAVE_US: f32 = 0.007;
+const GATHER_US: f32 = 0.008;
+const WORLEY_US: f32 = 0.05;
+const NOISE_OCTAVE_US: f32 = 0.012;
+
 struct Exec<'a> {
+  n: usize,
   regs: Vec<Option<Vec<f32>>>,
   pool: Vec<Vec<f32>>,
   uni: &'a UniRun,
@@ -4762,14 +4828,11 @@ impl<'a> Exec<'a> {
   }
 
   fn at(&self, s: Src, i: usize) -> f32 {
-    match self.resolve(s) {
-      RSrc::S(sl) => sl[i],
-      RSrc::K(k) => k,
-    }
+    self.resolve(s).at(i)
   }
 
   /// Grab a destination buffer: a dying `Reg` src's buffer when possible (in-place), else
-  /// from the pool, else empty (filled by collect on first write). A reg appearing in more
+  /// `dst_buf`. A reg appearing in more
   /// than one src slot can't be stolen — the other read would alias the freed slot.
   fn grab_dst(&mut self, plan: &Plan, step_ix: u32, srcs: &[Src]) -> (Vec<f32>, Option<u16>) {
     for s in srcs {
@@ -4785,16 +4848,44 @@ impl<'a> Exec<'a> {
         }
       }
     }
-    (self.pool.pop().unwrap_or_default(), None)
+    (self.dst_buf(), None)
   }
 
   fn release_dead(&mut self, plan: &Plan, step_ix: u32) {
-    for (r, &last) in plan.reg_last.iter().enumerate() {
-      if last == step_ix {
-        if let Some(buf) = self.regs[r].take() {
-          self.pool.push(buf);
-        }
+    let lo = step_ix
+      .checked_sub(1)
+      .map_or(0, |p| plan.dying_end[p as usize]);
+    for &r in &plan.dying[lo as usize..plan.dying_end[step_ix as usize] as usize] {
+      if let Some(buf) = self.regs[r as usize].take() {
+        self.pool.push(buf);
       }
+    }
+  }
+
+  /// An `n`-lane buffer of stale or uninitialized lanes: a step writes every dst lane before
+  /// anything reads it.
+  #[allow(clippy::uninit_vec)]
+  fn dst_buf(&mut self) -> Vec<f32> {
+    match self.pool.pop() {
+      Some(b) if b.len() == self.n => b,
+      _ => {
+        let mut b = Vec::with_capacity(self.n);
+        // SAFETY: any bit pattern is an f32, and no lane is read before its step writes it.
+        unsafe { b.set_len(self.n) };
+        b
+      }
+    }
+  }
+
+  /// A uniform coordinate as a scratch plane, so batch kernels see slices throughout.
+  fn splat(&mut self, s: Src) -> Option<Vec<f32>> {
+    match self.resolve(s) {
+      RSrc::K(k) => {
+        let mut b = self.dst_buf();
+        b.fill(k);
+        Some(b)
+      }
+      RSrc::S(_) => None,
     }
   }
 }
@@ -4811,79 +4902,21 @@ fn coord_plane<'a>(ex: &'a Exec, s: Src, splat: &'a Option<Vec<f32>>) -> &'a [f3
 
 fn gather_points(ex: &Exec, pos: [Src; 3], n: usize) -> Vec<Vec3> {
   let [x, y, z] = pos.map(|s| ex.resolve(s));
-  let at = |r: &RSrc, i: usize| match r {
-    RSrc::S(sl) => sl[i],
-    RSrc::K(k) => *k,
-  };
   (0..n)
-    .map(|i| Vec3::new(at(&x, i), at(&y, i), at(&z, i)))
+    .map(|i| Vec3::new(x.at(i), y.at(i), z.at(i)))
     .collect()
 }
 
-fn write_map(buf: &mut Vec<f32>, a: &[f32], f: impl Fn(f32) -> f32) {
-  if buf.len() == a.len() {
-    kern::map_out(buf, a, f);
-  } else {
-    *buf = a.iter().map(|&x| f(x)).collect();
-  }
-}
-
-fn write_zip(buf: &mut Vec<f32>, a: &[f32], b: &[f32], f: impl Fn(f32, f32) -> f32) {
-  if buf.len() == a.len() {
-    kern::zip_out(buf, a, b, f);
-  } else {
-    *buf = a.iter().zip(b).map(|(&x, &y)| f(x, y)).collect();
-  }
-}
-
-fn write_zip3(
-  buf: &mut Vec<f32>,
-  a: &[f32],
-  b: &[f32],
-  c: &[f32],
-  f: impl Fn(f32, f32, f32) -> f32,
-) {
-  if buf.len() == a.len() {
-    kern::zip3_out(buf, a, b, c, f);
-  } else {
-    *buf = (0..a.len()).map(|i| f(a[i], b[i], c[i])).collect();
-  }
-}
-
-fn run_binary(buf: &mut Vec<f32>, a: RSrc, b: RSrc, n: usize, f: impl Fn(f32, f32) -> f32) {
-  match (a, b) {
-    (RSrc::S(a), RSrc::S(b)) => write_zip(buf, a, b, f),
-    (RSrc::S(a), RSrc::K(b)) => write_map(buf, a, |x| f(x, b)),
-    (RSrc::K(a), RSrc::S(b)) => write_map(buf, b, |x| f(a, x)),
-    (RSrc::K(a), RSrc::K(b)) => {
-      let v = f(a, b);
-      buf.clear();
-      buf.resize(n, v);
-    }
-  }
-}
-
-fn run_ternary(
-  buf: &mut Vec<f32>,
-  a: RSrc,
-  b: RSrc,
-  c: RSrc,
-  n: usize,
-  f: impl Fn(f32, f32, f32) -> f32,
-) {
+fn run_ternary(out: &mut [f32], a: RSrc, b: RSrc, c: RSrc, f: impl Fn(f32, f32, f32) -> f32) {
   match (a, b, c) {
-    (RSrc::S(a), RSrc::S(b), RSrc::S(c)) => write_zip3(buf, a, b, c, f),
-    (RSrc::S(a), RSrc::S(b), RSrc::K(c)) => write_zip(buf, a, b, |x, y| f(x, y, c)),
-    (RSrc::S(a), RSrc::K(b), RSrc::S(c)) => write_zip(buf, a, c, |x, z| f(x, b, z)),
-    (RSrc::K(a), RSrc::S(b), RSrc::S(c)) => write_zip(buf, b, c, |y, z| f(a, y, z)),
-    (RSrc::S(a), RSrc::K(b), RSrc::K(c)) => write_map(buf, a, |x| f(x, b, c)),
-    (RSrc::K(a), RSrc::S(b), RSrc::K(c)) => write_map(buf, b, |y| f(a, y, c)),
-    (RSrc::K(a), RSrc::K(b), RSrc::S(c)) => write_map(buf, c, |z| f(a, b, z)),
-    (RSrc::K(a), RSrc::K(b), RSrc::K(c)) => {
-      let v = f(a, b, c);
-      buf.clear();
-      buf.resize(n, v);
-    }
+    (RSrc::S(a), RSrc::S(b), RSrc::S(c)) => kern::zip3_out(out, a, b, c, f),
+    (RSrc::S(a), RSrc::S(b), RSrc::K(c)) => kern::zip_out(out, a, b, |x, y| f(x, y, c)),
+    (RSrc::S(a), RSrc::K(b), RSrc::S(c)) => kern::zip_out(out, a, c, |x, z| f(x, b, z)),
+    (RSrc::K(a), RSrc::S(b), RSrc::S(c)) => kern::zip_out(out, b, c, |y, z| f(a, y, z)),
+    (RSrc::S(a), RSrc::K(b), RSrc::K(c)) => kern::map_out(out, a, |x| f(x, b, c)),
+    (RSrc::K(a), RSrc::S(b), RSrc::K(c)) => kern::map_out(out, b, |y| f(a, y, c)),
+    (RSrc::K(a), RSrc::K(b), RSrc::S(c)) => kern::map_out(out, c, |z| f(a, b, z)),
+    (RSrc::K(a), RSrc::K(b), RSrc::K(c)) => out.fill(f(a, b, c)),
   }
 }
 
@@ -4941,6 +4974,7 @@ fn exec(
   mut step_ms: Option<&mut Vec<f64>>,
 ) -> Result<Vec<Rc<Plane>>, ExecErr> {
   let mut ex = Exec {
+    n,
     regs: vec![None; plan.n_regs as usize],
     pool: Vec::new(),
     uni,
@@ -4987,66 +5021,70 @@ fn exec(
       }
       Step::Op { kind, dst, a, b, c } => {
         let (mut buf, stolen) = ex.grab_dst(plan, step_ix, &[*a, *b, *c]);
-        exec_op(&mut ex, *kind, &mut buf, stolen, *a, *b, *c, n);
+        let arg = |s: Src| match (s, stolen) {
+          (Src::Reg(r), Some(st)) if r == st => Arg::Out,
+          _ => match ex.resolve(s) {
+            RSrc::S(s) => Arg::S(s),
+            RSrc::K(k) => Arg::K(k),
+          },
+        };
+        let (a, b, c) = (arg(*a), arg(*b), arg(*c));
+        match kind.lane_us() {
+          Some(us) => {
+            let _sized = crate::par::sized(n as f32 * us);
+            crate::par::par_chunks_mut(&mut buf, crate::par::TEXEL_GRAIN, |ch, out| {
+              let [a, b, c] = [a, b, c].map(|x| x.lanes(ch * crate::par::TEXEL_GRAIN, out.len()));
+              op_lanes(*kind, out, a, b, c)
+            })
+          }
+          None => op_lanes(*kind, &mut buf, a, b, c),
+        }
         ex.regs[*dst as usize] = Some(buf);
         ex.release_dead(plan, step_ix);
       }
       Step::Fbm(f) => {
         let p = uni.fbm[f.rix as usize];
-        let mut buf = ex.pool.pop().unwrap_or_default();
-        buf.clear();
-        buf.resize(n, 0.);
-        // A uniform coordinate is splatted into a scratch plane so the batch kernels see
-        // slices throughout; `fbm_1d` is `fbm_2d` against a zero y.
-        let splat = |ex: &mut Exec, s: Src| match ex.resolve(s) {
-          RSrc::K(k) => {
-            let mut b = ex.pool.pop().unwrap_or_default();
-            b.clear();
-            b.resize(n, k);
-            Some(b)
-          }
-          RSrc::S(_) => None,
-        };
-        let srcs: [Src; 3] = match f.dim {
-          1 => [f.pos[0], Src::Const(0.), Src::Const(0.)],
-          d => [
-            f.pos[0],
-            f.pos[1],
-            if d == 3 { f.pos[2] } else { Src::Const(0.) },
-          ],
-        };
-        let tmp = srcs.map(|s| splat(&mut ex, s));
+        let mut buf = ex.dst_buf();
+        let mut srcs: ArrayVec<Src, 3> = f.pos[..f.dim as usize].iter().copied().collect();
+        // `fbm_1d` is `fbm_2d` against a zero y.
+        if f.dim == 1 {
+          srcs.push(Src::Const(0.));
+        }
+        let tmp: ArrayVec<Option<Vec<f32>>, 3> = srcs.iter().map(|&s| ex.splat(s)).collect();
         {
-          let pl: [&[f32]; 3] = [
-            coord_plane(&ex, srcs[0], &tmp[0]),
-            coord_plane(&ex, srcs[1], &tmp[1]),
-            coord_plane(&ex, srcs[2], &tmp[2]),
-          ];
-          if f.dim == 3 {
-            noise_batch::fbm_3d_batch(
-              p.seed,
-              p.octaves,
-              p.frequency,
-              p.persistence,
-              p.lacunarity,
-              pl[0],
-              pl[1],
-              pl[2],
-              &mut buf,
-            );
-          } else {
-            noise_batch::fbm_2d_batch(
-              p.seed,
-              p.octaves,
-              p.frequency,
-              p.persistence,
-              p.lacunarity,
-              p.tileable,
-              pl[0],
-              pl[1],
-              &mut buf,
-            );
-          }
+          let pl: ArrayVec<&[f32], 3> = (srcs.iter().zip(&tmp))
+            .map(|(&s, t)| coord_plane(&ex, s, t))
+            .collect();
+          let _sized = crate::par::sized(n as f32 * p.octaves as f32 * FBM_OCTAVE_US);
+          // Chunks line up with the batch kernels' own tiles, which pick their path per tile.
+          crate::par::par_chunks_mut(&mut buf, noise_batch::TILE, |c, out| {
+            let at = |k: usize| &pl[k][c * noise_batch::TILE..][..out.len()];
+            if f.dim == 3 {
+              noise_batch::fbm_3d_batch(
+                p.seed,
+                p.octaves,
+                p.frequency,
+                p.persistence,
+                p.lacunarity,
+                at(0),
+                at(1),
+                at(2),
+                out,
+              );
+            } else {
+              noise_batch::fbm_2d_batch(
+                p.seed,
+                p.octaves,
+                p.frequency,
+                p.persistence,
+                p.lacunarity,
+                p.tileable,
+                at(0),
+                at(1),
+                out,
+              );
+            }
+          });
         }
         ex.pool.extend(tmp.into_iter().flatten());
         ex.regs[f.dst as usize] = Some(buf);
@@ -5056,20 +5094,8 @@ fn exec(
         let r = uni.gather[g.rix as usize]
           .as_ref()
           .expect("resolved for every unguarded gather");
-        let mut outs: Vec<Vec<f32>> = (0..g.dst.len())
-          .map(|_| ex.pool.pop().unwrap_or_default())
-          .collect();
-        // A uniform coordinate (`sample(t, v2(uv.x, .5))`) is splatted into a scratch plane.
-        let splat = |ex: &mut Exec, s: Src| match ex.resolve(s) {
-          RSrc::K(k) => {
-            let mut b = ex.pool.pop().unwrap_or_default();
-            b.clear();
-            b.resize(n, k);
-            Some(b)
-          }
-          RSrc::S(_) => None,
-        };
-        let (ut, vt) = (splat(&mut ex, g.u), splat(&mut ex, g.v));
+        let mut outs: Vec<Vec<f32>> = (0..g.dst.len()).map(|_| ex.dst_buf()).collect();
+        let (ut, vt) = (ex.splat(g.u), ex.splat(g.v));
         {
           let (u, v) = (coord_plane(&ex, g.u, &ut), coord_plane(&ex, g.v, &vt));
           let (planes, origin, x_pitch, y_pitch) = r.tex.gather_parts();
@@ -5082,7 +5108,12 @@ fn exec(
             y_pitch,
             wrap: r.wrap,
           };
-          kern::gather(&src, r.filter, u, v, &mut outs);
+          let filter = r.filter;
+          let _sized = crate::par::sized(n as f32 * GATHER_US * (1 + outs.len()) as f32 * 0.5);
+          crate::par::par_plane_chunks(&mut outs, crate::par::TEXEL_GRAIN, |lo, outs| {
+            let m = outs[0].len();
+            kern::gather(&src, filter, &u[lo..lo + m], &v[lo..lo + m], outs)
+          });
         }
         ex.pool.extend(ut.into_iter().chain(vt));
         for (d, o) in g.dst.iter().zip(outs) {
@@ -5111,18 +5142,17 @@ fn exec(
       }
       Step::Noise(st) => {
         let r = uni.noise[st.rix as usize].expect("resolved for every unguarded noise");
-        let mut outs: ArrayVec<Vec<f32>, 3> = (st.dst.iter())
-          .map(|_| {
-            let mut b = ex.pool.pop().unwrap_or_default();
-            b.clear();
-            b.resize(n, 0.);
-            b
-          })
-          .collect();
-        for (i, p) in gather_points(&ex, st.pos, n).into_iter().enumerate() {
-          for (o, v) in outs.iter_mut().zip(r.eval(st.dim, p.into())) {
-            o[i] = v;
-          }
+        let mut outs: ArrayVec<Vec<f32>, 3> = st.dst.iter().map(|_| ex.dst_buf()).collect();
+        {
+          let pos = st.pos.map(|s| ex.resolve(s));
+          let _sized = crate::par::sized(n as f32 * r.lane_us());
+          crate::par::par_plane_chunks(&mut outs, crate::par::QUERY_GRAIN, |lo, outs| {
+            for i in 0..outs[0].len() {
+              for (o, v) in (outs.iter_mut()).zip(r.eval(st.dim, pos.map(|p| p.at(lo + i)))) {
+                o[i] = v;
+              }
+            }
+          });
         }
         for (d, o) in st.dst.iter().zip(outs) {
           ex.regs[*d as usize] = Some(o);
@@ -5142,30 +5172,34 @@ fn exec(
           unreachable!("validated by UniShape::Dynamic")
         };
         let out_ar = d.dst.len();
+        let any = inner.as_any();
+        let ramp = match &d.args[..] {
+          [arg] if arg.len() == 1 => any.downcast_ref::<RampCallable>(),
+          _ => None,
+        };
         let mut outs: Vec<Vec<f32>> = (0..out_ar)
-          .map(|_| {
-            let mut b = ex.pool.pop().unwrap_or_default();
-            b.clear();
-            b.reserve(n);
-            b
+          .map(|_| match ramp {
+            Some(_) => ex.dst_buf(),
+            None => {
+              let mut b = ex.pool.pop().unwrap_or_default();
+              b.clear();
+              b.reserve(n);
+              b
+            }
           })
           .collect();
-        let any = inner.as_any();
-        let at = |r: &RSrc, i: usize| match r {
-          RSrc::S(s) => s[i],
-          RSrc::K(k) => *k,
-        };
-        let filled = match (any.downcast_ref::<RampCallable>(), &d.args[..]) {
-          (Some(ramp), [arg]) if arg.len() == 1 => match ex.resolve(arg[0]) {
+        let filled = match (ramp, &d.args[..]) {
+          (Some(ramp), [arg]) => match ex.resolve(arg[0]) {
             RSrc::S(xs) => {
-              ramp.fill_planes(xs, &mut outs);
+              ramp.par_fill_planes(xs, &mut outs);
               true
             }
             RSrc::K(k) => {
-              ramp.fill_planes(&[k], &mut outs);
-              for o in &mut outs {
-                let v = o[0];
-                o.resize(n, v);
+              let mut one = [0f32; 3];
+              let mut parts = one.each_mut().map(std::slice::from_mut);
+              ramp.fill_planes(&[k], &mut parts[..out_ar]);
+              for (o, v) in outs.iter_mut().zip(one) {
+                o.fill(v);
               }
               true
             }
@@ -5192,7 +5226,7 @@ fn exec(
               && let Some(SdfFn(sdf)) = any.downcast_ref() =>
           {
             let (x, y) = (ex.resolve(arg[0]), ex.resolve(arg[1]));
-            outs[0].extend((0..n).map(|i| sdf.eval(Vec2::new(at(&x, i), at(&y, i)))));
+            outs[0].extend((0..n).map(|i| sdf.eval(Vec2::new(x.at(i), y.at(i)))));
             true
           }
           _ => false,
@@ -5337,65 +5371,56 @@ fn exec(
     .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn exec_op(
-  ex: &mut Exec,
-  kind: OpKind,
-  buf: &mut Vec<f32>,
-  stolen: Option<u16>,
-  a: Src,
-  b: Src,
-  c: Src,
-  n: usize,
-) {
-  // When a src reg was stolen as dst, run the op in place over it.
-  let stolen_is = |s: Src| matches!((s, stolen), (Src::Reg(r), Some(st)) if r == st);
+impl OpKind {
+  /// Single-threaded µs per lane of the ops costly enough to spread across helpers; the rest
+  /// run at memory speed, where more threads don't help.
+  fn lane_us(self) -> Option<f32> {
+    use OpKind::*;
+    Some(match self {
+      Sin | Cos | SinStd | CosStd | Exp | Log2 | Ln | Log10 | Asin | Acos | Atan | Sigmoid => 0.01,
+      Tan | Sinh | Cosh | Tanh | Atan2 => 0.015,
+      Pow | SrgbDecode => 0.03,
+      _ => return None,
+    })
+  }
+}
 
+/// One op over a run of lanes: `out` is the dst's, each arg the matching lanes of a src (or
+/// `Out`, the src that `out` already holds).
+fn op_lanes(kind: OpKind, out: &mut [f32], a: Arg, b: Arg, c: Arg) {
   macro_rules! unary {
-    ($f:expr) => {{
-      if stolen_is(a) {
-        kern::map_in(buf, $f);
-      } else {
-        match ex.resolve(a) {
-          RSrc::S(s) => write_map(buf, s, $f),
-          RSrc::K(k) => {
-            let v = $f(k);
-            buf.clear();
-            buf.resize(n, v);
-          }
-        }
+    ($f:expr) => {
+      match a {
+        Arg::Out => kern::map_in(out, $f),
+        Arg::S(s) => kern::map_out(out, s, $f),
+        Arg::K(k) => out.fill($f(k)),
       }
-    }};
+    };
   }
   macro_rules! binary {
     ($f:expr) => {{
       let f = $f;
-      if stolen_is(a) {
-        match ex.resolve(b) {
-          RSrc::S(s) => kern::zip_in_a(buf, s, f),
-          RSrc::K(k) => kern::map_in(buf, |x| f(x, k)),
-        }
-      } else if stolen_is(b) {
-        match ex.resolve(a) {
-          RSrc::S(s) => kern::zip_in_b(s, buf, f),
-          RSrc::K(k) => kern::map_in(buf, |y| f(k, y)),
-        }
-      } else {
-        run_binary(buf, ex.resolve(a), ex.resolve(b), n, f);
+      match (a, b) {
+        (Arg::Out, Arg::S(s)) => kern::zip_in_a(out, s, f),
+        (Arg::Out, Arg::K(k)) => kern::map_in(out, |x| f(x, k)),
+        (Arg::S(s), Arg::Out) => kern::zip_in_b(s, out, f),
+        (Arg::K(k), Arg::Out) => kern::map_in(out, |y| f(k, y)),
+        (Arg::S(a), Arg::S(b)) => kern::zip_out(out, a, b, f),
+        (Arg::S(a), Arg::K(b)) => kern::map_out(out, a, |x| f(x, b)),
+        (Arg::K(a), Arg::S(b)) => kern::map_out(out, b, |x| f(a, x)),
+        (Arg::K(a), Arg::K(b)) => out.fill(f(a, b)),
+        (Arg::Out, Arg::Out) => unreachable!("a stolen reg has one use"),
       }
     }};
   }
   macro_rules! ternary {
     ($f:expr) => {{
       let f = $f;
-      if stolen_is(a) {
-        tern_in_place(buf, 0, ex.resolve(b), ex.resolve(c), f);
-      } else if stolen_is(b) {
-        tern_in_place(buf, 1, ex.resolve(a), ex.resolve(c), f);
-      } else if stolen_is(c) {
-        tern_in_place(buf, 2, ex.resolve(a), ex.resolve(b), f);
-      } else {
-        run_ternary(buf, ex.resolve(a), ex.resolve(b), ex.resolve(c), n, f);
+      match (a, b, c) {
+        (Arg::Out, x, y) => tern_in_place(out, 0, x.src(), y.src(), f),
+        (x, Arg::Out, y) => tern_in_place(out, 1, x.src(), y.src(), f),
+        (x, y, Arg::Out) => tern_in_place(out, 2, x.src(), y.src(), f),
+        (x, y, z) => run_ternary(out, x.src(), y.src(), z.src(), f),
       }
     }};
   }
@@ -5433,7 +5458,7 @@ fn exec_op(
     OpKind::Sub => binary!(sk::sub),
     OpKind::Mul => binary!(sk::mul),
     OpKind::Div => binary!(sk::div),
-    OpKind::Mod => binary!(sk::rem),
+    OpKind::Mod | OpKind::IRem => kern::rem(out, a, b, kind == OpKind::IRem),
     OpKind::Pow => binary!(sk::pow),
     OpKind::Atan2 => binary!(sk::atan2),
     OpKind::Min => binary!(sk::min),
@@ -5453,7 +5478,6 @@ fn exec_op(
     OpKind::LerpV => ternary!(sk::lerp_v),
     OpKind::Select => ternary!(kern::bitsel),
     OpKind::IMul => binary!(sk::imul),
-    OpKind::IRem => binary!(sk::irem),
     OpKind::BitAnd => binary!(sk::bit_and),
     OpKind::BitOr => binary!(sk::bit_or),
     OpKind::ToInt => unary!(sk::to_int),
@@ -6068,6 +6092,18 @@ fn compile(
     reg_last[r as usize] = u32::MAX;
   }
 
+  let mut dying: Vec<u16> = (0..n_regs as u16)
+    .filter(|&r| (reg_last[r as usize] as usize) < compiler.steps.len())
+    .collect();
+  dying.sort_by_key(|&r| reg_last[r as usize]);
+  let mut dying_end = vec![0u32; compiler.steps.len()];
+  for &r in &dying {
+    dying_end[reg_last[r as usize] as usize] += 1;
+  }
+  for i in 1..dying_end.len() {
+    dying_end[i] += dying_end[i - 1];
+  }
+
   // Peak live registers via step-order simulation, for the run-time memory gate.
   let mut live = vec![false; n_regs];
   let mut peak = 0u16;
@@ -6080,9 +6116,9 @@ fn compile(
         peak = peak.max(cur);
       }
     }
-    for (r, l) in live.iter_mut().enumerate() {
-      if *l && reg_last[r] == step_ix as u32 {
-        *l = false;
+    let lo = step_ix.checked_sub(1).map_or(0, |p| dying_end[p]);
+    for &r in &dying[lo as usize..dying_end[step_ix] as usize] {
+      if std::mem::take(&mut live[r as usize]) {
         cur -= 1;
       }
     }
@@ -6103,6 +6139,8 @@ fn compile(
       n_closest: compiler.n_closest,
       n_noise: compiler.n_noise,
       reg_last,
+      dying,
+      dying_end,
       out,
       peak_regs: peak.max(1),
       uses_uv: compiler.uses_uv,
@@ -6228,15 +6266,6 @@ fn plan_output_planes(
       plan.out_int,
     )),
   }
-}
-
-fn ix_planes(w: usize, h: usize) -> [Rc<Plane>; 2] {
-  let (mut xs, mut ys) = (Vec::with_capacity(w * h), Vec::with_capacity(w * h));
-  for y in 0..h {
-    xs.extend((0..w).map(|x| x as f32));
-    ys.resize(ys.len() + w, y as f32);
-  }
-  [Rc::new(Plane::adopt(xs)), Rc::new(Plane::adopt(ys))]
 }
 
 fn int_bounds_stale(plan: &Plan, vals: &[Value], (w, h): (usize, usize)) -> bool {
@@ -6595,7 +6624,7 @@ fn run_vectorized(
     return None;
   };
   let uv = plan.uses_uv.then(|| uv_planes_for(ctx, w, h));
-  let ix = plan.uses_ix.then(|| ix_planes(w, h));
+  let ix = plan.uses_ix.then(|| ix_planes_for(ctx, w, h));
   let profile = state.profile.get();
   let mut step_ms = Vec::new();
   let t0 = profile.then(now_ms);
@@ -7740,6 +7769,34 @@ h = texture(24, 20, |uv| fbm(pos=uv * 3.) * 0.6 + 0.2)
     assert_identical_outputs(&vec_ctx, &scalar_ctx);
     let reps = reports(&vec_ctx);
     assert_eq!(reps.iter().filter(|r| r.vectorized).count(), 5, "{reps:?}");
+  }
+
+  /// Planes of several helper chunks (ragged last one included) through every step that
+  /// spreads across helpers.
+  #[test]
+  fn chunked_steps_bit_identical() {
+    let src = r#"
+lin = color_ramp([srgb(0xff0000), srgb(0x00ff00), srgb(0x0000ff)], space="linear")
+lvl = ramp(stops=[[0., 0.], [0.4, 0.9], [1., 1.]], ease="smooth")
+src = texture(37, 29, |uv| v3(sin(uv.x * 9.), cos(uv.y * 7.), uv.x * uv.y))
+a = texture(150, 131, |uv| fbm(octaves=3, pos=uv * 5. + v2(fbm(pos=v3(uv.x, uv.y, 0.3) * 4.), 0.), tileable=true) + fbm(uv.x * 9.))
+b = texture(150, 131, |uv| sample(src, uv * 3.1 + 0.2) + sample(src, v2(uv.y, 0.4), filter="nearest") * 0.5)
+c = texture(150, 131, |uv| worley_noise(uv * 9.) + ridged_multifractal(v3(uv.x, uv.y, 0.5) * 4.) + curl_noise(uv * 3.).x)
+d = texture(150, 131, |uv, x, y| lin(fract(uv.x * 3. + uv.y)) * lvl(uv.y) + v3((x * 7 + y * 13) % 5, (uv.x * 9. - 4.) % 1.3, 7.5 % (uv.y - 0.5)))
+a | render_texture(name="a")
+b | render_texture(name="b")
+c | render_texture(name="c")
+d | render_texture(name="d")
+(a -> lin) | render_texture(name="e")
+texture(150, 131, |uv| {
+  s = sin(uv.x * 40.) * cos(uv.y * 31. + uv.x)
+  v3(pow(abs(s) + 0.1, uv.y * 3.), atan2(s, uv.x - 0.5), exp(s) + tanh(uv.y * 4. - 2.) + pow(2., s))
+}) | render_texture(name="f")
+"#;
+    let (vec_ctx, scalar_ctx) = eval_both(src);
+    assert_identical_outputs(&vec_ctx, &scalar_ctx);
+    let reps = reports(&vec_ctx);
+    assert_eq!(reps.iter().filter(|r| r.vectorized).count(), 6, "{reps:?}");
   }
 
   /// clamp() must never panic, whatever the bounds (std's clamp asserts min <= max).

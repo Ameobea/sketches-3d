@@ -13,7 +13,7 @@ use crate::{
   Vec2, Vec3,
 };
 
-const TILE: usize = 4096;
+pub(crate) const TILE: usize = 4096;
 /// Above this the `f32 -> i32` cell index and the float-modulo wrap stop being exact, so
 /// the tile falls back to the reference kernel.
 const COORD_LIMIT: f64 = 4_194_304.;
