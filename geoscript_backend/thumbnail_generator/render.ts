@@ -26,6 +26,27 @@ const BROWSER_ARGS = [
   '--ignore-gpu-blacklist',
 ];
 
+/**
+ * Browsers are pooled (one per concurrent render, so pages never share a GPU process) and serve one
+ * page at a time, keeping HTTP and compiled-shader caches across pages; `RENDER_REUSE_BROWSER=0`
+ * launches one per render instead. Origin storage is wiped before each navigation, and a closed
+ * page's renderer is killed: left alone it keeps burning a core for up to ~30 s. Idle browsers are
+ * closed after `IDLE_BROWSER_MS`.
+ */
+const REUSE_BROWSER = process.env.RENDER_REUSE_BROWSER !== '0';
+const MAX_PAGES_PER_BROWSER = 100;
+const IDLE_BROWSER_MS = 60_000;
+const idleBrowsers = new Map<string, Browser[]>();
+const pagesServed = new WeakMap<Browser, number>();
+const idleTimers = new WeakMap<Browser, NodeJS.Timeout>();
+
+const rendererPids = async (browser: Browser): Promise<number[]> => {
+  const cdp = await browser.target().createCDPSession();
+  const { processInfo } = await cdp.send('SystemInfo.getProcessInfo');
+  await cdp.detach();
+  return processInfo.filter(p => p.type === 'renderer').map(p => p.id);
+};
+
 interface CompositionRender {
   versionId: number;
   abortController: AbortController;
@@ -252,18 +273,29 @@ async function render(
   abortController: AbortController,
   opts: RenderOpts = {}
 ): Promise<RenderOutput> {
-  console.log('Launching browser...');
-  const browser: Browser = await puppeteer.launch({
-    args: [
-      ...BROWSER_ARGS,
-      ...(opts.bench ? BENCH_ARGS : []),
-      // Dev pages live on localhost, so the policy is prod-only.
-      ...(opts.allowLocalhost ? [] : POLICY_ARGS),
-    ],
-  });
+  const args = [
+    ...BROWSER_ARGS,
+    ...(opts.bench ? BENCH_ARGS : []),
+    // Dev pages live on localhost, so the policy is prod-only.
+    ...(opts.allowLocalhost ? [] : POLICY_ARGS),
+  ];
+  const poolKey = args.join(' ');
+  const pooled = REUSE_BROWSER ? idleBrowsers.get(poolKey)?.pop() : undefined;
+  if (pooled) clearTimeout(idleTimers.get(pooled));
+  else console.log('Launching browser...');
+  const browser: Browser =
+    pooled ??
+    (await puppeteer.launch({
+      // Over a pipe, Chrome exits when this process does, however it dies.
+      pipe: true,
+      // Without a spare renderer, the page's renderer is the one that appears after `before`.
+      args: REUSE_BROWSER ? [...args, '--disable-features=SpareRendererForSitePerProcess'] : args,
+    }));
+  const before = REUSE_BROWSER ? new Set(await rendererPids(browser)) : null;
+  let page: Page | null = null;
 
   try {
-    const page = await browser.newPage();
+    page = await browser.newPage();
     const {
       promise: renderReadyPromise,
       getDiagnostics,
@@ -278,6 +310,14 @@ async function render(
 
     if (opts.beforeNavigate) {
       await opts.beforeNavigate(page);
+    }
+    if (REUSE_BROWSER) {
+      const cdp = await page.createCDPSession();
+      await cdp.send('Storage.clearDataForOrigin', {
+        origin: new URL(url).origin,
+        storageTypes: 'cookies,file_systems,indexeddb,local_storage,cache_storage,service_workers',
+      });
+      await cdp.detach();
     }
 
     try {
@@ -299,7 +339,8 @@ async function render(
       }
 
       console.log('Taking screenshot...');
-      const screenshotBuffer = await page.screenshot();
+      // Re-encoded below, so the capture's own PNG settings don't reach the output bytes.
+      const screenshotBuffer = await page.screenshot({ optimizeForSpeed: true });
 
       const encode = opts.encode ?? (raw => sharp(raw).avif({ quality: 70, effort: 7 }).toBuffer());
       const encoded = await encode(screenshotBuffer);
@@ -317,8 +358,34 @@ async function render(
       dispose();
     }
   } finally {
-    console.log('Closing browser...');
-    await browser.close();
+    if (before) {
+      const mine = (await rendererPids(browser).catch(() => [])).filter(p => !before.has(p));
+      await Promise.race([page?.close(), new Promise(r => setTimeout(r, 2000))]).catch(() => {});
+      for (const pid of mine) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {}
+      }
+      const served = (pagesServed.get(browser) ?? 0) + 1;
+      pagesServed.set(browser, served);
+      if (browser.connected && served < MAX_PAGES_PER_BROWSER) {
+        idleBrowsers.set(poolKey, [...(idleBrowsers.get(poolKey) ?? []), browser]);
+        const timer = setTimeout(() => {
+          idleBrowsers.set(
+            poolKey,
+            (idleBrowsers.get(poolKey) ?? []).filter(b => b !== browser)
+          );
+          void browser.close().catch(() => {});
+        }, IDLE_BROWSER_MS);
+        timer.unref();
+        idleTimers.set(browser, timer);
+      } else {
+        await browser.close();
+      }
+    } else {
+      console.log('Closing browser...');
+      await browser.close();
+    }
   }
 }
 
@@ -584,6 +651,12 @@ app.post('/convert-to-avif', imageBodyParser, async (req: Request, res: Response
     }
   }
 });
+
+// Puppeteer's own SIGTERM/SIGINT handlers close browsers but keep the process alive, holding the
+// port; every browser is on a pipe, so exiting takes them all down.
+for (const sig of ['SIGTERM', 'SIGINT'] as const) {
+  process.on(sig, () => process.exit(0));
+}
 
 app.listen(port, () => {
   console.log(`Screenshot service listening at http://localhost:${port}`);

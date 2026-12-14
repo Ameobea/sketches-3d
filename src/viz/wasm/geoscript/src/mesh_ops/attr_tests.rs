@@ -1292,8 +1292,7 @@ fn crease_caches_fuzz() {
     .ok()
     .and_then(|s| s.parse().ok())
     .unwrap_or(12);
-  let mut skipped = 0;
-  for seed in 0..n_seeds {
+  let skips_seed = |seed: u64| {
     let mut rng = rand_pcg::Pcg32::new(0xc7ea5e ^ seed, 0xf1e1d ^ (seed << 11));
     let mut num = |lo: f32, hi: f32| format!("{:?}", lo + rng.random::<f32>() * (hi - lo));
     let mut field = |x: &str, z: &str| {
@@ -1340,15 +1339,40 @@ fn crease_caches_fuzz() {
       mesh_digest(&src, &["m"], true),
       mesh_digest(&src, &["m"], false),
     ) {
-      (Ok(a), Ok(b)) => assert!(a.1 == b.1, "seed {seed}: meshes differ\n{src}"),
-      (Err(_), Err(_)) => skipped += 1,
+      (Ok(a), Ok(b)) => {
+        assert!(a.1 == b.1, "seed {seed}: meshes differ\n{src}");
+        false
+      }
+      (Err(_), Err(_)) => true,
       (a, b) => panic!(
         "seed {seed}: one path failed: {:?} / {:?}\n{src}",
         a.err(),
         b.err()
       ),
     }
-  }
+  };
+  // Each seed is its own interpreter, so they spread over a few threads.
+  let next = std::sync::atomic::AtomicU64::new(0);
+  let skipped: u64 = std::thread::scope(|s| {
+    let workers: Vec<_> = (0..n_seeds.min(8))
+      .map(|_| {
+        s.spawn(|| {
+          let mut skipped = 0;
+          loop {
+            let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if seed >= n_seeds {
+              return skipped;
+            }
+            skipped += skips_seed(seed) as u64;
+          }
+        })
+      })
+      .collect();
+    workers
+      .into_iter()
+      .map(|w| w.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+      .sum()
+  });
   assert!(
     skipped * 4 < n_seeds.max(4),
     "{skipped}/{n_seeds} programs failed on both paths"

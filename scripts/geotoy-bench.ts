@@ -20,12 +20,19 @@
  * probe fails with nothing edited, the dev server is serving stale modules: restart it.
  *
  *   bun scripts/geotoy-bench.ts run --out bench_results/<label> [--target dev|prod] [--ids 100-136,140]
- *       [--iterations 5] [--min-time 2] [--max-iterations 50] [--warmup 2] [--mode cold|warm] [--render] [--trace] [--tab <name>]
- *       [--timeout <s>] [--db <path>] [--service <url>] [--resume] [--history <dir>]
+ *       [--iterations 3] [--min-time 1] [--max-iterations 30] [--warmup 0] [--warmup-time 0.5] [--mode cold|warm] [--render]
+ *       [--trace] [--tab <name>] [--timeout <s>] [--db <path>] [--service <url>] [--resume] [--history <dir>]
+ *       [--service-b <url> --out-b <dir>]
  *   bun scripts/geotoy-bench.ts summary <dir|record.json>
  *   bun scripts/geotoy-bench.ts compare <baseline> <candidate> [--metric eval|wall|...]
  *   bun scripts/geotoy-bench.ts history [<dir>] [--metric eval|wall|...]
  *   bun scripts/geotoy-bench.ts chart [<dir>] [--out <file.html>] [--metric eval|wall|...]
+ *
+ * `--warmup-time` keeps warming until the boot run plus warmups have spent that much eval time, so
+ * millisecond compositions tier up while multi-second ones skip warmup entirely.
+ * `--service-b` benches every composition against a second render service (e.g. one pointed at a
+ * worktree's dev server) right after (or before, alternating) the first, so machine drift between
+ * the two sides cancels; `compare <out> <out-b>` then reads as an interleaved A/B.
  */
 import { Database } from 'bun:sqlite';
 import { createHash } from 'crypto';
@@ -46,7 +53,7 @@ const PROD_PROXY_TIMEOUT_MS = 15 * 60_000;
 const PROD_HOST = 'debian@ameo.dev';
 const PROBE_TIMEOUT_MS = 90_000;
 /** Dev-DB compositions that never finish inside the timeout (10 min each by default), so a
- *  run only waits on them. Naming one in `--ids` still runs it. */
+ *  run only waits on them. Naming one in `--ids` (not via a range) still runs it. */
 const DEV_NEVER_FINISH = new Set([64, 75]);
 
 const args = process.argv.slice(2);
@@ -413,11 +420,15 @@ const runCommand = async () => {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (prod) headers['X-CLI-Token'] = cliToken();
   const historyDir = optVal('--history') ?? (prod ? HISTORY_DIR : null);
-  const iterations = Number(optVal('--iterations') ?? 5);
+  const iterations = Number(optVal('--iterations') ?? 3);
   // hyperfine-style: keep sampling until the timed eval time reaches this, capped.
-  const minTimeMs = Number(optVal('--min-time') ?? 2) * 1000;
-  const maxIterations = Number(optVal('--max-iterations') ?? 50);
-  const warmup = Number(optVal('--warmup') ?? 2);
+  const minTimeMs = Number(optVal('--min-time') ?? 1) * 1000;
+  const maxIterations = Number(optVal('--max-iterations') ?? 30);
+  // A deployed frontend that predates `warmupMinMs` would otherwise get no warmup at all.
+  const warmup = Number(optVal('--warmup') ?? (prod ? 2 : 0));
+  const warmupMinMs = Number(optVal('--warmup-time') ?? 0.5) * 1000;
+  const serviceB = optVal('--service-b');
+  const outDirB = serviceB ? (optVal('--out-b') ?? die('--service-b needs --out-b')) : null;
   const mode = (optVal('--mode') ?? 'cold') as 'cold' | 'warm';
   const render = has('--render');
   const trace = has('--trace');
@@ -427,14 +438,22 @@ const runCommand = async () => {
     prod ? PROD_PROXY_TIMEOUT_MS - 30_000 : Infinity
   );
   const only = optVal('--ids') ? new Set(parseIds(optVal('--ids')!)) : null;
+  const named = new Set(
+    (optVal('--ids') ?? '')
+      .split(',')
+      .filter(p => /^\d+$/.test(p.trim()))
+      .map(Number)
+  );
   const singleRunIds = optVal('--single-run-ids') ? parseIds(optVal('--single-run-ids')!) : [];
   const resume = has('--resume');
   if (!Number.isInteger(iterations) || iterations < 1) die('--iterations must be a positive integer');
   if (!(minTimeMs >= 0) || !Number.isInteger(maxIterations) || maxIterations < iterations)
     die('--min-time must be >= 0 and --max-iterations >= --iterations');
   if (!Number.isInteger(warmup) || warmup < 0) die('--warmup must be a non-negative integer');
+  if (!(warmupMinMs >= 0)) die('--warmup-time must be >= 0');
   if (mode !== 'cold' && mode !== 'warm') die('--mode must be cold or warm');
   mkdirSync(outDir, { recursive: true });
+  if (outDirB) mkdirSync(outDirB, { recursive: true });
 
   const rows = (
     new Database(dbPath, { readonly: true })
@@ -444,7 +463,7 @@ const runCommand = async () => {
          ORDER BY c.id`
       )
       .all() as Row[]
-  ).filter(r => (only ? only.has(r.id) : prod || !DEV_NEVER_FINISH.has(r.id)));
+  ).filter(r => (!only || only.has(r.id)) && (prod || named.has(r.id) || !DEV_NEVER_FINISH.has(r.id)));
   if (!rows.length) die('no compositions matched');
 
   const config = {
@@ -453,6 +472,7 @@ const runCommand = async () => {
     minTimeMs,
     maxIterations,
     warmup,
+    warmupMinMs,
     mode,
     render,
     trace,
@@ -488,6 +508,7 @@ const runCommand = async () => {
       'minTimeMs',
       'maxIterations',
       'warmup',
+      'warmupMinMs',
       'mode',
       'render',
       'trace',
@@ -498,6 +519,22 @@ const runCommand = async () => {
         die(`Cannot resume: ${key} changed.`);
     }
   }
+  const sides = [{ service, outDir, report }];
+  if (serviceB) {
+    // Side B's frontend serves some other build, which this script can't see.
+    const reportB: Report = {
+      ...report,
+      label: basename(outDirB!),
+      config: { ...config, service: serviceB },
+      wasm: { sha256: 'unknown (side B)', bytes: 0, mtime: '' },
+      assets: undefined,
+      compositions: [],
+    };
+    if (resume && existsSync(join(outDirB!, 'report.json')))
+      reportB.build = loadReport(outDirB!).build ?? null;
+    sides.push({ service: serviceB, outDir: outDirB!, report: reportB });
+  }
+  type Side = (typeof sides)[number];
   const provenance = prod
     ? `prod via ${service}; deployed ${report.deployed?.dream ?? '?'}`
     : `wasm ${report.wasm.sha256} @ ${report.git.head}${report.git.dirty ? ' dirty' : ''}`;
@@ -505,14 +542,16 @@ const runCommand = async () => {
     `benching ${rows.length} compositions → ${outDir}  (${mode}, ${warmup} warmup + ${iterations}..${maxIterations} timed, ≥${minTimeMs / 1000}s${trace ? ', traced' : ''}; ${provenance})`
   );
 
-  const entryPath = (id: number) => join(outDir, `${id}.bench.json`);
+  const entryPath = (side: Side, id: number) => join(side.outDir, `${id}.bench.json`);
   const flush = (totalElapsedMs: number) => {
-    report.summary = buildSummary(report.compositions, totalElapsedMs);
-    writeFileSync(join(outDir, 'report.json'), JSON.stringify(report, null, 2));
+    for (const { report, outDir } of sides) {
+      report.summary = buildSummary(report.compositions, totalElapsedMs);
+      writeFileSync(join(outDir, 'report.json'), JSON.stringify(report, null, 2));
+    }
   };
 
   // A trivial program through the same path tells a broken frontend from a slow composition.
-  const probe = async (): Promise<string | null> => {
+  const probe = async (service: string): Promise<string | null> => {
     const node = { id: 'r', name: '_root', source: 'box(1) | render', instances: [], children: [] };
     const tree = { version: 1, rootId: 'r', globalsSource: '', nodes: { r: node } };
     const body = JSON.stringify({
@@ -521,7 +560,15 @@ const runCommand = async () => {
       options: {
         dev: !prod,
         timeoutMs: PROBE_TIMEOUT_MS,
-        bench: { iterations: 1, minTimeMs: 0, maxIterations: 1, warmup: 0, mode, render: false },
+        bench: {
+          iterations: 1,
+          minTimeMs: 0,
+          maxIterations: 1,
+          warmup: 0,
+          warmupMinMs: 0,
+          mode,
+          render: false,
+        },
       },
     });
     try {
@@ -533,8 +580,8 @@ const runCommand = async () => {
       return err instanceof Error ? err.message : String(err);
     }
   };
-  const dieIfFrontendBroken = async (when: string) => {
-    const error = await probe();
+  const dieIfFrontendBroken = async (when: string, service: string) => {
+    const error = await probe(service);
     if (error == null) {
       return;
     }
@@ -553,14 +600,15 @@ const runCommand = async () => {
   if (!prod) {
     await dieIfServedWasmIsStale(report.wasm.sha256);
   }
-  await dieIfFrontendBroken('before the run');
-  for (const row of rows) {
+  for (const side of sides) await dieIfFrontendBroken('before the run', side.service);
+  for (const [rowIdx, row] of rows.entries()) {
     if (!prod && JSON.stringify(assetInfo()) !== JSON.stringify(report.assets)) {
       flush(Date.now() - t0);
       die('Benchmark assets changed during the run; stopping to avoid mixed measurements.');
     }
-    if (resume && existsSync(entryPath(row.id))) {
-      report.compositions.push(JSON.parse(readFileSync(entryPath(row.id), 'utf8')));
+    if (resume && sides.every(side => existsSync(entryPath(side, row.id)))) {
+      for (const side of sides)
+        side.report.compositions.push(JSON.parse(readFileSync(entryPath(side, row.id), 'utf8')));
       console.log(`↻ ${row.id} ${row.title} (resumed)`);
       continue;
     }
@@ -582,85 +630,92 @@ const runCommand = async () => {
           minTimeMs: singleRunIds.includes(row.id) ? 0 : minTimeMs,
           maxIterations,
           warmup: singleRunIds.includes(row.id) ? 0 : warmup,
+          warmupMinMs: singleRunIds.includes(row.id) ? 0 : warmupMinMs,
           mode,
           render,
         },
         trace,
       },
     };
-    const started = Date.now();
-    let entry: CompEntry;
-    // Page-load failures (cert verifier swaps, closed connections) are transient; retry once.
-    for (let attempt = 0; ; attempt++) {
-      try {
-        const res = await fetch(service, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(payload),
-          signal: AbortSignal.timeout(timeoutMs + 60_000),
-        });
-        if (!res.ok) throw new Error(`${res.status}: ${(await res.text().catch(() => '')).slice(0, 2000)}`);
-        // The service streams keep-alive whitespace and reports failures in-band.
-        const { bench, traceGz, error } = (await res.json()) as {
-          bench?: BenchEnvelope;
-          traceGz: string | null;
-          error?: string;
-        };
-        if (!bench) throw new Error(error ?? 'no bench payload in response');
-        if (report.build == null && bench.build) {
-          report.build = bench.build;
-          console.log(`  frontend build: ${bench.build}`);
+    for (const side of rowIdx % 2 ? [...sides].reverse() : sides) {
+      const { service, report } = side;
+      const tag = sides.length > 1 ? `${side === sides[0] ? 'A' : 'B'} ` : '';
+      const started = Date.now();
+      let entry: CompEntry;
+      // Page-load failures (cert verifier swaps, closed connections) are transient; retry once.
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const res = await fetch(service, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(payload),
+            signal: AbortSignal.timeout(timeoutMs + 60_000),
+          });
+          if (!res.ok) throw new Error(`${res.status}: ${(await res.text().catch(() => '')).slice(0, 2000)}`);
+          // The service streams keep-alive whitespace and reports failures in-band.
+          const { bench, traceGz, error } = (await res.json()) as {
+            bench?: BenchEnvelope;
+            traceGz: string | null;
+            error?: string;
+          };
+          if (!bench) throw new Error(error ?? 'no bench payload in response');
+          if (report.build == null && bench.build) {
+            report.build = bench.build;
+            console.log(`  frontend build: ${bench.build}`);
+          }
+          let traceFile: string | null = null;
+          if (traceGz) {
+            traceFile = `${row.id}.trace.json.gz`;
+            writeFileSync(join(outDir, traceFile), Buffer.from(traceGz, 'base64'));
+          }
+          entry = {
+            id: row.id,
+            title: row.title,
+            ok: true,
+            elapsedMs: Date.now() - started,
+            trace: traceFile,
+            ...bench,
+            summary: summarizeRuns(bench.runs),
+            retriesDuringTimed: bench.runs.reduce((n, r) => n + r.asyncDepRetries, 0),
+          };
+          const s = entry.summary;
+          const tabs = entry.tabsRun.length > 1 ? `  [${entry.tabsRun.join(', ')}]` : '';
+          console.log(
+            `✓ ${tag}${row.id} ${row.title}  eval ${fmtMs(s.eval.median)} ±${fmtMs(s.eval.mad)} (min ${fmtMs(s.eval.min)})  wall ${fmtMs(s.wall.median)}  boot ${fmtMs(entry.bootMs)}${tabs}${entry.retriesDuringTimed ? '  !retries' : ''}  ${fmtMs(entry.elapsedMs)}`
+          );
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          if (attempt === 0 && /net::ERR_/.test(message)) {
+            console.log(`↻ ${tag}${row.id} ${row.title}: ${message.split('\n')[0].slice(0, 120)} — retrying`);
+            continue;
+          }
+          entry = {
+            id: row.id,
+            title: row.title,
+            ok: false,
+            error: message,
+            elapsedMs: Date.now() - started,
+          };
+          console.log(`✗ ${tag}${row.id} ${row.title}: ${entry.error.split('\n')[0].slice(0, 200)}`);
         }
-        let traceFile: string | null = null;
-        if (traceGz) {
-          traceFile = `${row.id}.trace.json.gz`;
-          writeFileSync(join(outDir, traceFile), Buffer.from(traceGz, 'base64'));
-        }
-        entry = {
-          id: row.id,
-          title: row.title,
-          ok: true,
-          elapsedMs: Date.now() - started,
-          trace: traceFile,
-          ...bench,
-          summary: summarizeRuns(bench.runs),
-          retriesDuringTimed: bench.runs.reduce((n, r) => n + r.asyncDepRetries, 0),
-        };
-        const s = entry.summary;
-        const tabs = entry.tabsRun.length > 1 ? `  [${entry.tabsRun.join(', ')}]` : '';
-        console.log(
-          `✓ ${row.id} ${row.title}  eval ${fmtMs(s.eval.median)} ±${fmtMs(s.eval.mad)} (min ${fmtMs(s.eval.min)})  wall ${fmtMs(s.wall.median)}  boot ${fmtMs(entry.bootMs)}${tabs}${entry.retriesDuringTimed ? '  !retries' : ''}  ${fmtMs(entry.elapsedMs)}`
-        );
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        if (attempt === 0 && /net::ERR_/.test(message)) {
-          console.log(`↻ ${row.id} ${row.title}: ${message.split('\n')[0].slice(0, 120)} — retrying`);
-          continue;
-        }
-        entry = {
-          id: row.id,
-          title: row.title,
-          ok: false,
-          error: message,
-          elapsedMs: Date.now() - started,
-        };
-        console.log(`✗ ${row.id} ${row.title}: ${entry.error.split('\n')[0].slice(0, 200)}`);
+        break;
       }
-      break;
-    }
-    if (!entry.ok) {
-      if (!prod) {
-        await dieIfServedWasmIsStale(report.wasm.sha256);
+      if (!entry.ok) {
+        if (!prod) {
+          await dieIfServedWasmIsStale(report.wasm.sha256);
+        }
+        await dieIfFrontendBroken(`after ${row.id} failed`, service);
       }
-      await dieIfFrontendBroken(`after ${row.id} failed`);
+      writeFileSync(entryPath(side, row.id), JSON.stringify(entry, null, 2));
+      report.compositions.push(entry);
+      flush(Date.now() - t0);
     }
-    writeFileSync(entryPath(row.id), JSON.stringify(entry, null, 2));
-    report.compositions.push(entry);
-    flush(Date.now() - t0);
   }
   flush(Date.now() - t0);
-  printTable(report.compositions);
-  printSummary(report);
+  for (const { report } of sides) {
+    printTable(report.compositions);
+    printSummary(report);
+  }
   if (historyDir) writeHistory(report, historyDir);
 };
 

@@ -139,7 +139,15 @@ build-geoscript-repl:
   WASM_OPT_MODE=dev ./optimize-wasm.sh ./build/geoscript_repl_bg.wasm
   cp ./build/geoscript_repl* ../wasmComp
 
+# `release-fast` + full wasm-opt: what local perf work and benches run. `build` is what ships.
 build-geoscript-repl-release:
+  RUSTFLAGS="{{repl_rustflags}}" cargo build --profile release-fast {{repl_cargo}}
+  wasm-bindgen {{repl_out}}/release-fast/geoscript_repl.wasm --target web --remove-producers-section --out-dir ./build
+  WASM_OPT_MODE=perf ./optimize-wasm.sh ./build/geoscript_repl_bg.wasm
+  cp ./build/geoscript_repl* ../wasmComp
+
+# The exact blob `build` ships (fat LTO, one codegen unit), for confirming a perf result.
+build-geoscript-repl-prod:
   RUSTFLAGS="{{repl_rustflags}}" cargo build --release {{repl_cargo}}
   wasm-bindgen {{repl_out}}/release/geoscript_repl.wasm --target web --remove-producers-section --out-dir ./build
   ./optimize-wasm.sh ./build/geoscript_repl_bg.wasm

@@ -14,6 +14,9 @@ RUN apt-get update \
   && chown -R pptruser:pptruser /home/pptruser \
   && apt-get clean && rm -rf /var/lib/apt/lists/*
 
+# Prod requests are sparse: no point keeping idle browsers around between them.
+ENV RENDER_REUSE_BROWSER=0
+
 USER pptruser
 COPY --chown=pptruser:pptruser . .
 

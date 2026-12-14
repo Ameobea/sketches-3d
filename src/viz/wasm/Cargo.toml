@@ -31,6 +31,15 @@ debug = 1
 codegen-units = 1
 lto = "fat"
 
+# Local stand-in for `release`: ~16s vs ~66s of cargo per geoscript edit (both of release's LLVM
+# stages are single-threaded). Corpus eval lands ~2% above `release` in sum, single comps up to
+# ~10% (48, 190). `incremental` here would cost another ~8% runtime.
+[profile.release-fast]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+debug = 0
+
 [profile.dev]
 debug-assertions = true
 

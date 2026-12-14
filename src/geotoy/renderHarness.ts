@@ -10,6 +10,8 @@ import type { MeshScene } from 'src/geotoy/modes/mesh/meshScene.svelte';
 import type { TextureMode } from 'src/geotoy/modes/texture/textureMode.svelte';
 import type { ConstEvalCacheStats, RunPhases } from 'src/geoscript/runner/types';
 
+const MAX_WARMUP = 20;
+
 export interface BenchRequest {
   /** Minimum timed iterations, after the boot run and warmup. */
   iterations: number;
@@ -20,6 +22,9 @@ export interface BenchRequest {
   maxIterations?: number;
   /** Untimed iterations after the boot run (JIT warmup; the boot run already loaded async deps). */
   warmup: number;
+  /** Keep warming past `warmup` until the boot run's eval plus the warmups' reaches this (capped at
+   *  `MAX_WARMUP`), so short compositions tier up and long ones, warmed by the boot run, skip it. */
+  warmupMinMs?: number;
   /** `cold` clears every cross-run cache (const-eval, module exports, Clipper2 memos) before each run. */
   mode: 'cold' | 'warm';
   /** Also wait for materials and render one frame after each timed run. */
@@ -162,8 +167,11 @@ export const startRenderHarness = ({
     };
 
     const warmupRuns: BenchSample[] = [];
-    for (let i = 0; i < req.warmup; i++) {
-      warmupRuns.push(await sample(`bench:warmup:${i}`));
+    let warmEvalMs = boot.result.stats.phases.eval;
+    for (let i = 0; i < req.warmup || (warmEvalMs < (req.warmupMinMs ?? 0) && i < MAX_WARMUP); i++) {
+      const s = await sample(`bench:warmup:${i}`);
+      warmupRuns.push(s);
+      warmEvalMs += s.phases.eval;
     }
     // The render service starts CDP tracing here so the trace covers only timed runs.
     await (window as any).onBenchPhase?.('timed');
