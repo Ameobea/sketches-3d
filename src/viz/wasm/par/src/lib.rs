@@ -701,15 +701,25 @@ pub fn par_plane_chunks(
   f: impl Fn(usize, &mut [&mut [f32]]) + Sync,
 ) {
   let n = planes.first().map_or(0, Vec::len);
-  assert!(planes.len() <= 4 && planes.iter().all(|p| p.len() == n));
+  assert!(planes.iter().all(|p| p.len() == n));
   let slots: Vec<Out<f32>> = planes.iter_mut().map(|p| Out(p.as_mut_ptr())).collect();
   par_for(n.div_ceil(len), 1, |r| {
+    // No allocation per piece for the usual few planes: every helper would meet at the allocator.
+    let (mut few, mut many): ([&mut [f32]; 8], Vec<&mut [f32]>) = Default::default();
     for start in r.map(|c| c * len) {
-      let mut parts: [&mut [f32]; 4] = Default::default();
-      for (part, slot) in parts.iter_mut().zip(&slots) {
-        *part = unsafe { std::slice::from_raw_parts_mut(slot.0.add(start), len.min(n - start)) };
+      let part = |slot: &Out<f32>| unsafe {
+        std::slice::from_raw_parts_mut(slot.0.add(start), len.min(n - start))
+      };
+      if slots.len() <= few.len() {
+        for (o, slot) in few.iter_mut().zip(&slots) {
+          *o = part(slot);
+        }
+        f(start, &mut few[..slots.len()])
+      } else {
+        many.clear();
+        many.extend(slots.iter().map(part));
+        f(start, &mut many)
       }
-      f(start, &mut parts[..slots.len()])
     }
   });
 }

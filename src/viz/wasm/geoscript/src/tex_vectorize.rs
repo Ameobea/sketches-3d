@@ -22,12 +22,16 @@ use crate::{
     ArrayLiteralElem, BinOp, CaptureFrom, DestructurePattern, Expr, FunctionCall,
     FunctionCallTarget, MapLiteralEntry, PrefixOp, ResolvedBody, Statement, VarRes,
   },
-  builtins::{fn_defs::fn_sigs, ramp::RampCallable, resolve_tile_period, tex_kernels as kern},
+  builtins::{
+    fn_defs::fn_sigs,
+    ramp::{RampCallable, SyncRamp},
+    resolve_tile_period, tex_kernels as kern,
+  },
   get_args,
   noise::{self, RangeFunction, WorleyReturnType},
   noise_batch,
   path::PathFn,
-  sdf2d::SdfFn,
+  sdf2d::{SdfFn, SyncSdf},
   seq::EagerSeq,
   seq_as_eager,
   ty::TypeHint,
@@ -37,7 +41,6 @@ use crate::{
 
 pub(crate) const MIN_TEXELS: usize = 64;
 const MAX_CACHED_PLANS: usize = 512;
-const REG_BYTE_BUDGET: u64 = 512 << 20;
 /// Bail once a body's counters approach the `u16` register/uniform index space.
 const MAX_PLAN_SLOTS: usize = 60_000;
 /// Longest sequence a texel body may loop over (each element unrolls its body once).
@@ -372,8 +375,9 @@ struct FbmStep {
 }
 
 enum DynCallee {
-  /// Literal callable baked into the AST; identity-stable across invocations.
-  Baked(Rc<Callable>),
+  /// Literal callable baked into the AST (index into `Plan::baked`); identity-stable across
+  /// invocations.
+  Baked(u16),
   /// Re-fetched per run from the uniform table (validated by `UniShape::Dynamic`).
   Uni(u16),
 }
@@ -496,6 +500,7 @@ pub(crate) struct Plan {
   /// Non-output registers ordered by `reg_last`; step `i`'s end at `dying_end[i]`.
   dying: Vec<u16>,
   dying_end: Vec<u32>,
+  baked: Vec<Rc<Callable>>,
   out: PlanOut,
   /// Diagnostics: ops folded at emission, ops answered by CSE, steps removed as dead.
   n_folded: u16,
@@ -1041,6 +1046,7 @@ struct CFrame {
 struct Compiler<'a> {
   ctx: &'a EvalCtx,
   steps: Vec<Step>,
+  baked: Vec<Rc<Callable>>,
   unis: Vec<UniStep>,
   /// Compile-run uniform values, parallel to `unis`; doubles as the first run's table.
   uni_vals: Vec<Value>,
@@ -2039,7 +2045,10 @@ impl<'a> Compiler<'a> {
         }
         let callee = match callee_uix {
           Some(uix) => DynCallee::Uni(uix),
-          None => DynCallee::Baked(Rc::clone(callable)),
+          None => {
+            self.baked.push(Rc::clone(callable));
+            DynCallee::Baked(self.baked.len() as u16 - 1)
+          }
         };
         self.push_step(Step::Dyn(DynStep {
           callee,
@@ -4753,15 +4762,9 @@ fn resolve_octaves(vals: &[Value], params: &[u16]) -> Option<FbmResolved> {
 // ---------------------------------------------------------------------------------------
 
 use kern::Arg;
+use mesh::bvh::SyncBvh;
 
 impl<'a> Arg<'a> {
-  fn lanes(self, lo: usize, len: usize) -> Self {
-    match self {
-      Arg::S(s) => Arg::S(&s[lo..lo + len]),
-      other => other,
-    }
-  }
-
   fn src(self) -> RSrc<'a> {
     match self {
       Arg::S(s) => RSrc::S(s),
@@ -4794,13 +4797,13 @@ const WORLEY_US: f32 = 0.05;
 const NOISE_OCTAVE_US: f32 = 0.012;
 
 struct Exec<'a> {
+  t: &'a Tile<'a>,
+  /// The tile: lanes `lo..lo + n` of every plane.
+  lo: usize,
   n: usize,
   regs: Vec<Option<Vec<f32>>>,
+  /// Every buffer here and in `regs` holds at least `EXEC_TILE` lanes.
   pool: Vec<Vec<f32>>,
-  uni: &'a UniRun,
-  input: &'a [Rc<Plane>],
-  uv: Option<&'a [Rc<Plane>; 2]>,
-  ix: Option<&'a [Rc<Plane>; 2]>,
 }
 
 enum ExecErr {
@@ -4819,10 +4822,10 @@ impl<'a> Exec<'a> {
   fn resolve(&self, s: Src) -> RSrc<'_> {
     match s {
       Src::Reg(r) => RSrc::S(self.regs[r as usize].as_ref().unwrap()),
-      Src::In(c) => RSrc::S(&self.input[c as usize]),
-      Src::Uv(c) => RSrc::S(&self.uv.unwrap()[c as usize]),
-      Src::Ix(c) => RSrc::S(&self.ix.unwrap()[c as usize]),
-      Src::Uni(uix, c) => RSrc::K(self.uni.chans[uix as usize][c as usize]),
+      Src::In(c) => RSrc::S(&self.t.input[c as usize][self.lo..self.lo + self.n]),
+      Src::Uv(c) => RSrc::S(&self.t.uv.unwrap()[c as usize][self.lo..self.lo + self.n]),
+      Src::Ix(c) => RSrc::S(&self.t.ix.unwrap()[c as usize][self.lo..self.lo + self.n]),
+      Src::Uni(uix, c) => RSrc::K(self.t.chans[uix as usize][c as usize]),
       Src::Const(k) => RSrc::K(k),
     }
   }
@@ -4834,14 +4837,16 @@ impl<'a> Exec<'a> {
   /// Grab a destination buffer: a dying `Reg` src's buffer when possible (in-place), else
   /// `dst_buf`. A reg appearing in more
   /// than one src slot can't be stolen — the other read would alias the freed slot.
-  fn grab_dst(&mut self, plan: &Plan, step_ix: u32, srcs: &[Src]) -> (Vec<f32>, Option<u16>) {
+  fn grab_dst(&mut self, step_ix: u32, srcs: &[Src]) -> (Vec<f32>, Option<u16>) {
     for s in srcs {
       if let Src::Reg(r) = s {
         let n_uses = srcs
           .iter()
           .filter(|o| matches!(o, Src::Reg(x) if x == r))
           .count();
-        if n_uses == 1 && plan.reg_last[*r as usize] == step_ix && self.regs[*r as usize].is_some()
+        if n_uses == 1
+          && self.t.reg_last[*r as usize] == step_ix
+          && self.regs[*r as usize].is_some()
         {
           let buf = self.regs[*r as usize].take().unwrap();
           return (buf, Some(*r));
@@ -4851,11 +4856,12 @@ impl<'a> Exec<'a> {
     (self.dst_buf(), None)
   }
 
-  fn release_dead(&mut self, plan: &Plan, step_ix: u32) {
+  fn release_dead(&mut self, step_ix: u32) {
+    let t = self.t;
     let lo = step_ix
       .checked_sub(1)
-      .map_or(0, |p| plan.dying_end[p as usize]);
-    for &r in &plan.dying[lo as usize..plan.dying_end[step_ix as usize] as usize] {
+      .map_or(0, |p| t.dying_end[p as usize]);
+    for &r in &t.dying[lo as usize..t.dying_end[step_ix as usize] as usize] {
       if let Some(buf) = self.regs[r as usize].take() {
         self.pool.push(buf);
       }
@@ -4866,15 +4872,10 @@ impl<'a> Exec<'a> {
   /// anything reads it.
   #[allow(clippy::uninit_vec)]
   fn dst_buf(&mut self) -> Vec<f32> {
-    match self.pool.pop() {
-      Some(b) if b.len() == self.n => b,
-      _ => {
-        let mut b = Vec::with_capacity(self.n);
-        // SAFETY: any bit pattern is an f32, and no lane is read before its step writes it.
-        unsafe { b.set_len(self.n) };
-        b
-      }
-    }
+    let mut b = (self.pool.pop()).unwrap_or_else(|| Vec::with_capacity(EXEC_TILE));
+    // SAFETY: any bit pattern is an f32, and no lane is read before its step writes it.
+    unsafe { b.set_len(self.n) };
+    b
   }
 
   /// A uniform coordinate as a scratch plane, so batch kernels see slices throughout.
@@ -4898,13 +4899,6 @@ fn coord_plane<'a>(ex: &'a Exec, s: Src, splat: &'a Option<Vec<f32>>) -> &'a [f3
       RSrc::K(_) => unreachable!("uniform coordinates are splatted"),
     },
   }
-}
-
-fn gather_points(ex: &Exec, pos: [Src; 3], n: usize) -> Vec<Vec3> {
-  let [x, y, z] = pos.map(|s| ex.resolve(s));
-  (0..n)
-    .map(|i| Vec3::new(x.at(i), y.at(i), z.at(i)))
-    .collect()
 }
 
 fn run_ternary(out: &mut [f32], a: RSrc, b: RSrc, c: RSrc, f: impl Fn(f32, f32, f32) -> f32) {
@@ -4962,7 +4956,127 @@ fn tern_in_place(buf: &mut [f32], pos: u8, x: RSrc, y: RSrc, f: impl Fn(f32, f32
   }
 }
 
-/// `step_ms`: per-step wall time when profiling (`NaN` for guarded-off steps).
+/// Most lanes per tile: small enough that a plan's whole register file stays in cache.
+const EXEC_TILE: usize = noise_batch::TILE;
+/// Tiles of costly plans shrink toward this much work, so a few thousand slow lanes (BVH queries
+/// per vertex) still spread over every helper.
+const TILE_US: f32 = 250.;
+const TILE_POOL_MAX: usize = 64;
+
+type TileBufs = (Vec<Vec<f32>>, Vec<Option<Vec<f32>>>);
+
+thread_local! {
+  /// This thread's tile buffers and register file, kept between tiles and runs: allocating per
+  /// tile contends on the allocator from every helper at once.
+  static TILE_BUFS: Cell<TileBufs> = const { Cell::new((Vec::new(), Vec::new())) };
+}
+
+struct GatherRun<'a> {
+  planes: ArrayVec<&'a [f32], 4>,
+  tex: (usize, usize, isize, isize, isize),
+  wrap: crate::TextureWrap,
+  filter: kern::SampleFilter,
+}
+
+impl GatherRun<'_> {
+  fn src(&self) -> kern::GatherSrc<'_> {
+    let (w, h, origin, x_pitch, y_pitch) = self.tex;
+    kern::GatherSrc {
+      planes: &self.planes,
+      w,
+      h,
+      origin,
+      x_pitch,
+      y_pitch,
+      wrap: self.wrap,
+    }
+  }
+}
+
+/// A `Dyn` step that needs no interpreter.
+enum PureDyn<'a> {
+  Ramp(SyncRamp<'a>),
+  Sdf(SyncSdf<'a>),
+}
+
+/// Everything a tile reads. `Sync`, so tiles run on helpers; what isn't lives in `Owner`.
+struct Tile<'a> {
+  steps: &'a [Step],
+  step_guards: &'a [Option<u16>],
+  guards: &'a [bool],
+  n_regs: usize,
+  reg_last: &'a [u32],
+  dying: &'a [u16],
+  dying_end: &'a [u32],
+  chans: &'a [[f32; 4]],
+  fbm: &'a [FbmResolved],
+  noise: &'a [Option<NoiseResolved>],
+  gather: Vec<Option<GatherRun<'a>>>,
+  sdf: Vec<Option<(SyncBvh<'a>, bool)>>,
+  closest: Vec<Option<SyncBvh<'a>>>,
+  /// By step index.
+  dyns: Vec<(u32, PureDyn<'a>)>,
+  input: Vec<&'a [f32]>,
+  uv: Option<[&'a [f32]; 2]>,
+  ix: Option<[&'a [f32]; 2]>,
+}
+
+impl Tile<'_> {
+  fn uniform(&self, s: Src) -> Option<f32> {
+    match s {
+      Src::Const(k) => Some(k),
+      Src::Uni(uix, c) => Some(self.chans[uix as usize][c as usize]),
+      _ => None,
+    }
+  }
+
+  fn on(&self, step_ix: usize) -> bool {
+    !self.step_guards[step_ix].is_some_and(|g| !self.guards[g as usize])
+  }
+}
+
+/// Interpreter access for the steps that call back into it: owner thread only.
+#[derive(Clone, Copy)]
+struct Owner<'a> {
+  ctx: &'a EvalCtx,
+  plan: &'a Plan,
+  uni: &'a UniRun,
+}
+
+fn dyn_callee<'a>(plan: &'a Plan, uni: &'a UniRun, d: &DynStep) -> &'a Callable {
+  match d.callee {
+    DynCallee::Baked(i) => &plan.baked[i as usize],
+    DynCallee::Uni(uix) => uni.vals[uix as usize]
+      .as_callable()
+      .expect("validated by UniShape::Dynamic / Field"),
+  }
+}
+
+impl Step {
+  /// Rough single-threaded µs per lane, for `par::sized`.
+  fn lane_us(&self, t: &Tile) -> f32 {
+    match self {
+      Step::Op {
+        kind: OpKind::Pow,
+        b,
+        ..
+      } if matches!(t.uniform(*b), Some(2. | 1. | -1. | 0.5)) => OpKind::Mul.lane_us(),
+      Step::Op { kind, .. } => kind.lane_us(),
+      Step::Fbm(f) => t.fbm[f.rix as usize].octaves as f32 * FBM_OCTAVE_US,
+      Step::Gather(_) => GATHER_US,
+      Step::Noise(st) => t.noise[st.rix as usize].map_or(0., |r| r.lane_us()),
+      Step::Sdf(_) | Step::Closest(_) => 1.,
+      Step::Dyn(_) => 0.004,
+      Step::Srand(_) => 0.02,
+      Step::Check { .. } => 0.0003,
+    }
+  }
+}
+
+/// Runs the plan a tile at a time, across helpers unless a step needs the interpreter.
+/// `step_ms`: per-step time summed over tiles (`NaN` for guarded-off steps); profiled runs stay
+/// on the owner.
+#[allow(clippy::too_many_arguments)]
 fn exec(
   ctx: &EvalCtx,
   plan: &Plan,
@@ -4973,21 +5087,181 @@ fn exec(
   n: usize,
   mut step_ms: Option<&mut Vec<f64>>,
 ) -> Result<Vec<Rc<Plane>>, ExecErr> {
+  let PlanOut::Chans(out_srcs) = &plan.out else {
+    unreachable!("uniform output handled by the caller")
+  };
+  let mut out_regs: Vec<u16> = (out_srcs.iter())
+    .filter_map(|s| match s {
+      Src::Reg(r) => Some(*r),
+      _ => None,
+    })
+    .collect();
+  out_regs.sort_unstable();
+  out_regs.dedup();
+
+  let mut tile = Tile {
+    steps: &plan.steps,
+    step_guards: &plan.step_guards,
+    guards: &uni.guards,
+    n_regs: plan.n_regs as usize,
+    reg_last: &plan.reg_last,
+    dying: &plan.dying,
+    dying_end: &plan.dying_end,
+    chans: &uni.chans,
+    fbm: &uni.fbm,
+    noise: &uni.noise,
+    gather: (uni.gather.iter())
+      .map(|g| {
+        g.as_ref().map(|g| {
+          let (planes, origin, x_pitch, y_pitch) = g.tex.gather_parts();
+          GatherRun {
+            planes,
+            tex: (g.tex.width, g.tex.height, origin, x_pitch, y_pitch),
+            wrap: g.wrap,
+            filter: g.filter,
+          }
+        })
+      })
+      .collect(),
+    sdf: (uni.sdf.iter())
+      .map(|s| s.as_ref().map(|(bvh, signed)| (bvh.shared(), *signed)))
+      .collect(),
+    closest: (uni.closest.iter())
+      .map(|b| b.as_ref().map(|bvh| bvh.shared()))
+      .collect(),
+    dyns: Vec::new(),
+    input: input.iter().map(|p| &p[..]).collect(),
+    uv: uv.map(|p| [&p[0][..], &p[1][..]]),
+    ix: ix.map(|p| [&p[0][..], &p[1][..]]),
+  };
+  let mut needs_owner = step_ms.is_some() || out_regs.is_empty();
+  for (i, step) in plan.steps.iter().enumerate() {
+    let Step::Dyn(d) = step else { continue };
+    if !tile.on(i) {
+      continue;
+    }
+    let Callable::Dynamic { inner, .. } = dyn_callee(plan, uni, d) else {
+      unreachable!("validated by UniShape::Dynamic")
+    };
+    let any = inner.as_any();
+    let pure = match &d.args[..] {
+      [arg] if arg.len() == 1 => any
+        .downcast_ref::<RampCallable>()
+        .map(|r| PureDyn::Ramp(r.shared())),
+      [arg] if arg.len() == 2 => any
+        .downcast_ref::<SdfFn>()
+        .map(|f| PureDyn::Sdf(f.0.shared())),
+      _ => None,
+    };
+    match pure {
+      Some(p) => tile.dyns.push((i as u32, p)),
+      None => needs_owner = true,
+    }
+  }
+
+  #[allow(clippy::uninit_vec)]
+  let mut planes: Vec<Vec<f32>> = (out_regs.iter())
+    .map(|_| {
+      let mut b = Vec::with_capacity(n);
+      // SAFETY: any bit pattern is an f32, and every tile writes its lanes of every plane.
+      unsafe { b.set_len(n) };
+      b
+    })
+    .collect();
+
+  let us: f32 = (tile.steps.iter().enumerate())
+    .filter(|(i, _)| tile.on(*i))
+    .map(|(_, s)| s.lane_us(&tile))
+    .sum();
+  let tile_len = ((TILE_US / us) as usize).clamp(crate::par::QUERY_GRAIN, EXEC_TILE)
+    / crate::par::QUERY_GRAIN
+    * crate::par::QUERY_GRAIN;
+  if needs_owner || n <= tile_len {
+    let owner = Owner { ctx, plan, uni };
+    if let Some(ms) = step_ms.as_deref_mut() {
+      ms.clear();
+      ms.resize(plan.steps.len(), 0.);
+    }
+    for lo in (0..n).step_by(EXEC_TILE) {
+      let len = EXEC_TILE.min(n - lo);
+      let mut outs: Vec<&mut [f32]> = (planes.iter_mut()).map(|p| &mut p[lo..lo + len]).collect();
+      let ms = step_ms.as_deref_mut().map(|ms| &mut ms[..]);
+      run_tile(&tile, Some(&owner), lo, len, &out_regs, &mut outs, ms)?;
+    }
+  } else {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let _sized = crate::par::sized(n as f32 * us);
+    let failed: std::sync::Mutex<Option<(usize, String)>> = Default::default();
+    let failed_at = AtomicUsize::new(usize::MAX);
+    crate::par::par_plane_chunks(&mut planes, tile_len, |lo, outs| {
+      // Tiles before a failed one still run, so the reason reported is the first tile's
+      // whatever the schedule.
+      if lo > failed_at.load(Relaxed) {
+        return;
+      }
+      let len = outs[0].len();
+      let res = crate::par::serially(|| run_tile(&tile, None, lo, len, &out_regs, outs, None));
+      if let Err(e) = res {
+        let ExecErr::Abort(reason) = e else {
+          unreachable!("only interpreter callbacks raise")
+        };
+        failed_at.fetch_min(lo, Relaxed);
+        let mut slot = failed.lock().unwrap();
+        if slot.as_ref().is_none_or(|(at, _)| lo < *at) {
+          *slot = Some((lo, reason));
+        }
+      }
+    });
+    if let Some((_, reason)) = failed.into_inner().unwrap() {
+      return Err(ExecErr::Abort(reason));
+    }
+  }
+
+  let mut planes = out_regs
+    .iter()
+    .zip(planes)
+    .map(|(r, p)| (*r, Rc::new(Plane::adopt(p))));
+  let taken: FxHashMap<u16, Rc<Plane>> = planes.by_ref().collect();
+  out_srcs
+    .iter()
+    .map(|s| {
+      Ok(match s {
+        Src::Reg(r) => taken[r].clone(),
+        Src::In(c) => Rc::clone(&input[*c as usize]),
+        Src::Uv(c) => Rc::clone(&uv.unwrap()[*c as usize]),
+        Src::Ix(c) => Rc::clone(&ix.unwrap()[*c as usize]),
+        Src::Uni(uix, c) => Rc::new(Plane::filled(n, uni.chans[*uix as usize][*c as usize])?),
+        Src::Const(k) => Rc::new(Plane::filled(n, *k)?),
+      })
+    })
+    .collect()
+}
+
+/// Runs the plan over lanes `lo..lo + n`, leaving each of `out_regs` in the matching `outs`.
+fn run_tile(
+  t: &Tile,
+  owner: Option<&Owner>,
+  lo: usize,
+  n: usize,
+  out_regs: &[u16],
+  outs: &mut [&mut [f32]],
+  mut step_ms: Option<&mut [f64]>,
+) -> Result<(), ExecErr> {
+  let (pool, mut regs) = TILE_BUFS.take();
+  regs.resize(t.n_regs, None);
   let mut ex = Exec {
+    t,
+    lo,
     n,
-    regs: vec![None; plan.n_regs as usize],
-    pool: Vec::new(),
-    uni,
-    input,
-    uv,
-    ix,
+    regs,
+    pool,
   };
 
-  for (step_ix, step) in plan.steps.iter().enumerate() {
-    if plan.step_guards[step_ix].is_some_and(|g| !uni.guards[g as usize]) {
-      ex.release_dead(plan, step_ix as u32);
+  for (step_ix, step) in t.steps.iter().enumerate() {
+    if !t.on(step_ix) {
+      ex.release_dead(step_ix as u32);
       if let Some(ms) = step_ms.as_deref_mut() {
-        ms.push(f64::NAN);
+        ms[step_ix] = f64::NAN;
       }
       continue;
     }
@@ -5003,12 +5277,12 @@ fn exec(
         b,
         c,
       } => {
-        let pick = if uni.chans[*uix as usize][*ch as usize] != 0. {
+        let pick = if t.chans[*uix as usize][*ch as usize] != 0. {
           *b
         } else {
           *c
         };
-        let (mut buf, stolen) = ex.grab_dst(plan, step_ix, &[pick]);
+        let (mut buf, stolen) = ex.grab_dst(step_ix, &[pick]);
         if stolen.is_none() {
           buf.clear();
           match ex.resolve(pick) {
@@ -5017,10 +5291,10 @@ fn exec(
           }
         }
         ex.regs[*dst as usize] = Some(buf);
-        ex.release_dead(plan, step_ix);
+        ex.release_dead(step_ix);
       }
       Step::Op { kind, dst, a, b, c } => {
-        let (mut buf, stolen) = ex.grab_dst(plan, step_ix, &[*a, *b, *c]);
+        let (mut buf, stolen) = ex.grab_dst(step_ix, &[*a, *b, *c]);
         let arg = |s: Src| match (s, stolen) {
           (Src::Reg(r), Some(st)) if r == st => Arg::Out,
           _ => match ex.resolve(s) {
@@ -5029,21 +5303,12 @@ fn exec(
           },
         };
         let (a, b, c) = (arg(*a), arg(*b), arg(*c));
-        match kind.lane_us() {
-          Some(us) => {
-            let _sized = crate::par::sized(n as f32 * us);
-            crate::par::par_chunks_mut(&mut buf, crate::par::TEXEL_GRAIN, |ch, out| {
-              let [a, b, c] = [a, b, c].map(|x| x.lanes(ch * crate::par::TEXEL_GRAIN, out.len()));
-              op_lanes(*kind, out, a, b, c)
-            })
-          }
-          None => op_lanes(*kind, &mut buf, a, b, c),
-        }
+        op_lanes(*kind, &mut buf, a, b, c);
         ex.regs[*dst as usize] = Some(buf);
-        ex.release_dead(plan, step_ix);
+        ex.release_dead(step_ix);
       }
       Step::Fbm(f) => {
-        let p = uni.fbm[f.rix as usize];
+        let p = t.fbm[f.rix as usize];
         let mut buf = ex.dst_buf();
         let mut srcs: ArrayVec<Src, 3> = f.pos[..f.dim as usize].iter().copied().collect();
         // `fbm_1d` is `fbm_2d` against a zero y.
@@ -5055,229 +5320,193 @@ fn exec(
           let pl: ArrayVec<&[f32], 3> = (srcs.iter().zip(&tmp))
             .map(|(&s, t)| coord_plane(&ex, s, t))
             .collect();
-          let _sized = crate::par::sized(n as f32 * p.octaves as f32 * FBM_OCTAVE_US);
-          // Chunks line up with the batch kernels' own tiles, which pick their path per tile.
-          crate::par::par_chunks_mut(&mut buf, noise_batch::TILE, |c, out| {
-            let at = |k: usize| &pl[k][c * noise_batch::TILE..][..out.len()];
-            if f.dim == 3 {
-              noise_batch::fbm_3d_batch(
-                p.seed,
-                p.octaves,
-                p.frequency,
-                p.persistence,
-                p.lacunarity,
-                at(0),
-                at(1),
-                at(2),
-                out,
-              );
-            } else {
-              noise_batch::fbm_2d_batch(
-                p.seed,
-                p.octaves,
-                p.frequency,
-                p.persistence,
-                p.lacunarity,
-                p.tileable,
-                at(0),
-                at(1),
-                out,
-              );
-            }
-          });
+          if f.dim == 3 {
+            noise_batch::fbm_3d_batch(
+              p.seed,
+              p.octaves,
+              p.frequency,
+              p.persistence,
+              p.lacunarity,
+              pl[0],
+              pl[1],
+              pl[2],
+              &mut buf,
+            );
+          } else {
+            noise_batch::fbm_2d_batch(
+              p.seed,
+              p.octaves,
+              p.frequency,
+              p.persistence,
+              p.lacunarity,
+              p.tileable,
+              pl[0],
+              pl[1],
+              &mut buf,
+            );
+          }
         }
         ex.pool.extend(tmp.into_iter().flatten());
         ex.regs[f.dst as usize] = Some(buf);
-        ex.release_dead(plan, step_ix);
+        ex.release_dead(step_ix);
       }
       Step::Gather(g) => {
-        let r = uni.gather[g.rix as usize]
+        let r = t.gather[g.rix as usize]
           .as_ref()
           .expect("resolved for every unguarded gather");
-        let mut outs: Vec<Vec<f32>> = (0..g.dst.len()).map(|_| ex.dst_buf()).collect();
+        let mut outs: ArrayVec<Vec<f32>, 4> = g.dst.iter().map(|_| ex.dst_buf()).collect();
         let (ut, vt) = (ex.splat(g.u), ex.splat(g.v));
         {
           let (u, v) = (coord_plane(&ex, g.u, &ut), coord_plane(&ex, g.v, &vt));
-          let (planes, origin, x_pitch, y_pitch) = r.tex.gather_parts();
-          let src = kern::GatherSrc {
-            planes: &planes,
-            w: r.tex.width,
-            h: r.tex.height,
-            origin,
-            x_pitch,
-            y_pitch,
-            wrap: r.wrap,
-          };
-          let filter = r.filter;
-          let _sized = crate::par::sized(n as f32 * GATHER_US * (1 + outs.len()) as f32 * 0.5);
-          crate::par::par_plane_chunks(&mut outs, crate::par::TEXEL_GRAIN, |lo, outs| {
-            let m = outs[0].len();
-            kern::gather(&src, filter, &u[lo..lo + m], &v[lo..lo + m], outs)
-          });
+          let mut parts: ArrayVec<&mut [f32], 4> = outs.iter_mut().map(|o| &mut o[..]).collect();
+          kern::gather(&r.src(), r.filter, u, v, &mut parts);
         }
         ex.pool.extend(ut.into_iter().chain(vt));
         for (d, o) in g.dst.iter().zip(outs) {
           ex.regs[*d as usize] = Some(o);
         }
-        ex.release_dead(plan, step_ix);
+        ex.release_dead(step_ix);
       }
+      // Tiles start on `QUERY_GRAIN` multiples, so each anchor spans the lanes it would in one
+      // whole-plane sweep.
       Step::Sdf(st) => {
-        let (bvh, signed) = uni.sdf[st.rix as usize]
-          .as_ref()
-          .expect("resolved for every unguarded sdf");
-        let pts = gather_points(&ex, st.pos, n);
-        ex.regs[st.dst as usize] = Some(bvh.shared().signed_distances(&pts, *signed));
-        ex.release_dead(plan, step_ix);
+        let (bvh, signed) = t.sdf[st.rix as usize].expect("resolved for every unguarded sdf");
+        let mut buf = ex.dst_buf();
+        let pos = st.pos.map(|s| ex.resolve(s));
+        for (c, out) in buf.chunks_mut(crate::par::QUERY_GRAIN).enumerate() {
+          let mut anchor = Default::default();
+          for (i, d) in out.iter_mut().enumerate() {
+            let [x, y, z] = pos.map(|p| p.at(c * crate::par::QUERY_GRAIN + i));
+            *d = bvh
+              .signed_distance(&Vec3::new(x, y, z), f32::INFINITY, signed, &mut anchor)
+              .unwrap();
+          }
+        }
+        ex.regs[st.dst as usize] = Some(buf);
+        ex.release_dead(step_ix);
       }
       Step::Closest(st) => {
-        let bvh = uni.closest[st.rix as usize]
-          .as_ref()
-          .expect("resolved for every unguarded closest_point");
-        let pts = gather_points(&ex, st.pos, n);
-        let q = bvh.shared().closest_positions(&pts);
-        for (c, d) in st.dst.iter().enumerate() {
-          ex.regs[*d as usize] = Some(q.iter().map(|p| p[c]).collect());
-        }
-        ex.release_dead(plan, step_ix);
-      }
-      Step::Noise(st) => {
-        let r = uni.noise[st.rix as usize].expect("resolved for every unguarded noise");
+        let bvh = t.closest[st.rix as usize].expect("resolved for every unguarded closest_point");
         let mut outs: ArrayVec<Vec<f32>, 3> = st.dst.iter().map(|_| ex.dst_buf()).collect();
-        {
-          let pos = st.pos.map(|s| ex.resolve(s));
-          let _sized = crate::par::sized(n as f32 * r.lane_us());
-          crate::par::par_plane_chunks(&mut outs, crate::par::QUERY_GRAIN, |lo, outs| {
-            for i in 0..outs[0].len() {
-              for (o, v) in (outs.iter_mut()).zip(r.eval(st.dim, pos.map(|p| p.at(lo + i)))) {
-                o[i] = v;
-              }
-            }
-          });
+        let pos = st.pos.map(|s| ex.resolve(s));
+        for i in 0..n {
+          let [x, y, z] = pos.map(|p| p.at(i));
+          let q = bvh.closest_position(&Vec3::new(x, y, z)).unwrap();
+          for (c, o) in outs.iter_mut().enumerate() {
+            o[i] = q[c];
+          }
         }
         for (d, o) in st.dst.iter().zip(outs) {
           ex.regs[*d as usize] = Some(o);
         }
-        ex.release_dead(plan, step_ix);
+        ex.release_dead(step_ix);
+      }
+      Step::Noise(st) => {
+        let r = t.noise[st.rix as usize].expect("resolved for every unguarded noise");
+        let mut outs: ArrayVec<Vec<f32>, 3> = st.dst.iter().map(|_| ex.dst_buf()).collect();
+        let pos = st.pos.map(|s| ex.resolve(s));
+        for i in 0..n {
+          for (o, v) in (outs.iter_mut()).zip(r.eval(st.dim, pos.map(|p| p.at(i)))) {
+            o[i] = v;
+          }
+        }
+        for (d, o) in st.dst.iter().zip(outs) {
+          ex.regs[*d as usize] = Some(o);
+        }
+        ex.release_dead(step_ix);
       }
       Step::Dyn(d) => {
-        let callee = match &d.callee {
-          DynCallee::Baked(c) => Rc::clone(c),
-          DynCallee::Uni(uix) => Rc::clone(
-            uni.vals[*uix as usize]
-              .as_callable()
-              .expect("validated by UniShape::Dynamic / Field"),
-          ),
-        };
-        let Callable::Dynamic { inner, name } = &*callee else {
-          unreachable!("validated by UniShape::Dynamic")
-        };
         let out_ar = d.dst.len();
-        let any = inner.as_any();
-        let ramp = match &d.args[..] {
-          [arg] if arg.len() == 1 => any.downcast_ref::<RampCallable>(),
-          _ => None,
-        };
-        let mut outs: Vec<Vec<f32>> = (0..out_ar)
-          .map(|_| match ramp {
-            Some(_) => ex.dst_buf(),
-            None => {
-              let mut b = ex.pool.pop().unwrap_or_default();
-              b.clear();
-              b.reserve(n);
-              b
-            }
-          })
-          .collect();
-        let filled = match (ramp, &d.args[..]) {
-          (Some(ramp), [arg]) => match ex.resolve(arg[0]) {
-            RSrc::S(xs) => {
-              ramp.par_fill_planes(xs, &mut outs);
-              true
-            }
-            RSrc::K(k) => {
-              let mut one = [0f32; 3];
-              let mut parts = one.each_mut().map(std::slice::from_mut);
-              ramp.fill_planes(&[k], &mut parts[..out_ar]);
-              for (o, v) in outs.iter_mut().zip(one) {
-                o.fill(v);
+        let mut outs: ArrayVec<Vec<f32>, 4> = d.dst.iter().map(|_| ex.dst_buf()).collect();
+        match t.dyns.iter().find(|(i, _)| *i == step_ix).map(|(_, p)| p) {
+          Some(PureDyn::Ramp(ramp)) => {
+            let mut parts: ArrayVec<&mut [f32], 4> = outs.iter_mut().map(|o| &mut o[..]).collect();
+            match ex.resolve(d.args[0][0]) {
+              RSrc::S(xs) => ramp.fill_planes(xs, &mut parts),
+              RSrc::K(k) => {
+                let mut one = [0f32; 4];
+                let mut ones = one.each_mut().map(std::slice::from_mut);
+                ramp.fill_planes(&[k], &mut ones[..out_ar]);
+                for (o, v) in parts.iter_mut().zip(one) {
+                  o.fill(v);
+                }
               }
-              true
             }
-          },
-          (_, [arg])
-            if arg.len() == 1
-              && let Some(PathFn(path)) = any.downcast_ref() =>
-          {
-            let pts = match ex.resolve(arg[0]) {
-              RSrc::S(ts) => path.eval_many(ts, ctx),
-              RSrc::K(t) => path.eval_many(&vec![t; n], ctx),
-            }
-            .map_err(|e| {
-              e.wrap(format!(
-                "Error invoking dynamic callable `{name}` per texel"
-              ))
-            })?;
-            outs[0].extend(pts.iter().map(|p| p.x));
-            outs[1].extend(pts.iter().map(|p| p.y));
-            true
           }
-          (_, [arg])
-            if arg.len() == 2
-              && let Some(SdfFn(sdf)) = any.downcast_ref() =>
-          {
-            let (x, y) = (ex.resolve(arg[0]), ex.resolve(arg[1]));
-            outs[0].extend((0..n).map(|i| sdf.eval(Vec2::new(x.at(i), y.at(i)))));
-            true
-          }
-          _ => false,
-        };
-        if !filled {
-          let mut argv: Vec<Value> = Vec::with_capacity(d.args.len());
-          for i in 0..n {
-            argv.clear();
-            for srcs in &d.args {
-              let mut ch = [0f32; 4];
-              for (k, s) in srcs.iter().enumerate() {
-                ch[k] = ex.at(*s, i);
-              }
-              argv.push(match srcs.len() {
-                1 => Value::Float(ch[0]),
-                2 => Value::Vec2(Vec2::new(ch[0], ch[1])),
-                3 => Value::Vec3(Vec3::new(ch[0], ch[1], ch[2])),
-                _ => Value::Vec4(Rc::new(Vec4::new(ch[0], ch[1], ch[2], ch[3]))),
-              });
+          Some(PureDyn::Sdf(sdf)) => {
+            let (x, y) = (ex.resolve(d.args[0][0]), ex.resolve(d.args[0][1]));
+            for (i, o) in outs[0].iter_mut().enumerate() {
+              *o = sdf.eval(Vec2::new(x.at(i), y.at(i)));
             }
-            let res = inner.invoke(&argv, EMPTY_KWARGS, ctx).map_err(|e| {
-              e.wrap(format!(
-                "Error invoking dynamic callable `{name}` per texel"
-              ))
-            })?;
-            let Some((ch, ar)) = value_chans(&res) else {
-              return Err(
-                ErrorStack::new(format!(
-                  "dynamic callable `{name}` returned a non-numeric value in a vectorized texel \
-                   closure: {res:?}"
-                ))
-                .into(),
-              );
+          }
+          None => {
+            let Owner { ctx, plan, uni } = *owner.expect("interpreter callbacks run on the owner");
+            let Callable::Dynamic { inner, name } = dyn_callee(plan, uni, d) else {
+              unreachable!("validated by UniShape::Dynamic")
             };
-            if ar as usize != out_ar {
-              return Err(
-                ErrorStack::new(format!(
-                  "dynamic callable `{name}` returned arity {ar}, expected {out_ar}"
-                ))
-                .into(),
-              );
-            }
-            for (k, out) in outs.iter_mut().enumerate() {
-              out.push(ch[k]);
+            let wrap = |e: ErrorStack| {
+              e.wrap(format!(
+                "Error invoking dynamic callable `{name}` per texel"
+              ))
+            };
+            outs.iter_mut().for_each(Vec::clear);
+            let path = match &d.args[..] {
+              [arg] if arg.len() == 1 => inner.as_any().downcast_ref::<PathFn>().map(|p| (arg, p)),
+              _ => None,
+            };
+            if let Some((arg, PathFn(path))) = path {
+              let pts = match ex.resolve(arg[0]) {
+                RSrc::S(ts) => path.eval_many(ts, ctx),
+                RSrc::K(t) => path.eval_many(&vec![t; n], ctx),
+              }
+              .map_err(wrap)?;
+              outs[0].extend(pts.iter().map(|p| p.x));
+              outs[1].extend(pts.iter().map(|p| p.y));
+            } else {
+              let mut argv: Vec<Value> = Vec::with_capacity(d.args.len());
+              for i in 0..n {
+                argv.clear();
+                for srcs in &d.args {
+                  let mut ch = [0f32; 4];
+                  for (k, s) in srcs.iter().enumerate() {
+                    ch[k] = ex.at(*s, i);
+                  }
+                  argv.push(match srcs.len() {
+                    1 => Value::Float(ch[0]),
+                    2 => Value::Vec2(Vec2::new(ch[0], ch[1])),
+                    3 => Value::Vec3(Vec3::new(ch[0], ch[1], ch[2])),
+                    _ => Value::Vec4(Rc::new(Vec4::new(ch[0], ch[1], ch[2], ch[3]))),
+                  });
+                }
+                let res = inner.invoke(&argv, EMPTY_KWARGS, ctx).map_err(wrap)?;
+                let Some((ch, ar)) = value_chans(&res) else {
+                  return Err(
+                    ErrorStack::new(format!(
+                      "dynamic callable `{name}` returned a non-numeric value in a vectorized \
+                       texel closure: {res:?}"
+                    ))
+                    .into(),
+                  );
+                };
+                if ar as usize != out_ar {
+                  return Err(
+                    ErrorStack::new(format!(
+                      "dynamic callable `{name}` returned arity {ar}, expected {out_ar}"
+                    ))
+                    .into(),
+                  );
+                }
+                for (k, out) in outs.iter_mut().enumerate() {
+                  out.push(ch[k]);
+                }
+              }
             }
           }
         }
         for (k, out) in outs.into_iter().enumerate() {
           ex.regs[d.dst[k] as usize] = Some(out);
         }
-        ex.release_dead(plan, step_ix);
+        ex.release_dead(step_ix);
       }
       Step::Check { kind, src } => {
         let bad = |x: f32| match kind {
@@ -5294,14 +5523,13 @@ fn exec(
             Check::NonZero => "integer modulo by zero".into(),
           }));
         }
-        ex.release_dead(plan, step_ix);
+        ex.release_dead(step_ix);
       }
       Step::Srand(r) => {
         let mut outs: Vec<Vec<f32>> = (0..r.dst.len())
           .map(|_| {
-            let mut b = ex.pool.pop().unwrap_or_default();
+            let mut b = ex.dst_buf();
             b.clear();
-            b.reserve(n);
             b
           })
           .collect();
@@ -5339,49 +5567,33 @@ fn exec(
         for (k, out) in outs.into_iter().enumerate() {
           ex.regs[r.dst[k] as usize] = Some(out);
         }
-        ex.release_dead(plan, step_ix);
+        ex.release_dead(step_ix);
       }
     }
     if let (Some(ms), Some(t0)) = (step_ms.as_deref_mut(), t0) {
-      ms.push(now_ms() - t0);
+      ms[step_ix as usize] += now_ms() - t0;
     }
   }
 
-  // Assemble output planes; duplicated regs (swizzled outputs) share one Rc.
-  let out_srcs = match &plan.out {
-    PlanOut::Chans(chans) => chans.clone(),
-    PlanOut::Uniform(_) => unreachable!("uniform output handled by the caller"),
-  };
-  let mut taken: FxHashMap<u16, Rc<Plane>> = FxHashMap::default();
-  out_srcs
-    .iter()
-    .map(|s| {
-      Ok(match s {
-        Src::Reg(r) => taken
-          .entry(*r)
-          .or_insert_with(|| Rc::new(Plane::adopt(ex.regs[*r as usize].take().unwrap())))
-          .clone(),
-        Src::In(c) => Rc::clone(&input[*c as usize]),
-        Src::Uv(c) => Rc::clone(&uv.unwrap()[*c as usize]),
-        Src::Ix(c) => Rc::clone(&ix.unwrap()[*c as usize]),
-        Src::Uni(uix, c) => Rc::new(Plane::filled(n, uni.chans[*uix as usize][*c as usize])?),
-        Src::Const(k) => Rc::new(Plane::filled(n, *k)?),
-      })
-    })
-    .collect()
+  for (r, out) in out_regs.iter().zip(outs) {
+    out.copy_from_slice(ex.regs[*r as usize].as_ref().unwrap());
+  }
+  ex.pool.extend(ex.regs.drain(..).flatten());
+  ex.pool.truncate(TILE_POOL_MAX);
+  TILE_BUFS.set((ex.pool, ex.regs));
+  Ok(())
 }
 
 impl OpKind {
-  /// Single-threaded µs per lane of the ops costly enough to spread across helpers; the rest
-  /// run at memory speed, where more threads don't help.
-  fn lane_us(self) -> Option<f32> {
+  /// Rough single-threaded µs per lane.
+  fn lane_us(self) -> f32 {
     use OpKind::*;
-    Some(match self {
+    match self {
       Sin | Cos | SinStd | CosStd | Exp | Log2 | Ln | Log10 | Asin | Acos | Atan | Sigmoid => 0.01,
       Tan | Sinh | Cosh | Tanh | Atan2 => 0.015,
       Pow | SrgbDecode => 0.03,
-      _ => return None,
-    })
+      _ => 0.0004,
+    }
   }
 }
 
@@ -5459,7 +5671,14 @@ fn op_lanes(kind: OpKind, out: &mut [f32], a: Arg, b: Arg, c: Arg) {
     OpKind::Mul => binary!(sk::mul),
     OpKind::Div => binary!(sk::div),
     OpKind::Mod | OpKind::IRem => kern::rem(out, a, b, kind == OpKind::IRem),
-    OpKind::Pow => binary!(sk::pow),
+    // libm's `powf` returns exactly these for these exponents; hoisted so the loops vectorize.
+    OpKind::Pow => match b {
+      Arg::K(2.) => unary!(|x: f32| x * x),
+      Arg::K(1.) => unary!(|x: f32| x),
+      Arg::K(-1.) => unary!(|x: f32| 1. / x),
+      Arg::K(0.5) => unary!(sk::pow_half),
+      _ => binary!(sk::pow),
+    },
     OpKind::Atan2 => binary!(sk::atan2),
     OpKind::Min => binary!(sk::min),
     OpKind::Max => binary!(sk::max),
@@ -5599,6 +5818,22 @@ mod sk {
   #[inline(always)]
   pub fn pow(x: f32, y: f32) -> f32 {
     dmath::powf(x, y)
+  }
+  /// `powf(x, 0.5)`: `sqrt` for a clear sign bit; otherwise -0 gives +0 and -inf gives +inf.
+  #[inline(always)]
+  pub fn pow_half(x: f32) -> f32 {
+    let neg = if x == 0. {
+      0.
+    } else if x == f32::NEG_INFINITY {
+      f32::INFINITY
+    } else {
+      f32::NAN
+    };
+    if x.is_sign_negative() {
+      neg
+    } else {
+      x.sqrt()
+    }
   }
   #[inline(always)]
   pub fn atan2(y: f32, x: f32) -> f32 {
@@ -5891,6 +6126,7 @@ fn compile(
     n_closest: 0,
     n_noise: 0,
     n_folded: 0,
+    baked: Vec::new(),
     cse: FxHashMap::default(),
     uni_cse: FxHashMap::default(),
     n_cse: 0,
@@ -6141,6 +6377,7 @@ fn compile(
       reg_last,
       dying,
       dying_end,
+      baked: compiler.baked,
       out,
       peak_regs: peak.max(1),
       uses_uv: compiler.uses_uv,
@@ -6611,10 +6848,6 @@ fn run_vectorized(
     );
     return None;
   };
-  if plan.peak_regs as u64 * w as u64 * h as u64 * 4 > REG_BYTE_BUDGET {
-    abort("register budget exceeded");
-    return None;
-  }
   let Some(uni) = validate_uniforms(&plan, uni_vals, guards) else {
     abort("uniform shape changed");
     return None;
@@ -6738,7 +6971,7 @@ fn render_plan(
     CompileKind::Generator => "generator".into(),
     CompileKind::Vertex { .. } => format!("vertex {}", chs()),
   };
-  let peak_bytes = plan.peak_regs as f64 * (w * h * 4) as f64;
+  let peak_bytes = plan.peak_regs as f64 * ((w * h).min(EXEC_TILE) * 4) as f64;
   let peak = if peak_bytes >= 1024. * 1024. {
     format!("{:.1} MB", peak_bytes / (1024. * 1024.))
   } else {
@@ -6747,7 +6980,7 @@ fn render_plan(
   let _ = writeln!(
     o,
     "; body @{}:{} · {what} · {w}×{h} · {} steps ({} folded, {} cse, {} dead removed) · peak {} \
-     regs ≈ {peak} · plan cache {} · exec {total_ms:.3} ms",
+     regs ≈ {peak} · plan cache {} · exec {total_ms:.3} ms (profiled on one thread)",
     loc.0,
     loc.1,
     plan.steps.len(),
@@ -6927,15 +7160,9 @@ fn render_plan(
         )
       }
       Step::Dyn(d) => {
-        let name = match &d.callee {
-          DynCallee::Baked(c) => match &**c {
-            Callable::Dynamic { name, .. } => name.clone(),
-            _ => "?".into(),
-          },
-          DynCallee::Uni(u) => match uni.vals[*u as usize].as_callable().map(|c| &**c) {
-            Some(Callable::Dynamic { name, .. }) => name.clone(),
-            _ => "?".into(),
-          },
+        let name = match dyn_callee(plan, uni, d) {
+          Callable::Dynamic { name, .. } => name.clone(),
+          _ => "?".into(),
         };
         let args: Vec<String> = d
           .args
@@ -7771,8 +7998,7 @@ h = texture(24, 20, |uv| fbm(pos=uv * 3.) * 0.6 + 0.2)
     assert_eq!(reps.iter().filter(|r| r.vectorized).count(), 5, "{reps:?}");
   }
 
-  /// Planes of several helper chunks (ragged last one included) through every step that
-  /// spreads across helpers.
+  /// Planes of several tiles (ragged last one included) through every batch kernel.
   #[test]
   fn chunked_steps_bit_identical() {
     let src = r#"
@@ -7797,6 +8023,55 @@ texture(150, 131, |uv| {
     assert_identical_outputs(&vec_ctx, &scalar_ctx);
     let reps = reports(&vec_ctx);
     assert_eq!(reps.iter().filter(|r| r.vectorized).count(), 6, "{reps:?}");
+  }
+
+  /// Several tiles of: 2D sdf fields and seeded rng (helpers), a path callable (owner tiles), and
+  /// an abort raised by the last tile alone.
+  #[test]
+  fn tiles_bit_identical() {
+    let src = r#"
+p = circle(v2(0.5), 0.3)
+f = sdf(rect(v2(0.5), 0.5)) - 0.05
+texture(150, 131, |uv| f(uv * 1.3) + p(0.25).x) | render_texture(name="a")
+texture(150, 131, |uv| p(uv.x).y + sin(uv.y * 30.) + f(uv.yx)) | render_texture(name="b")
+texture(150, 131, |uv, x, y| srandf(y * 150 + x) + srandf(x - 500, -1., 2.)) | render_texture(name="c")
+texture(150, 131, |uv, x, y| if y != 130 { (x - 12) % (y - 130) } else { 0 }) | render_texture(name="d")
+"#;
+    let (vec_ctx, scalar_ctx) = eval_both(src);
+    assert_identical_outputs(&vec_ctx, &scalar_ctx);
+    let reps = reports(&vec_ctx);
+    assert_eq!(reps.iter().filter(|r| r.vectorized).count(), 3, "{reps:?}");
+    assert_reason(
+      &vec_ctx,
+      "aborted to scalar this run: integer modulo by zero",
+    );
+  }
+
+  #[test]
+  fn pow_shortcuts_match_powf() {
+    let edge = [
+      0f32,
+      1.,
+      2.,
+      0.5,
+      f32::INFINITY,
+      f32::MIN_POSITIVE,
+      1e-45,
+      f32::MAX,
+      f32::NAN,
+    ];
+    let xs = (0..=u32::MAX).step_by(4099).map(f32::from_bits);
+    for x in xs.chain(edge.iter().flat_map(|&x| [x, -x])) {
+      for e in [2f32, 1., -1., 0.5] {
+        let (mut got, want) = ([0f32], crate::dmath::powf(x, e));
+        op_lanes(OpKind::Pow, &mut got, Arg::S(&[x]), Arg::K(e), Arg::K(0.));
+        assert!(
+          got[0].to_bits() == want.to_bits() || (got[0].is_nan() && want.is_nan()),
+          "pow({x:e}, {e}) = {:e}, want {want:e}",
+          got[0]
+        );
+      }
+    }
   }
 
   /// clamp() must never panic, whatever the bounds (std's clamp asserts min <= max).

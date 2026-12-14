@@ -304,14 +304,26 @@ impl RampCallable {
 
   /// `fill_planes` over whole planes, spread across helpers.
   pub(crate) fn par_fill_planes(&self, xs: &[f32], outs: &mut [Vec<f32>]) {
-    // Post-bake sampling never reaches the `Rc`s inside a custom ease.
-    struct Shared<'a>(&'a RampCallable);
-    unsafe impl Sync for Shared<'_> {}
-    let (this, _sized) = (Shared(self), crate::par::sized(xs.len() as f32 * 0.004));
+    let (this, _sized) = (self.shared(), crate::par::sized(xs.len() as f32 * 0.004));
     crate::par::par_plane_chunks(outs, crate::par::TEXEL_GRAIN, |lo, outs| {
-      let this = &this;
-      this.0.fill_planes(&xs[lo..lo + outs[0].len()], outs)
+      this.fill_planes(&xs[lo..lo + outs[0].len()], outs)
     });
+  }
+
+  pub(crate) fn shared(&self) -> SyncRamp<'_> {
+    SyncRamp(self)
+  }
+}
+
+/// Post-bake sampling, shareable across threads: it never reaches the `Rc`s inside a custom ease.
+#[derive(Clone, Copy)]
+pub(crate) struct SyncRamp<'a>(&'a RampCallable);
+
+unsafe impl Sync for SyncRamp<'_> {}
+
+impl SyncRamp<'_> {
+  pub(crate) fn fill_planes(&self, xs: &[f32], outs: &mut [&mut [f32]]) {
+    self.0.fill_planes(xs, outs)
   }
 }
 

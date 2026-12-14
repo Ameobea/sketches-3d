@@ -580,6 +580,19 @@ pub struct Sdf2d {
   callable: OnceCell<Rc<Callable>>,
 }
 
+/// Evaluation only, shareable across threads: it reads the node tree and never touches a
+/// refcount or the callable cell.
+#[derive(Clone, Copy)]
+pub(crate) struct SyncSdf<'a>(&'a Sdf2d);
+
+unsafe impl Sync for SyncSdf<'_> {}
+
+impl SyncSdf<'_> {
+  pub(crate) fn eval(&self, p: Vec2) -> f32 {
+    self.0.eval(p)
+  }
+}
+
 impl std::fmt::Debug for Sdf2d {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     write!(f, "<sdf2d: {} node(s)>", self.root.node_count())
@@ -620,6 +633,10 @@ impl Sdf2d {
 
   pub(crate) fn eval(&self, p: Vec2) -> f32 {
     self.root.eval(V::new(p.x as f64, p.y as f64)).d as f32
+  }
+
+  pub(crate) fn shared(&self) -> SyncSdf<'_> {
+    SyncSdf(self)
   }
 
   pub(crate) fn offset(&self, r: f32) -> Self {
