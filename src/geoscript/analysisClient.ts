@@ -123,6 +123,9 @@ export const applySourceEdits = (src: string, edits: SourceEdit[]): string => {
   return out + src.slice(cursor);
 };
 
+/** `internal` errors are formatter bugs; the others mean the source doesn't parse. */
+export type FormatResult = { formatted: string } | { error: string; internal: boolean };
+
 export class AnalysisClient {
   private worker: Worker;
   private proxy: Comlink.Remote<AnalysisWorkerMethods>;
@@ -132,6 +135,11 @@ export class AnalysisClient {
     this.worker = new AnalysisWorkerConstructor();
     this.proxy = Comlink.wrap<AnalysisWorkerMethods>(this.worker);
     this.initPromise = this.proxy.init();
+  }
+
+  async format(src: string): Promise<FormatResult> {
+    await this.initPromise;
+    return JSON.parse(await this.proxy.format(src));
   }
 
   async analyze(src: string, includePrelude: boolean, ambientSrc: string): Promise<AnalysisResult> {

@@ -3,6 +3,7 @@
   import type { EditorView, KeyBinding } from '@codemirror/view';
 
   import { buildEditor } from 'src/geoscript/editor';
+  import { formatEditor } from 'src/geoscript/formatEditor';
   import type { SourceEdit } from 'src/geoscript/analysisClient';
   import type { VectorizeMarker } from 'src/geoscript/vectorizeMarkers';
   import type { GizmoEditorHooks, GizmoReadout } from 'src/geoscript/gizmoExtensions';
@@ -98,8 +99,11 @@
       },
       {
         key: 'Ctrl-s',
-        run: () => {
-          persistence.saveDraft();
+        run: view => {
+          formatEditor(view)
+            .then(err => err && console.warn(`[geoscript format] ${err}`))
+            .catch(err => console.error('[geoscript format]', err))
+            .finally(() => persistence.saveDraft());
           return true;
         },
       },

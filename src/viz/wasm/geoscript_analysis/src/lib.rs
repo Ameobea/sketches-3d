@@ -14,6 +14,7 @@ mod completions;
 mod correctness_tests;
 mod diagnostics;
 mod format;
+mod formatter;
 #[cfg(test)]
 mod foundation_tests;
 mod goto;
@@ -26,6 +27,7 @@ mod source_scan;
 
 pub use analysis::Analysis;
 pub use format::{BuiltinDocs, ParamDocs, SignatureDocs};
+pub use formatter::{format_source, FormatError, DEFAULT_MAX_WIDTH};
 pub use rewrite_inputs::{rewrite_input_defaults, InputDefaultRequest, RewriteResult, SourceEdit};
 pub use scope::{DefinitionId, SymbolDef, SymbolKind, SymbolRef};
 pub use signature_help::SignatureHelp;

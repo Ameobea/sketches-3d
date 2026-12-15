@@ -94,6 +94,20 @@ pub fn preprocess_source(src: &str) -> String {
   }
 }
 
+/// JSON `{ formatted }`, or `{ error, internal }` when the source doesn't parse (`internal: false`)
+/// or the formatter couldn't produce equivalent output.
+#[wasm_bindgen]
+pub fn analysis_format(src: &str) -> String {
+  match geoscript_analysis::format_source(src, geoscript_analysis::DEFAULT_MAX_WIDTH) {
+    Ok(out) => format!("{{\"formatted\":{}}}", out.serialize_json()),
+    Err(e) => format!(
+      "{{\"error\":{},\"internal\":{}}}",
+      e.message.serialize_json(),
+      e.internal
+    ),
+  }
+}
+
 /// Plans `default=` rewrites for `input_*` sites in `src` from stored control values
 /// (`[{handle_id, kind, value, str_value}]`, the injection wire shape). Returns JSON
 /// `{ edits: [{from, to, insert}], errors: [{handle_id, message}] }` with UTF-16 offsets.
