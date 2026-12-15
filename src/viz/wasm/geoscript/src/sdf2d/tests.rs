@@ -379,3 +379,114 @@ x = xor(sdf(rect(v2(0), 4)), sdf(rect(v2(0), 2))) | sdf_to_path | len
   close("half", 6., 1e-3);
   close("x", 24., 1e-3);
 }
+
+/// Per ring (keyed by the spine height `y`), each vertex's polar `(radius, angle)` about the spine
+/// and its `v`.
+fn sweep_rings(src: &str) -> Vec<Vec<(f32, f32, f32)>> {
+  use mesh::linked_mesh::ChannelStore;
+
+  let ctx = crate::parse_and_eval_program(src).unwrap();
+  let rendered = ctx.rendered_meshes.into_inner();
+  let mesh = &rendered[0].mesh.mesh;
+  let ChannelStore::Vec2(uv) = &mesh.vertex_channels["uv"].store else {
+    panic!("no uv channel");
+  };
+  let mut rings: Vec<(f32, Vec<(f32, f32, f32)>)> = Vec::new();
+  for (key, v) in mesh.vertices.iter() {
+    let p = v.position;
+    let polar = (p.x.hypot(p.z), p.z.atan2(p.x), uv[key][1]);
+    match rings.iter_mut().find(|(y, _)| (y - p.y).abs() < 1e-4) {
+      Some((_, ring)) => ring.push(polar),
+      None => rings.push((p.y, vec![polar])),
+    }
+  }
+  rings.sort_by(|a, b| a.0.total_cmp(&b.0));
+  rings.into_iter().map(|(_, r)| r).collect()
+}
+
+#[test]
+fn rail_sweep_sdf_profile_samples_lie_on_the_outline() {
+  let rings = sweep_rings(
+    r#"
+rail_sweep(
+  spine=|u| v3(0, u * 10, 0),
+  spine_resolution=12,
+  ring_resolution=40,
+  dynamic_profile=|u| sdf(circle(v2(0), 1), curve_angle_degrees=0.5) - (1 + u),
+) | render
+"#,
+  );
+  assert_eq!(rings.len(), 12);
+  // the leaf's 720-gon sits within 1e-5 of the circle; unprojected ones miss by ~2e-4
+  for (ix, ring) in rings.iter().enumerate() {
+    let want = 2. + ix as f32 / 11.;
+    for &(r, ..) in ring {
+      assert!((r - want).abs() < 2e-5, "ring {ix}: radius {r} vs {want}");
+    }
+  }
+}
+
+#[test]
+fn rail_sweep_sdf_profile_keeps_corners_away_from_a_blend() {
+  // a 5-point star blended into a circle at its +x tip: the other four tips stay corners
+  let rings = sweep_rings(
+    r#"
+star = 0..10 -> |i| { a = i * pi / 5; r = if i % 2 == 0 { 6 } else { 3 }; v2(cos(a), sin(a)) * r }
+rail_sweep(
+  spine=|u| v3(0, u * 10, 0),
+  spine_resolution=20,
+  ring_resolution=60,
+  dynamic_profile=|u| {
+    s = smin(sdf(polygon(star)), sdf(circle(v2(6.5, 0), 1.5)), 0.2 + u * 0.4)
+    s | rot(u * 0.6)
+  },
+) | render
+"#,
+  );
+  let mut prev_start: Option<f32> = None;
+  for (ix, ring) in rings.iter().enumerate() {
+    let tips = ring
+      .iter()
+      .filter(|&&(r, ..)| (r - 6.).abs() < 1e-4)
+      .count();
+    assert!(tips >= 4, "ring {ix}: {tips} tips");
+    // the ring start follows the profile's rotation instead of jumping between corners
+    let start = ring.iter().find(|&&(.., v)| v == 0.).unwrap().1;
+    if let Some(prev) = prev_start {
+      let d = (start - prev).rem_euclid(std::f32::consts::TAU);
+      assert!(
+        d.min(std::f32::consts::TAU - d) < 0.1,
+        "ring {ix}: start jumped {d}"
+      );
+    }
+    prev_start = Some(start);
+  }
+}
+
+#[test]
+fn rail_sweep_sdf_profile_matches_loops_across_rings() {
+  // the islands trade places in area order halfway along; each keeps its own ring count
+  let ctx = crate::parse_and_eval_program(
+    r#"
+rail_sweep(
+  spine=|u| v3(0, u * 10, 0),
+  spine_resolution=30,
+  ring_resolution=[40, 30],
+  capped=false,
+  dynamic_profile=|u| min(sdf(circle(v2(-3, 0), 1 + u)), sdf(circle(v2(3, 0), 2 - u))),
+) | render
+"#,
+  )
+  .unwrap();
+  let rendered = ctx.rendered_meshes.into_inner();
+  let mesh = &rendered[0].mesh.mesh;
+  mesh.check_is_manifold::<false>().unwrap();
+  assert_eq!(mesh.connected_components().len(), 2);
+  assert_eq!(mesh.vertices.len(), 30 * 70);
+  let longest = mesh
+    .edges
+    .values()
+    .map(|e| e.length(&mesh.vertices))
+    .fold(0f32, f32::max);
+  assert!(longest < 1., "{longest}");
+}

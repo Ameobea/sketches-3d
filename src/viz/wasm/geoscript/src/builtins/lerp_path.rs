@@ -61,7 +61,7 @@ pub fn lerp_paths_impl(
 }
 
 /// `p` restarted where it best matches `r` at equal `t` (least squares over a cyclic shift).
-fn align_one(p: &Rc<Path>, r: &Rc<Path>, ctx: &EvalCtx) -> Result<Rc<Path>, ErrorStack> {
+pub(crate) fn align_one(p: &Rc<Path>, r: &Rc<Path>, ctx: &EvalCtx) -> Result<Rc<Path>, ErrorStack> {
   const N: usize = 256;
   let closed = match p.subpath_topology() {
     Some(t) => t.iter().all(|t| t.closed),

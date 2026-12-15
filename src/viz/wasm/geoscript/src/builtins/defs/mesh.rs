@@ -1901,7 +1901,7 @@ pub const DEFS: &[FnDef] = &[
           ),
         arg(
           "dynamic_profile",
-          "<|u: float, u_ix: int, spine_center: vec3|: <path | fn | map>> | nil"
+          "<|u: float, u_ix: int, spine_center: vec3|: <path | sdf2d | fn | map>> | nil"
         )
         .cb(&[
           "Position along the spine, in [0, 1]",
@@ -1923,7 +1923,12 @@ pub const DEFS: &[FnDef] = &[
            tube) require a real path and a topology (count/closedness/winding/nesting) that stays \
            constant along the spine. More efficient than `profile` for dynamic profiles as it's \
            called once per ring instead of per vertex. Cannot be used together with \
-           `profile_samplers`."
+           `profile_samplers`.\n\nAn `sdf2d` (returned bare or as the map's `sampler`) is \
+           outlined like `sdf_to_path` but only as finely as `ring_resolution` needs, with every \
+           sample then placed exactly on the field's zero set. Its corners become critical \
+           points, and each ring's loops are matched to the previous ring's and start where they \
+           line up best with it (as `align_start` would), so prefer it over piping through \
+           `sdf_to_path`."
         ),
         arg("fku_stitching", "bool")
           .default(|| Value::Bool(true))

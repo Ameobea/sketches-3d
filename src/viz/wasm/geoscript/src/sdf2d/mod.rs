@@ -15,15 +15,17 @@ use crate::{
 use fxhash::FxHashMap;
 use mesh::transfer::{Reader, Writer};
 
+pub(crate) mod profile;
 pub(crate) mod smooth;
 #[cfg(test)]
 mod tests;
-mod trace;
+pub(crate) mod trace;
 
 use smooth::{smin_f64, Blend};
 
 pub(crate) type V = Vector2<f64>;
 
+#[derive(Clone, Copy)]
 pub(crate) struct Sample {
   pub d: f64,
   pub g: V,
@@ -69,6 +71,14 @@ pub(crate) enum Node {
 }
 
 type Aabb = (V, V);
+
+fn xform_sample(s: Sample, inv: &Matrix3<f64>, scale: f64) -> Sample {
+  Sample {
+    d: s.d * scale,
+    g: inv.fixed_view::<2, 2>(0, 0).transpose() * s.g * scale,
+    feat: s.feat,
+  }
+}
 
 fn union(a: Aabb, b: Aabb) -> Aabb {
   (a.0.inf(&b.0), a.1.sup(&b.1))
@@ -194,8 +204,19 @@ impl Node {
         }
       }
       Node::Min(a, b) | Node::Max(a, b) => {
-        let (sa, sb) = (a.eval(p), b.eval(p));
-        let first = (sa.d <= sb.d) == matches!(self, Node::Min(..));
+        let min = matches!(self, Node::Min(..));
+        let sign = if min { 1. } else { -1. };
+        let swap = min && b.near_key(p) < a.near_key(p);
+        let (x, y) = if swap { (b, a) } else { (a, b) };
+        let sx = x.eval(p);
+        let Some(sy) = y.eval_unless_above(p, sign, sign * sx.d) else {
+          return Sample {
+            feat: mix(sx.feat, !swap as u64),
+            ..sx
+          };
+        };
+        let (sa, sb) = if swap { (sy, sx) } else { (sx, sy) };
+        let first = (sa.d <= sb.d) == min;
         let s = if first { sa } else { sb };
         Sample {
           feat: mix(s.feat, first as u64),
@@ -212,17 +233,27 @@ impl Node {
       }
       Node::Xform {
         inner, inv, scale, ..
-      } => {
-        let s = inner.eval((inv * p.push(1.)).xy());
-        Sample {
-          d: s.d * scale,
-          g: inv.fixed_view::<2, 2>(0, 0).transpose() * s.g * *scale,
-          feat: s.feat,
-        }
-      }
+      } => xform_sample(inner.eval((inv * p.push(1.)).xy()), inv, *scale),
       Node::Smooth { a, b, k, kind, max } => {
-        let (sa, sb) = (a.eval(p), b.eval(p));
         let flip = if *max { -1. } else { 1. };
+        let width = match kind {
+          Blend::Exp | Blend::Root if *k > 0. => None,
+          _ => Some(k.max(0.) * kind.scale()),
+        };
+        let swap = !*max && b.near_key(p) < a.near_key(p);
+        let (x, y) = if swap { (b, a) } else { (a, b) };
+        let sx = x.eval(p);
+        let sy = match width {
+          Some(w) => y.eval_unless_above(p, flip, flip * sx.d + w),
+          None => Some(y.eval(p)),
+        };
+        let Some(sy) = sy else {
+          return Sample {
+            feat: mix(sx.feat, !swap as u64),
+            ..sx
+          };
+        };
+        let (sa, sb) = if swap { (sy, sx) } else { (sx, sy) };
         let (d, w) = smin_f64(*kind, sa.d * flip, sb.d * flip, *k);
         let feat = if w == 1. {
           mix(sa.feat, 1)
@@ -269,6 +300,37 @@ impl Node {
           feat: mix(s.feat, 5 + region(p.x, h.x) + 3 * region(p.y, h.y)),
         }
       }
+    }
+  }
+
+  /// `None` when `sign * self(p) > c` is proven without a full evaluation, else the sample.
+  fn eval_unless_above(&self, p: V, sign: f64, c: f64) -> Option<Sample> {
+    match self {
+      Node::Leaf(leaf) => leaf.eval_unless_above(p, sign, c),
+      Node::Offset(n, r) => n.eval_unless_above(p, sign, c + sign * r).map(|mut s| {
+        s.d -= r;
+        s
+      }),
+      Node::Neg(n) => n.eval_unless_above(p, -sign, c).map(|s| Sample {
+        d: -s.d,
+        g: -s.g,
+        feat: s.feat,
+      }),
+      Node::Xform {
+        inner, inv, scale, ..
+      } => inner
+        .eval_unless_above((inv * p.push(1.)).xy(), sign, c / scale)
+        .map(|s| xform_sample(s, inv, *scale)),
+      _ => Some(self.eval(p)),
+    }
+  }
+
+  /// Heuristic nearness used only to pick which `min` operand to evaluate first.
+  fn near_key(&self, p: V) -> f64 {
+    match self {
+      Node::Leaf(l) => (l.lo - p).sup(&(p - l.hi)).sup(&V::zeros()).norm_squared(),
+      Node::Offset(n, _) | Node::Xform { inner: n, .. } => n.near_key(p),
+      _ => 0.,
     }
   }
 
@@ -676,9 +738,16 @@ impl Leaf {
 
   /// Nearest segment as `(squared distance, segment, param in [0, 1])`.
   fn nearest(&self, p: V) -> (f64, usize, f64) {
+    self.nearest_within(p, f64::INFINITY)
+  }
+
+  /// Like [`Self::nearest`] among segments closer than `sqrt(bound)`; segment `usize::MAX` when
+  /// there are none.
+  fn nearest_within(&self, p: V, bound: f64) -> (f64, usize, f64) {
     let box_d2 = |n: &BvhNode| (n.lo - p).sup(&(p - n.hi)).sup(&V::zeros()).norm_squared();
-    let mut best = (f64::INFINITY, 0, 0.);
-    let mut stack = [0u32; 96];
+    let mut best = (bound, usize::MAX, 0.);
+    // the BVH is balanced, so its depth stays under 32
+    let mut stack = [0u32; 48];
     let mut sp = 1;
     while sp > 0 {
       sp -= 1;
@@ -708,10 +777,25 @@ impl Leaf {
     best
   }
 
+  fn eval_unless_above(&self, p: V, sign: f64, c: f64) -> Option<Sample> {
+    let inside = self.inside(p);
+    // `sign * self(p)` is the unsigned distance; otherwise it is never above `c` cheaply
+    let unsigned = (sign > 0.) != inside;
+    if unsigned && c < 0. {
+      return None;
+    }
+    let bound = if unsigned { c * c } else { f64::INFINITY };
+    let hit = self.nearest_within(p, bound);
+    (hit.1 != usize::MAX).then(|| self.sample(p, inside, hit))
+  }
+
   fn eval(&self, p: V) -> Sample {
-    let (d2, i, h) = self.nearest(p);
+    self.sample(p, self.inside(p), self.nearest(p))
+  }
+
+  fn sample(&self, p: V, inside: bool, (d2, i, h): (f64, usize, f64)) -> Sample {
     let d = d2.sqrt();
-    let s = if self.inside(p) { -1. } else { 1. };
+    let s = if inside { -1. } else { 1. };
     let g = if d > 1e-12 {
       (p - self.a[i] - self.e[i] * h) * (s / d)
     } else {
@@ -736,6 +820,20 @@ impl Leaf {
       feat: mix(self.id, local),
     }
   }
+}
+
+/// Closed loops (points, anchor flags) as one path, in the shape `sdf_to_path` returns.
+pub(crate) fn loops_to_path(loops: impl Iterator<Item = (Vec<V>, Vec<bool>)>) -> Path {
+  let (polylines, anchors) = loops
+    .map(|(pts, anchors)| {
+      let pts = pts
+        .iter()
+        .map(|p| Vec2::new(p.x as f32, p.y as f32))
+        .collect();
+      ((pts, true), anchors)
+    })
+    .unzip();
+  Path::from_polylines(polylines, Some(anchors)).with_fill_rule(Some(FillRule::NonZero))
 }
 
 pub struct Sdf2d {
@@ -895,6 +993,16 @@ impl Sdf2d {
     angle_tol_radians: f32,
     crease_degrees: f32,
   ) -> Result<Path, ErrorStack> {
+    let loops = self.trace_loops(angle_tol_radians, crease_degrees, &trace::DEFAULT_OPTS)?;
+    Ok(loops_to_path(loops.into_iter().map(|l| (l.pts, l.anchors))))
+  }
+
+  pub(crate) fn trace_loops(
+    &self,
+    angle_tol_radians: f32,
+    crease_degrees: f32,
+    opts: &trace::Opts,
+  ) -> Result<Vec<trace::Loop>, ErrorStack> {
     let fail = |msg: String| ErrorStack::new(format!("sdf_to_path: {msg}"));
     let at = |p: V| format!("({:.4}, {:.4})", p.x, p.y);
     let bounds = self.root.sublevel(0.).ok_or_else(|| {
@@ -904,11 +1012,12 @@ impl Sdf2d {
           .to_owned(),
       )
     })?;
-    let loops = trace::trace(
+    trace::trace(
       &self.root,
       bounds,
       angle_tol_radians as f64,
       crease_degrees as f64,
+      opts,
     )
     .map_err(|err| {
       fail(match err {
@@ -932,14 +1041,26 @@ impl Sdf2d {
           "the outline is too intricate to trace within the evaluation budget".to_owned()
         }
       })
-    })?;
-    let to_f32 = |p: &V| Vec2::new(p.x as f32, p.y as f32);
-    let anchors = loops.iter().map(|l| l.anchors.clone()).collect();
-    let polylines = loops
-      .iter()
-      .map(|l| (l.pts.iter().map(to_f32).collect(), true))
-      .collect();
-    Ok(Path::from_polylines(polylines, Some(anchors)).with_fill_rule(Some(FillRule::NonZero)))
+    })
+  }
+
+  /// Newton-projects `p` onto the zero set; `p` itself when that does not reduce `|f|`.
+  pub(crate) fn project(&self, p: Vec2) -> Vec2 {
+    let start = V::new(p.x as f64, p.y as f64);
+    let (mut x, mut s) = (start, self.root.eval(start));
+    let d0 = s.d.abs();
+    for _ in 0..4 {
+      let g2 = s.g.norm_squared();
+      if s.d.abs() <= 1e-10 * (1. + x.norm()) || g2 < 1e-24 {
+        break;
+      }
+      x -= s.g * (s.d / g2);
+      s = self.root.eval(x);
+    }
+    if s.d.abs() > d0 {
+      return p;
+    }
+    Vec2::new(x.x as f32, x.y as f32)
   }
 
   /// The field as an ordinary `|p: vec2|: float` callable.

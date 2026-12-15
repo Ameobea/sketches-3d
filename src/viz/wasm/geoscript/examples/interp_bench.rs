@@ -9,6 +9,7 @@
 
 use std::{
   alloc::{GlobalAlloc, Layout, System},
+  hash::Hasher,
   sync::atomic::{AtomicUsize, Ordering::Relaxed},
   time::Instant,
 };
@@ -136,22 +137,25 @@ fn print_fingerprint(name: &str, ctx: &EvalCtx) {
   for r in ctx.rendered_meshes.borrow().iter() {
     let m = &r.mesh;
     let mut sum = [0f64; 3];
+    let mut h = fxhash::FxHasher::default();
     for v in m.mesh.vertices.values() {
       let p = m.transform.transform_point(&v.position.into());
       for i in 0..3 {
         sum[i] += p[i] as f64;
+        h.write_u32(p[i].to_bits());
       }
     }
     let mut attrs: Vec<_> = m.mesh.vertex_channels.keys().collect();
     attrs.sort();
     println!(
-      "{name}\tmesh\t{}\t{}\t{:.3}\t{:.3}\t{:.3}\t{attrs:?}\t{}",
+      "{name}\tmesh\t{}\t{}\t{:.3}\t{:.3}\t{:.3}\t{attrs:?}\t{}\t{:016x}",
       m.mesh.vertices.len(),
       m.mesh.faces.len(),
       sum[0],
       sum[1],
       sum[2],
-      m.mesh.shading_normals.len()
+      m.mesh.shading_normals.len(),
+      h.finish()
     );
   }
   for t in ctx.rendered_textures.borrow().iter() {

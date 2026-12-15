@@ -13,6 +13,7 @@ use crate::{
     build_topology_samples, callable_path, normalize_guides, normalize_path_sampler_guides,
     path_or_callable,
   },
+  sdf2d::{profile::ProfileTracer, Sdf2d},
   ArgRef, Callable, DynamicCallable, ErrorStack, EvalCtx, MeshHandle, Sym, Value, Vec2,
   EMPTY_KWARGS,
 };
@@ -298,9 +299,16 @@ struct DynamicProfileData {
   /// One entry per profile subpath. A single-loop profile (the common case) has one; multi-subpath
   /// (disjoint or holed) profiles have several. Spans are in global t, closedness per subpath.
   loops: Vec<LoopSpec>,
+  /// Set for an `sdf2d` profile: `sampler` is its coarse outline, and samples are projected onto
+  /// this field's exact zero set.
+  sdf: Option<Rc<Sdf2d>>,
 }
 
 impl DynamicProfileData {
+  fn snap(&self, p: Vec2) -> Vec2 {
+    self.sdf.as_ref().map_or(p, |f| f.project(p))
+  }
+
   fn original_t(&self, v: f32) -> f32 {
     if self.rotation_offset != 0.0 {
       (v + self.rotation_offset).rem_euclid(1.0)
@@ -526,6 +534,7 @@ fn extract_dynamic_profile_data(
         adaptive: None,
         rotation_offset,
         loops: build_loop_specs(callable)?,
+        sdf: None,
       });
     }
     return Ok(DynamicProfileData {
@@ -538,6 +547,7 @@ fn extract_dynamic_profile_data(
         span: (0., 1.),
         closed: true,
       }],
+      sdf: None,
     });
   }
 
@@ -620,6 +630,7 @@ fn extract_dynamic_profile_data(
       adaptive,
       rotation_offset,
       loops,
+      sdf: None,
     });
   }
 
@@ -646,11 +657,14 @@ fn sample_profile_offset(
       EMPTY_KWARGS,
     )
     .map_err(|err| err.wrap("Error calling user-provided sampler returned by `dynamic_profile`"))?;
-  offset_2d.as_vec2().copied().ok_or_else(|| {
-    ErrorStack::new(format!(
-      "Profile sampler must return Vec2, found: {offset_2d:?}"
-    ))
-  })
+  offset_2d
+    .as_vec2()
+    .map(|&p| ring.profile_data.snap(p))
+    .ok_or_else(|| {
+      ErrorStack::new(format!(
+        "Profile sampler must return Vec2, found: {offset_2d:?}"
+      ))
+    })
 }
 
 /// Samples the 3D position by applying the profile offset to the ring's coordinate frame.
@@ -832,7 +846,8 @@ fn sample_one_loop(
   let mut samples = if use_adaptive {
     // A path profile is probed directly in bulk; only black-box samplers pay per-call dispatch.
     // A polyline profile also hands over its joints in loop-local t, so its spans are analyzed
-    // exactly at the joints instead of on a dense uniform grid.
+    // exactly at the joints instead of on a dense uniform grid. An `sdf2d` profile's probes read
+    // its traced outline unprojected: its joints are exact, and only placement depends on them.
     let path = callable_path(&ring.profile_data.sampler);
     let joints: Option<Vec<f32>> = path.filter(|p| p.is_piecewise_linear()).map(|p| {
       let mut js: Vec<f32> = p
@@ -1456,6 +1471,42 @@ pub fn rail_sweep(
   Ok(mesh)
 }
 
+/// Replaces an `sdf2d` profile (bare, or as a map's `sampler`) with its outline for this ring.
+fn sdf_profile_outline(
+  ctx: &EvalCtx,
+  value: Value,
+  tracer: &mut Option<ProfileTracer>,
+  ring_resolution: &RingResolution,
+) -> Result<(Value, Option<Rc<Sdf2d>>), ErrorStack> {
+  let sdf = match &value {
+    Value::Sdf2d(f) => Rc::clone(f),
+    Value::Map(m) => match m.get("sampler") {
+      Some(Value::Sdf2d(f)) => Rc::clone(f),
+      _ => return Ok((value, None)),
+    },
+    _ => return Ok((value, None)),
+  };
+  let samples = match ring_resolution {
+    RingResolution::Uniform(n) => *n,
+    RingResolution::PerLoop(ns) => ns.iter().copied().max().unwrap_or(3),
+  };
+  let tracer = tracer.get_or_insert_with(|| ProfileTracer::new(ctx, samples));
+  let outline = Value::Path(
+    tracer
+      .next(&sdf, ctx)
+      .map_err(|err| err.wrap("Error tracing the `sdf2d` returned by `dynamic_profile`"))?,
+  );
+  let value = match value {
+    Value::Map(m) => {
+      let mut m = (*m).clone();
+      m.insert("sampler".to_owned(), outline);
+      Value::Map(Rc::new(m))
+    }
+    _ => outline,
+  };
+  Ok((value, Some(sdf)))
+}
+
 fn rail_sweep_dynamic(
   ctx: &EvalCtx,
   spine_points: &[Vec3],
@@ -1477,6 +1528,7 @@ fn rail_sweep_dynamic(
   let u_denom = (frames.len() - 1) as f32;
 
   let mut ring_contexts: Vec<RingContext> = Vec::with_capacity(frames.len());
+  let mut sdf_tracer = None;
   let mut u_arclen = 0f32;
   let mut prev_center: Option<Vec3> = None;
   let n_rings = frames.len() - drops_end_ring(spine_points, closed, split_seams) as usize;
@@ -1508,7 +1560,9 @@ fn rail_sweep_dynamic(
       ],
       EMPTY_KWARGS,
     )?;
+    let (result, sdf) = sdf_profile_outline(ctx, result, &mut sdf_tracer, ring_resolution)?;
     let mut profile_data = extract_dynamic_profile_data(ctx, result)?;
+    profile_data.sdf = sdf;
     if profile_data.critical_points.len() < 2 {
       profile_data.critical_points = vec![0.0, 1.0];
     }

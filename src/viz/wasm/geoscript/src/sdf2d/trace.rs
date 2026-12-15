@@ -4,9 +4,10 @@
 
 use std::{
   cell::Cell,
-  collections::HashSet,
   f64::consts::{PI, TAU},
 };
+
+use fxhash::FxHashSet;
 
 use super::{Node, Sample, V};
 
@@ -28,12 +29,21 @@ const FLAT_GRAD: f64 = 1e-7;
 struct Field<'a> {
   node: &'a Node,
   evals: Cell<usize>,
+  /// A root's final probe is usually re-evaluated in full right after.
+  last: Cell<Option<(V, Sample)>>,
 }
 
 impl Field<'_> {
   fn full(&self, p: V) -> Sample {
+    if let Some((q, s)) = self.last.get() {
+      if q == p {
+        return s;
+      }
+    }
     self.evals.set(self.evals.get() + 1);
-    self.node.eval(p)
+    let s = self.node.eval(p);
+    self.last.set(Some((p, s)));
+    s
   }
 
   fn f(&self, p: V) -> f64 {
@@ -52,62 +62,76 @@ fn cross(a: V, b: V) -> f64 {
   a.x * b.y - a.y * b.x
 }
 
-/// Root of `f` in `[a, b]` given `fa = f(a)`; `b` when the interval does not bracket one.
-fn root(mut f: impl FnMut(f64) -> f64, mut a: f64, mut b: f64, mut fa: f64) -> f64 {
-  let mut fb = f(b);
+/// Root of `f` (value, slope) in `[a, b]` given `fa = f(a)`; `b` when the interval does not
+/// bracket one. Newton from the end with the smaller residual, bisecting whenever that leaves the
+/// bracket or two steps fail to halve it.
+fn root(
+  mut f: impl FnMut(f64) -> (f64, f64),
+  mut a: f64,
+  mut b: f64,
+  (mut fa, mut da): (f64, f64),
+  tol: f64,
+) -> f64 {
+  let (mut fb, mut db) = f(b);
   if fa == 0. {
     return a;
   }
   if fb == 0. || (fb > 0.) == (fa > 0.) {
     return b;
   }
-  let tol = 1e-14 * (fa.abs() + fb.abs());
-  let mut side = 0;
+  let mut width = (b - a).abs();
+  let mut slow = 0;
   for _ in 0..100 {
-    let mut c = (a * fb - b * fa) / (fb - fa);
-    if !(c > a.min(b) && c < a.max(b)) {
+    let (x, fx, dx) = if fa.abs() < fb.abs() {
+      (a, fa, da)
+    } else {
+      (b, fb, db)
+    };
+    let mut c = x - fx / dx;
+    if slow >= 2 || !(c > a.min(b) && c < a.max(b)) {
       c = 0.5 * (a + b);
+      slow = 0;
     }
-    let fc = f(c);
+    let (fc, dc) = f(c);
     if fc.abs() <= tol || (b - a).abs() <= 1e-15 * (1. + a.abs().max(b.abs())) {
       return c;
     }
     if (fc > 0.) == (fa > 0.) {
-      (a, fa) = (c, fc);
-      if side == -1 {
-        fb *= 0.5;
-      }
-      side = -1;
+      (a, fa, da) = (c, fc, dc);
     } else {
-      (b, fb) = (c, fc);
-      if side == 1 {
-        fa *= 0.5;
-      }
-      side = 1;
+      (b, fb, db) = (c, fc, dc);
     }
+    let w = (b - a).abs();
+    slow = if w > 0.5 * width { slow + 1 } else { 0 };
+    width = w;
   }
   0.5 * (a + b)
 }
 
 // Few suffice: an interval is skipped only when the Lipschitz bound excludes a root in it, and
 // subdivided otherwise.
-const CIRCLE_SAMPLES: usize = 16;
+const CIRCLE_SAMPLES: usize = 8;
 
 /// Every sign change of the field on the circle `|x - p| = r` as `(angle, forward)`, where a
 /// forward crossing is the one a counter-clockwise outline leaves through. `None` when the
 /// crossings cannot be resolved at this radius.
 fn circle_crossings(field: &Field, p: V, r: f64) -> Option<Vec<(f64, bool)>> {
-  let at = |t: f64| p + V::new(t.cos(), t.sin()) * r;
+  let probe = |t: f64| {
+    let (sin, cos) = t.sin_cos();
+    let s = field.full(p + V::new(cos, sin) * r);
+    (s.d, s.g.dot(&V::new(-sin, cos)) * r)
+  };
   let theta = |k: usize| -PI + 0.0371 + TAU * k as f64 / CIRCLE_SAMPLES as f64;
-  let mut fv: Vec<f64> = (0..CIRCLE_SAMPLES).map(|k| field.f(at(theta(k)))).collect();
+  let mut fv: Vec<(f64, f64)> = (0..CIRCLE_SAMPLES).map(|k| probe(theta(k))).collect();
   fv.push(fv[0]);
-  let mut stack: Vec<(f64, f64, f64, f64)> = (0..CIRCLE_SAMPLES)
-    .map(|k| (theta(k), fv[k], theta(k + 1), fv[k + 1]))
+  let mut stack: Vec<(f64, (f64, f64), f64, f64)> = (0..CIRCLE_SAMPLES)
+    .map(|k| (theta(k), fv[k], theta(k + 1), fv[k + 1].0))
     .collect();
   let (mut out, mut pending, mut budget) = (Vec::new(), Vec::new(), 600);
-  while let Some((ta, fa, tb, fb)) = stack.pop() {
+  while let Some((ta, sa, tb, fb)) = stack.pop() {
+    let fa = sa.0;
     if (fa > 0.) != (fb > 0.) {
-      out.push((root(|t| field.f(at(t)), ta, tb, fa), fa > 0.));
+      out.push((root(probe, ta, tb, sa, 1e-12 * r), fa > 0.));
     } else if fa.abs() + fb.abs() <= r * (tb - ta) {
       if tb - ta < 1e-5 || budget == 0 {
         pending.push(0.5 * (ta + tb));
@@ -115,9 +139,9 @@ fn circle_crossings(field: &Field, p: V, r: f64) -> Option<Vec<(f64, bool)>> {
       }
       budget -= 1;
       let tm = 0.5 * (ta + tb);
-      let fm = field.f(at(tm));
-      stack.push((ta, fa, tm, fm));
-      stack.push((tm, fm, tb, fb));
+      let sm = probe(tm);
+      stack.push((ta, sa, tm, sm.0));
+      stack.push((tm, sm, tb, fb));
     }
   }
   // an unresolved sliver is harmless when it only abuts a crossing that was found
@@ -132,24 +156,33 @@ fn project_mid(field: &Field, p: V, q: V, limit: f64) -> Option<V> {
   let c = (p + q) * 0.5;
   let e = q - p;
   let len = e.norm();
-  let f0 = field.f(c);
-  if f0.abs() < 1e-14 {
+  let s0 = field.full(c);
+  if s0.d.abs() < 1e-14 {
     return Some(c);
   }
   // right of travel is outside
-  let n = V::new(e.y, -e.x) / len * if f0 < 0. { 1. } else { -1. };
-  let (mut s, mut f) = (0., f0);
+  let n = V::new(e.y, -e.x) / len * if s0.d < 0. { 1. } else { -1. };
+  let probe = |t: f64| {
+    let s = field.full(c + n * t);
+    (s.d, s.g.dot(&n))
+  };
+  let floor = 1e-4 * len;
+  let (mut s, mut fd) = (0., (s0.d, s0.g.dot(&n)));
   for _ in 0..4000 {
+    let (f, d) = fd;
+    // A Newton step overshot just past the root brackets it at once. Stepping further than `floor`
+    // beyond the Lipschitz-safe `|f|` could skip a thin feature.
+    let newton = if f * d < 0. { -1.001 * f / d } else { 0. };
     let s0 = s;
-    s += f.abs().max(1e-4 * len);
+    s += f.abs().max(newton.max(floor).min(f.abs() + floor));
     if s > limit {
       return None;
     }
-    let f1 = field.f(c + n * s);
-    if (f1 > 0.) != (f0 > 0.) {
-      return Some(c + n * root(|t| field.f(c + n * t), s0, s, f));
+    let fd1 = probe(s);
+    if (fd1.0 > 0.) != (f > 0.) {
+      return Some(c + n * root(probe, s0, s, fd, 1e-12 * len));
     }
-    f = f1;
+    fd = fd1;
   }
   None
 }
@@ -407,17 +440,26 @@ fn seg_dist(p: V, a: V, b: V) -> f64 {
   (p - a - e * h).norm()
 }
 
+fn near_outline(field: &Field, lo: V, cs: f64, (i, j): (i64, i64)) -> bool {
+  field
+    .f(lo + V::new(i as f64 + 0.5, j as f64 + 0.5) * cs)
+    .abs()
+    <= cs * 0.7072
+}
+
 /// Leaf cells of a quadtree over the bounds that the outline crosses. A cell is dropped only when
-/// `|f(center)|` exceeds its half-diagonal, so every loop wider than `min_cell` is found.
+/// `|f(center)|` exceeds its half-diagonal, so every loop wider than `min_cell` is found. The leaf
+/// level is returned unfiltered: the caller tests [`near_outline`] only on cells no traced loop
+/// already covers.
 fn seed_cells(field: &Field, lo: V, size: f64, min_cell: f64) -> (Vec<(i64, i64)>, f64) {
   let mut cs = size / 8.;
   let mut cells: Vec<(i64, i64)> = (0..8).flat_map(|i| (0..8).map(move |j| (i, j))).collect();
   loop {
-    cells.retain(|&(i, j)| {
-      let c = lo + V::new(i as f64 + 0.5, j as f64 + 0.5) * cs;
-      field.f(c).abs() <= cs * 0.7072
-    });
-    if cs <= min_cell || cells.is_empty() {
+    if cs <= min_cell {
+      return (cells, cs);
+    }
+    cells.retain(|&c| near_outline(field, lo, cs, c));
+    if cells.is_empty() {
       return (cells, cs);
     }
     cs *= 0.5;
@@ -435,11 +477,43 @@ fn seed_cells(field: &Field, lo: V, size: f64, min_cell: f64) -> (Vec<(i64, i64)
   }
 }
 
+/// How [`trace`] looks for loops. The tracer's longest step is `1 / step_div` of the bounds and the
+/// seed quadtree resolves loops down to `1 / seed_div` of them. Each of `hints`, a point near
+/// an expected loop, is projected onto the outline and traced before the quadtree runs.
+pub(crate) struct Opts<'a> {
+  pub step_div: f64,
+  pub seed_div: f64,
+  pub hints: &'a [V],
+}
+
+pub(crate) const DEFAULT_OPTS: Opts<'static> = Opts {
+  step_div: 60.,
+  seed_div: 256.,
+  hints: &[],
+};
+
+/// Newton projection of `p` onto the zero set, if it converges.
+fn project(field: &Field, mut p: V, tol: f64) -> Option<V> {
+  for _ in 0..8 {
+    let s = field.full(p);
+    if s.d.abs() <= tol {
+      return Some(p);
+    }
+    let g2 = s.g.norm_squared();
+    if g2 < FLAT_GRAD * FLAT_GRAD {
+      return None;
+    }
+    p -= s.g * (s.d / g2);
+  }
+  None
+}
+
 pub(crate) fn trace(
   node: &Node,
   (lo, hi): (V, V),
   angle_tol: f64,
   crease: f64,
+  opts: &Opts,
 ) -> Result<Vec<Loop>, TraceError> {
   let scale = (hi - lo).max();
   if !(scale > 0.) {
@@ -448,9 +522,10 @@ pub(crate) fn trace(
   let field = Field {
     node,
     evals: Cell::new(0),
+    last: Cell::new(None),
   };
   let lo = lo - V::repeat(0.03 * scale);
-  let (cells, cs) = seed_cells(&field, lo, scale * 1.06, scale / 256.);
+  let (cells, cs) = seed_cells(&field, lo, scale * 1.06, scale * 1.06 / opts.seed_div);
   let corner = |(i, j): (i64, i64), k: usize| {
     lo + V::new((i + [0, 1, 1, 0][k]) as f64, (j + [0, 0, 1, 1][k]) as f64) * cs
   };
@@ -460,32 +535,27 @@ pub(crate) fn trace(
       ((p.y - lo.y) / cs).floor() as i64,
     )
   };
-  let mut crossed: HashSet<(i64, i64)> = HashSet::new();
+  let mut crossed: FxHashSet<(i64, i64)> = FxHashSet::default();
   let mut loops: Vec<Vec<Pt>> = Vec::new();
-  for &cell in &cells {
-    if crossed.contains(&cell) {
-      continue;
-    }
-    let fv: [f64; 4] = std::array::from_fn(|k| field.f(corner(cell, k)));
-    let Some(k) = (0..4).find(|&k| (fv[k] > 0.) != (fv[(k + 1) % 4] > 0.)) else {
-      continue;
-    };
-    let near = (-1..=1).any(|dx| (-1..=1).any(|dy| crossed.contains(&(cell.0 + dx, cell.1 + dy))));
-    let (a, b) = (corner(cell, k), corner(cell, (k + 1) % 4));
-    let seed = a + (b - a) * root(|t| field.f(a + (b - a) * t), 0., 1., fv[k]);
-    // a cell beside a traced loop is usually that loop clipping its corner
-    if near
-      && loops.iter().any(|l| {
-        (0..l.len()).any(|i| seg_dist(seed, l[i].x, l[(i + 1) % l.len()].x) < 5e-4 * scale)
-      })
-    {
-      continue;
-    }
+  let (h, sag_ratio) = (scale / opts.step_div, 0.5 * (angle_tol / 4.).tan());
+  // a traced loop's chords stray up to `sag_ratio * h` from the outline itself
+  let dup_tol = (5e-4 * scale).max(2. * sag_ratio * h);
+  let dilate = (dup_tol / cs).floor() as i64;
+  let on_loop = |seed: V, loops: &[Vec<Pt>]| {
+    loops
+      .iter()
+      .any(|l| (0..l.len()).any(|i| seg_dist(seed, l[i].x, l[(i + 1) % l.len()].x) < dup_tol))
+  };
+  let trace_from = |seed: V,
+                    cell: (i64, i64),
+                    loops: &mut Vec<Vec<Pt>>,
+                    crossed: &mut FxHashSet<(i64, i64)>|
+   -> Result<(), TraceError> {
     let mut tracer = Tracer {
       field: &field,
-      h: scale / 60.,
+      h,
       eps_len: 1e-9 * scale,
-      sag_ratio: 0.5 * (angle_tol / 4.).tan(),
+      sag_ratio,
       crease,
       pts: Vec::new(),
     };
@@ -499,11 +569,48 @@ pub(crate) fn trace(
     for i in 0..pts.len() {
       let (a, b) = (pts[i].x, pts[(i + 1) % pts.len()].x);
       let steps = ((b - a).norm() / (0.5 * cs)).ceil().max(1.) as usize;
-      crossed.extend((0..=steps).map(|s| cell_of(a + (b - a) * (s as f64 / steps as f64))));
+      for s in 0..=steps {
+        let (i, j) = cell_of(a + (b - a) * (s as f64 / steps as f64));
+        let ring = -dilate..=dilate;
+        crossed.extend(
+          ring
+            .clone()
+            .flat_map(|di| ring.clone().map(move |dj| (i + di, j + dj))),
+        );
+      }
     }
     if pts.len() >= 3 {
       loops.push(pts);
     }
+    Ok(())
+  };
+  for &hint in opts.hints {
+    if let Some(seed) = project(&field, hint, 1e-12 * scale) {
+      if !on_loop(seed, &loops) {
+        trace_from(seed, cell_of(seed), &mut loops, &mut crossed)?;
+      }
+    }
+  }
+  for &cell in &cells {
+    if crossed.contains(&cell) || !near_outline(&field, lo, cs, cell) {
+      continue;
+    }
+    let fv: [Sample; 4] = std::array::from_fn(|k| field.full(corner(cell, k)));
+    let Some(k) = (0..4).find(|&k| (fv[k].d > 0.) != (fv[(k + 1) % 4].d > 0.)) else {
+      continue;
+    };
+    let near = (-1..=1).any(|dx| (-1..=1).any(|dy| crossed.contains(&(cell.0 + dx, cell.1 + dy))));
+    let (a, b) = (corner(cell, k), corner(cell, (k + 1) % 4));
+    let edge = |t: f64| {
+      let s = field.full(a + (b - a) * t);
+      (s.d, s.g.dot(&(b - a)))
+    };
+    let seed = a + (b - a) * root(edge, 0., 1., (fv[k].d, fv[k].g.dot(&(b - a))), 1e-12 * cs);
+    // a cell beside a traced loop is usually that loop clipping its corner
+    if near && on_loop(seed, &loops) {
+      continue;
+    }
+    trace_from(seed, cell, &mut loops, &mut crossed)?;
   }
   if loops.is_empty() {
     return Err(TraceError::Empty);
