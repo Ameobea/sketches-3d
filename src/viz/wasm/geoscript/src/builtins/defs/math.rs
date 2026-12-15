@@ -815,22 +815,70 @@ pub const DEFS: &[FnDef] = &[
         "Per-channel `a % b` of a constant against a texture",
         args![arg("a", "num"), arg("b", "texture"),]
       ),
+      sig(
+        "vec2",
+        "Component-wise `a % b` (a number `b` applies to every component); each result takes the \
+         sign of `a`",
+        args![arg("a", "vec2"), arg("b", "vec2 | num"),]
+      ),
+      sig(
+        "vec3",
+        "Component-wise `a % b` (a number `b` applies to every component); each result takes the \
+         sign of `a`",
+        args![arg("a", "vec3"), arg("b", "vec3 | num"),]
+      ),
+      sig(
+        "vec4",
+        "Component-wise `a % b` (a number `b` applies to every component); each result takes the \
+         sign of `a`",
+        args![arg("a", "vec4"), arg("b", "vec4 | num"),]
+      ),
+    ]),
+  def("mod_floor")
+    .imp(builtin_fn!(mod_floor, |c| Ok(zip_comps(
+      [c.arg(0), c.arg(1)],
+      |[a, b]| mod_floor(a, b)
+    ))))
+    .aliases(&["gmod"])
+    .sigs(sigs![
+      sig(
+        "float",
+        "GLSL-style `mod`: `a - b * floor(a / b)`, so the result takes the sign of `b` (`gmod(-1, \
+         3)` is `2`), unlike `%` / `mod`, which follow the sign of `a`.  Matches GLSL for finite \
+         inputs; NaN, infinity and zero-divisor results are not guaranteed to match GLSL.",
+        args![arg("a", "num"), arg("b", "num"),]
+      ),
+      sig(
+        "vec2",
+        "Component-wise GLSL-style `mod`",
+        args![arg("a", "vec2"), arg("b", "vec2 | num"),]
+      ),
+      sig(
+        "vec3",
+        "Component-wise GLSL-style `mod`",
+        args![arg("a", "vec3"), arg("b", "vec3 | num"),]
+      ),
+      sig(
+        "vec4",
+        "Component-wise GLSL-style `mod`",
+        args![arg("a", "vec4"), arg("b", "vec4 | num"),]
+      ),
     ]),
   def("max")
     .imp(builtin_fn!(max, |c| match c.def_ix {
       8 => sort::min_max_seq_impl::<true>(c.ctx, c.arg_refs, c.args, c.kwargs),
       sdf2d::MIN_MAX_SDF_DEF_IX => sdf2d::min_max::<true>(c.arg_refs, c.args, c.kwargs),
-      _ => min_max_impl(c.def_ix, c.arg(0), c.arg(1), "max", i64::max, f32::max),
+      _ => min_max_impl(c.def_ix, c.arg(0), c.arg(1), "max", i64::max, f32::maximum),
     }))
     .sigs(sigs![
       sig(
         "int",
-        "Returns the minimum of the provided arguments",
+        "Returns the maximum of the provided arguments",
         args![arg("a", "int"), arg("b", "int"),]
       ),
       sig(
         "float",
-        "Returns maximum of the provided arguments",
+        "Returns the maximum of the provided arguments; NaN if either is NaN",
         args![arg("a", "num"), arg("b", "num"),]
       ),
       sig(
@@ -889,7 +937,7 @@ pub const DEFS: &[FnDef] = &[
     .imp(builtin_fn!(min, |c| match c.def_ix {
       8 => sort::min_max_seq_impl::<false>(c.ctx, c.arg_refs, c.args, c.kwargs),
       sdf2d::MIN_MAX_SDF_DEF_IX => sdf2d::min_max::<false>(c.arg_refs, c.args, c.kwargs),
-      _ => min_max_impl(c.def_ix, c.arg(0), c.arg(1), "min", i64::min, f32::min),
+      _ => min_max_impl(c.def_ix, c.arg(0), c.arg(1), "min", i64::min, f32::minimum),
     }))
     .sigs(sigs![
       sig(
@@ -899,7 +947,7 @@ pub const DEFS: &[FnDef] = &[
       ),
       sig(
         "float",
-        "Returns minimum of the provided arguments",
+        "Returns the minimum of the provided arguments; NaN if either is NaN",
         args![arg("a", "num"), arg("b", "num"),]
       ),
       sig(
@@ -1431,6 +1479,39 @@ pub const DEFS: &[FnDef] = &[
         args![arg("value", "vec4"),]
       ),
     ]),
+  def("fract_floor")
+    .imp(componentwise!(fract_floor, fract_floor))
+    .aliases(&["gfract"])
+    .sigs(sigs![
+      sig(
+        "float",
+        "GLSL-style `fract`: `x - floor(x)`, so `gfract(-0.25)` is `0.75` where `fract` keeps the \
+         sign and gives `-0.25`.  The result is in [0, 1) for finite inputs, except that a tiny \
+         negative input rounds to exactly `1` (as `x - floor(x)` does in GLSL).  NaN and infinity \
+         results are not guaranteed to match GLSL.",
+        args![arg("x", "num"),]
+      ),
+      sig(
+        "vec3",
+        "Component-wise GLSL-style `fract`",
+        args![arg("x", "vec3"),]
+      ),
+      sig(
+        "vec2",
+        "Component-wise GLSL-style `fract`",
+        args![arg("x", "vec2"),]
+      ),
+      sig(
+        "texture",
+        "GLSL-style `fract` of every channel of a texture",
+        args![arg("x", "texture"),]
+      ),
+      sig(
+        "vec4",
+        "Component-wise GLSL-style `fract`",
+        args![arg("x", "vec4"),]
+      ),
+    ]),
   def("round")
     .imp(componentwise!(round, f32::round))
     .sigs(sigs![
@@ -1603,6 +1684,21 @@ pub const DEFS: &[FnDef] = &[
         args![arg("a", "bool"), arg("b", "bool"),]
       ),
       sig("bool", "`a == b`", args![arg("a", "str"), arg("b", "str"),]),
+      sig(
+        "bool",
+        "`a == b`: true if all components are equal",
+        args![arg("a", "vec2"), arg("b", "vec2"),]
+      ),
+      sig(
+        "bool",
+        "`a == b`: true if all components are equal",
+        args![arg("a", "vec3"), arg("b", "vec3"),]
+      ),
+      sig(
+        "bool",
+        "`a == b`: true if all components are equal",
+        args![arg("a", "vec4"), arg("b", "vec4"),]
+      ),
     ]),
   def("neq")
     .imp(builtin_fn!(neq, |c| {
@@ -1621,6 +1717,21 @@ pub const DEFS: &[FnDef] = &[
         args![arg("a", "bool"), arg("b", "bool"),]
       ),
       sig("bool", "`a != b`", args![arg("a", "str"), arg("b", "str"),]),
+      sig(
+        "bool",
+        "`a != b`: true if any component differs",
+        args![arg("a", "vec2"), arg("b", "vec2"),]
+      ),
+      sig(
+        "bool",
+        "`a != b`: true if any component differs",
+        args![arg("a", "vec3"), arg("b", "vec3"),]
+      ),
+      sig(
+        "bool",
+        "`a != b`: true if any component differs",
+        args![arg("a", "vec4"), arg("b", "vec4"),]
+      ),
     ]),
   def("lerp")
     .imp(builtin_fn!(lerp, |c| match c.def_ix {
@@ -1688,6 +1799,27 @@ pub const DEFS: &[FnDef] = &[
           arg("a", "sdf2d"),
           arg("b", "sdf2d"),
         ]
+      ),
+      sig(
+        "vec2",
+        "Blends each component of `a` toward `b` by the matching component of `t`.  Each \
+         component is `t*b + (1 - t)*a` (exactly `b` where `t` is `1`), the same formula as the \
+         number-`t` vector overloads, so `lerp(vec2(t), a, b)` equals `lerp(t, a, b)`.",
+        args![arg("t", "vec2"), arg("a", "vec2"), arg("b", "vec2"),]
+      ),
+      sig(
+        "vec3",
+        "Blends each component of `a` toward `b` by the matching component of `t`.  Each \
+         component is `t*b + (1 - t)*a` (exactly `b` where `t` is `1`), the same formula as the \
+         number-`t` vector overloads, so `lerp(vec3(t), a, b)` equals `lerp(t, a, b)`.",
+        args![arg("t", "vec3"), arg("a", "vec3"), arg("b", "vec3"),]
+      ),
+      sig(
+        "vec4",
+        "Blends each component of `a` toward `b` by the matching component of `t`.  Each \
+         component is `t*b + (1 - t)*a` (exactly `b` where `t` is `1`), the same formula as the \
+         number-`t` vector overloads, so `lerp(vec4(t), a, b)` equals `lerp(t, a, b)`.",
+        args![arg("t", "vec4"), arg("a", "vec4"), arg("b", "vec4"),]
       ),
     ]),
   def("ramp")
@@ -1819,6 +1951,67 @@ pub const DEFS: &[FnDef] = &[
           arg("x", "texture"),
         ]
       ),
+      sig(
+        "vec2",
+        "Component-wise `smoothstep`; each edge is a number shared by every component or a vector \
+         of per-component edges",
+        args![
+          arg("edge0", "num | vec2"),
+          arg("edge1", "num | vec2"),
+          arg("x", "vec2"),
+        ]
+      ),
+      sig(
+        "vec3",
+        "Component-wise `smoothstep`; each edge is a number shared by every component or a vector \
+         of per-component edges",
+        args![
+          arg("edge0", "num | vec3"),
+          arg("edge1", "num | vec3"),
+          arg("x", "vec3"),
+        ]
+      ),
+      sig(
+        "vec4",
+        "Component-wise `smoothstep`; each edge is a number shared by every component or a vector \
+         of per-component edges",
+        args![
+          arg("edge0", "num | vec4"),
+          arg("edge1", "num | vec4"),
+          arg("x", "vec4"),
+        ]
+      ),
+    ]),
+  def("step")
+    .imp(builtin_fn!(step, |c| Ok(zip_comps(
+      [c.arg(0), c.arg(1)],
+      |[e, x]| step(e, x)
+    ))))
+    .sigs(sigs![
+      sig(
+        "float",
+        "GLSL-style `step`: `1` if `x >= edge`, else `0`.  Note the GLSL argument order: the edge \
+         comes first.  NaN inputs give `0`, which is not guaranteed to match GLSL.",
+        args![arg("edge", "num"), arg("x", "num"),]
+      ),
+      sig(
+        "vec2",
+        "Component-wise `step`; `edge` is a number shared by every component or a vector of \
+         per-component edges",
+        args![arg("edge", "num | vec2"), arg("x", "vec2"),]
+      ),
+      sig(
+        "vec3",
+        "Component-wise `step`; `edge` is a number shared by every component or a vector of \
+         per-component edges",
+        args![arg("edge", "num | vec3"), arg("x", "vec3"),]
+      ),
+      sig(
+        "vec4",
+        "Component-wise `step`; `edge` is a number shared by every component or a vector of \
+         per-component edges",
+        args![arg("edge", "num | vec4"), arg("x", "vec4"),]
+      ),
     ]),
   def("linearstep")
     .imp(imp!(linearstep_impl(def_ix, arg_refs, args, kwargs)))
@@ -1853,6 +2046,11 @@ pub const DEFS: &[FnDef] = &[
         "float",
         "`sqrt((a.x - b.x)^2 + (a.y - b.y)^2 + (a.z - b.z)^2 + (a.w - b.w)^2)`",
         args![arg("a", "vec4"), arg("b", "vec4"),]
+      ),
+      sig(
+        "float",
+        "`abs(a - b)`",
+        args![arg("a", "num"), arg("b", "num"),]
       ),
     ]),
   def("normalize")

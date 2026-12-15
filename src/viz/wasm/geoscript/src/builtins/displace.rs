@@ -76,7 +76,7 @@ fn height_args(p: Vec3, n: Vec3, dist: Option<f32>) -> SmallVec<[Value; 3]> {
 
 impl<'a> Height<'a> {
   fn new(
-    ctx: &EvalCtx,
+    ctx: &'a EvalCtx,
     builtin: &'static str,
     v: &'a Value,
     mesh: &LinkedMesh<()>,
@@ -1313,9 +1313,8 @@ fn refine_height(
       .map(|(k, v)| (k, bits(v.position)))
       .collect();
     let uncut = |why: &str| {
-      let loc = ctx.resolve_loc(crate::tex_vectorize::body_loc(sides.closure));
       ctx.push_warning(
-        loc,
+        crate::tex_vectorize::body_loc(sides.closure),
         &format!("displace: {why}; it is left as a ramp, not cut into a wall"),
       );
     };
@@ -1724,7 +1723,7 @@ struct Offsets<'a> {
 }
 
 fn height_offsets<'a>(
-  ctx: &EvalCtx,
+  ctx: &'a EvalCtx,
   builtin: &'static str,
   height_val: &'a Value,
   mut out: LinkedMesh<()>,

@@ -16,6 +16,7 @@ const INTERNAL_PROXY_GEOTOY_API_BASE_URL = '/geotoy_api';
 export interface User {
   id: number;
   username: string;
+  is_admin: boolean;
 }
 
 export interface Registration {
@@ -39,6 +40,7 @@ export interface Composition {
   updated_at: string;
   is_shared: boolean;
   is_featured: boolean;
+  featured_weight: number;
   tags: string[];
 }
 
@@ -635,6 +637,12 @@ export const updateComposition = (
     method: 'PATCH',
     body: JSON.stringify({ field_mask: fieldMask, patch }),
   });
+
+export const setCompositionFeatured = (
+  id: number,
+  patch: { is_featured?: boolean; featured_weight?: number }
+): Promise<Composition> =>
+  apiFetch<Composition>(`/compositions/${id}/featured`, { method: 'PATCH', body: JSON.stringify(patch) });
 
 export const createCompositionVersion = (
   id: number,

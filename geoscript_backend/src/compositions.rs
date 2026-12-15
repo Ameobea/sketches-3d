@@ -129,6 +129,7 @@ pub struct Composition {
   pub updated_at: DateTime<Utc>,
   pub is_shared: bool,
   pub is_featured: bool,
+  pub featured_weight: i64,
   /// Lives in the `composition_tags` join table rather than on the row; populated after the fetch.
   #[sqlx(skip)]
   pub tags: Vec<String>,
@@ -551,7 +552,7 @@ pub async fn get_composition(
 
   let visible = composition.is_shared
     || is_admin
-    || user_opt.is_some_and(|user| user.id == composition.author_id);
+    || user_opt.is_some_and(|user| user.is_admin || user.id == composition.author_id);
   if !visible {
     return Err(not_found());
   }
@@ -689,9 +690,15 @@ async fn list_compositions(
   if let Some(is_shared) = is_shared {
     where_conditions.push(format!("c.is_shared = {}", is_shared as i32));
   }
-  if is_featured.unwrap_or(false) {
+  let featured_only = is_featured.unwrap_or(false);
+  if featured_only {
     where_conditions.push("c.is_featured = 1".to_string());
   }
+  let order_by = if featured_only {
+    "c.featured_weight DESC, c.id DESC"
+  } else {
+    "c.updated_at DESC"
+  };
 
   let where_clause = if where_conditions.is_empty() {
     "".to_string()
@@ -719,7 +726,7 @@ JOIN (
   FROM composition_versions
 ) cv ON c.id = cv.composition_id AND cv.rn = 1
 {where_clause}
-ORDER BY c.updated_at DESC
+ORDER BY {order_by}
 {}",
     if include_code {
       "cv.tree as latest_tree"
@@ -935,6 +942,53 @@ pub async fn update_composition(
     State(pool.clone()),
     Path(composition_id),
     Extension(Some(user.clone())),
+    Query(AdminTokenQuery { admin_token: None }),
+  )
+  .await
+}
+
+#[derive(Deserialize)]
+pub struct SetFeaturedRequest {
+  is_featured: Option<bool>,
+  featured_weight: Option<i64>,
+}
+
+pub async fn set_composition_featured(
+  State(pool): State<SqlitePool>,
+  Extension(user): Extension<User>,
+  Path(composition_id): Path<i64>,
+  Json(req): Json<SetFeaturedRequest>,
+) -> Result<Json<Composition>, APIError> {
+  if !user.is_admin {
+    return Err(APIError::new(StatusCode::FORBIDDEN, "Admin only"));
+  }
+
+  let res = sqlx::query(
+    "UPDATE compositions SET is_featured = COALESCE(?, is_featured), featured_weight = \
+     COALESCE(?, featured_weight) WHERE id = ?",
+  )
+  .bind(req.is_featured)
+  .bind(req.featured_weight)
+  .bind(composition_id)
+  .execute(&pool)
+  .await
+  .map_err(|err| {
+    APIError::new(
+      StatusCode::INTERNAL_SERVER_ERROR,
+      format!("Failed to update composition: {err}"),
+    )
+  })?;
+  if res.rows_affected() == 0 {
+    return Err(APIError::new(
+      StatusCode::NOT_FOUND,
+      "Composition not found",
+    ));
+  }
+
+  get_composition(
+    State(pool),
+    Path(composition_id),
+    Extension(Some(user)),
     Query(AdminTokenQuery { admin_token: None }),
   )
   .await

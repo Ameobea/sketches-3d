@@ -13,7 +13,7 @@ export const geoscriptHighlighting = styleTags({
   TypeAtom: t.typeName,
   TypeParams: t.typeName,
   TypeKw: t.keyword,
-  'Kwarg/Identifier': t.attributeName,
+  'Kwarg/Identifier Kwarg/Return': t.attributeName,
   'MapKV/Identifier': t.propertyName,
   'StaticFieldAccessExpr/Identifier': t.propertyName,
   'StaticFieldAccessExpr/ConstLedSwizzle': t.propertyName,

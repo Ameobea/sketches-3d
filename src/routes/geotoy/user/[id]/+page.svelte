@@ -4,6 +4,7 @@
   import { deleteComposition } from 'src/geoscript/geotoyAPIClient';
   import { logGeotoyEvent } from 'src/analytics';
   import { showToast } from 'src/viz/util/GlobalToastState.svelte';
+  import FeatureControls from '../../FeatureControls.svelte';
   import GeotoyHeader from '../../GeotoyHeader.svelte';
   import type { PageData } from './$types';
 
@@ -89,6 +90,9 @@
           </div>
 
           <div class="actions">
+            {#if data.me?.is_admin}
+              <FeatureControls {comp} />
+            {/if}
             <a href={resolve(`geotoy/history/${comp.id}`)} class="action-link">history</a>
             {#if data.isMe}
               <button class="delete-btn" onclick={() => doDeleteComposition(comp.id)}>delete</button>

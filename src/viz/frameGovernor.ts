@@ -36,6 +36,8 @@ const TEX_SLOTS = [
   'lightMap',
   'iridescenceMap',
   'clearcoatMap',
+  'clearcoatRoughnessMap',
+  'glintMap',
   'specularMap',
 ] as const;
 

@@ -1132,17 +1132,20 @@
   );
   const editorVectorizeMarkers = $derived.by((): VectorizeMarker[] => {
     const sel = treeState.state.selectedId;
-    const bails = vectorizeRows
-      .filter(r => !r.vectorized && r.nodeId === sel && r.reason !== null)
-      .map(r => ({ line: r.line, col: r.col, reason: `not vectorized: ${r.reason}` }));
-    if (!lastRun || !sel) return bails;
+    if (!lastRun || !sel) return [];
     const { tree, moduleNameToNodeId } = lastRun;
     const node = tree.nodes[sel];
     const offset = node ? moduleSourceLineOffset(node, tree) : 0;
     const warnings = lastRun.warnings
       .filter(w => moduleNameToNodeId[w.module] === sel)
       .map(w => ({ line: w.line - offset, col: w.col, reason: w.message }));
-    return [...bails, ...warnings];
+    // Bails big enough to matter already arrive as warnings; the report adds the rest.
+    const warned = new Set(warnings.map(w => `${w.line}:${w.col}`));
+    const bails = vectorizeRows
+      .filter(r => !r.vectorized && r.nodeId === sel && r.reason !== null)
+      .filter(r => !warned.has(`${r.line}:${r.col}`))
+      .map(r => ({ line: r.line, col: r.col, reason: `not vectorized: ${r.reason}` }));
+    return [...warnings, ...bails];
   });
   const runMetrics = $derived.by((): StatusMetric[] | null => {
     if (!execution.runStats) return null;

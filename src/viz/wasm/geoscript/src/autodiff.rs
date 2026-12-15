@@ -406,6 +406,9 @@ impl<'a> DerivCtx<'a> {
           kwargs,
           target_res: _,
         } = call;
+        if self.is_builtin(target, "fbm") {
+          return self.diff_fbm(args, kwargs, *loc);
+        }
         if !kwargs.is_empty() {
           return Err(self.err(
             "autodiff: keyword arguments in a differentiated call are not supported",
@@ -502,6 +505,82 @@ impl<'a> DerivCtx<'a> {
         *loc,
       )),
     }
+  }
+
+  fn is_builtin(&self, target: &FunctionCallTarget, name: &str) -> bool {
+    let callable = match target {
+      FunctionCallTarget::Literal(c) => Rc::clone(c),
+      FunctionCallTarget::Name(sym) => match self.captures.get(*sym) {
+        Some(Value::Callable(c)) => c,
+        Some(_) => return false,
+        None => return self.ctx.with_resolved_sym(*sym, |s| s == name),
+      },
+    };
+    matches!(&*callable, Callable::Builtin { fn_entry_ix, .. } if fn_sigs().entries[*fn_entry_ix].0 == name)
+  }
+
+  /// `fbm` (any arg form, kwargs included) differentiates in `pos` through `fbm_grad`, whose `.x`
+  /// is the same value bit for bit.
+  fn diff_fbm(
+    &mut self,
+    args: &[Expr],
+    kwargs: &FxHashMap<Sym, Expr>,
+    loc: SourceLoc,
+  ) -> Result<(Expr, Tangent), ErrorStack> {
+    let pos_sym = self.ctx.interned_symbols.intern("pos");
+    let mut dpos = None;
+    let mut check = |dcx: &mut Self, is_pos: bool, p: &Expr, d: Tangent| {
+      if is_pos {
+        let swz = match dcx.primal_type(p) {
+          Some(ArgType::Vec2) => "yz",
+          Some(ArgType::Vec3) => "yzw",
+          _ => return Err(dcx.err("autodiff: `fbm` is differentiable for vec2/vec3 `pos`", loc)),
+        };
+        dpos = Some((swz, d));
+      } else if !matches!(d, Tangent::Zero) {
+        return Err(dcx.err("autodiff: `fbm` is only differentiable in `pos`", loc));
+      }
+      Ok(())
+    };
+    let mut pargs = Vec::with_capacity(args.len());
+    for a in args {
+      let (p, d) = self.diff_expr(a)?;
+      let is_pos =
+        !kwargs.contains_key(&pos_sym) && pargs.len() == if args.len() <= 2 { 0 } else { 5 };
+      check(self, is_pos, &p, d)?;
+      pargs.push(p);
+    }
+    let mut pkwargs = FxHashMap::default();
+    for (k, a) in kwargs {
+      let (p, d) = self.diff_expr(a)?;
+      check(self, *k == pos_sym, &p, d)?;
+      pkwargs.insert(*k, p);
+    }
+    let call = |name: &str| Expr::Call {
+      call: FunctionCall {
+        target_res: VarRes::Unresolved,
+        target: FunctionCallTarget::Name(self.ctx.interned_symbols.intern(name)),
+        args: pargs.clone(),
+        kwargs: pkwargs.clone(),
+      },
+      loc,
+    };
+    let Some((swz, Tangent::Expr(dpos))) = dpos else {
+      let primal = call("fbm");
+      return Ok((self.tape_primal(primal, loc), Tangent::Zero));
+    };
+    let g = call("fbm_grad");
+    let g = self.tape_primal(g, loc);
+    let field = |f: &str| Expr::StaticFieldAccess {
+      lhs: Box::new(g.clone()),
+      field: f.to_owned(),
+      loc,
+      field_loc: loc,
+    };
+    let value = self.tape_primal(field("x"), loc);
+    let t = builtin_call(self.ctx, "dot", vec![field(swz), dpos], loc);
+    let t = self.tape_tangent(Tangent::Expr(t), loc);
+    Ok((value, t))
   }
 
   fn diff_callable(
@@ -2304,8 +2383,8 @@ du = deriv(phi, vec2(1, 0))
         "does not match",
       ),
       (
-        "f = |p: vec3| fbm(p)\nd = deriv(f, vec3(1, 0, 0))",
-        "no derivative rule for builtin `fbm`",
+        "f = |p: vec3| worley_noise(p)\nd = deriv(f, vec3(1, 0, 0))",
+        "no derivative rule for builtin `worley_noise`",
       ),
       (
         "f = |p: float| p % 2\nd = deriv(f, 1.0)",
@@ -2325,7 +2404,7 @@ du = deriv(phi, vec2(1, 0))
   /// Node-located bail-outs carry a real source location (not the default 0).
   #[test]
   fn test_bailout_has_source_loc() {
-    let err = deriv_err("f = |p: vec3| fbm(p)\nd = deriv(f, vec3(1, 0, 0))");
+    let err = deriv_err("f = |p: vec3| worley_noise(p)\nd = deriv(f, vec3(1, 0, 0))");
     assert!(
       err.loc.is_some() && err.loc != Some((0, 0)),
       "expected a non-default source loc, got {:?}",

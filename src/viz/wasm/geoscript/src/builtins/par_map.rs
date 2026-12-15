@@ -146,6 +146,7 @@ pub fn peer_open(ctx: &mut EvalCtx, head: &[u8]) -> Rc<Callable> {
     (d.r.pod(), d.list(|d| d.r.str()))
   };
   ctx.thresholds.set((thresholds[0], thresholds[1]));
+  *ctx.current_module.borrow_mut() = None;
   ctx.materials = names
     .into_iter()
     .map(|name| (name.clone(), Rc::new(Material::external(name))))
@@ -246,7 +247,9 @@ fn run_region(
     };
     match item {
       Ok((prints, val)) => {
-        prints.into_iter().for_each(|p| ctx.push_print(p));
+        prints
+          .into_iter()
+          .for_each(|p| ctx.push_print(ctx.adopt_warning(p)));
         out.push(val);
       }
       Err(err) => {

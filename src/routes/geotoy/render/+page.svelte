@@ -109,6 +109,7 @@
       updated_at: now,
       is_shared: false,
       is_featured: false,
+      featured_weight: 0,
     };
     const version: CompositionVersion = {
       id: -1,

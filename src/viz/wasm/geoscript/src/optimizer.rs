@@ -6,7 +6,7 @@ use std::{
   rc::Rc,
 };
 
-use fxhash::FxHashMap;
+use fxhash::{FxHashMap, FxHashSet};
 use rand::Rng;
 use rand_pcg::Pcg32;
 use siphasher::sip128::{Hasher128, SipHasher};
@@ -53,9 +53,6 @@ pub(crate) struct ConstEvalCacheLookup {
   async_deps_clock: u64,
   /// Set by a miss: the cost clock the value's computation starts from.
   started: Cell<Option<(f64, f64)>>,
-  /// Where the folded call sits now: a hit's replayed warnings were located in an earlier
-  /// version of the source.
-  anchor: Cell<Option<(u32, u32)>>,
 }
 
 impl ConstEvalCacheLookup {
@@ -90,7 +87,6 @@ fn const_eval_cache_lookup_with(
     prints_start: ctx.prints.borrow().len(),
     async_deps_clock: crate::async_dep_clock(),
     started: Cell::new(None),
-    anchor: Cell::new(None),
   })
 }
 
@@ -105,6 +101,17 @@ fn ambient_fold_blocked(ctx: &EvalCtx, lookup: &Option<ConstEvalCacheLookup>) ->
 }
 
 pub(crate) fn const_eval_cache_get(ctx: &EvalCtx, lookup: &ConstEvalCacheLookup) -> Option<Value> {
+  const_eval_cache_get_at(ctx, lookup, &Vec::new)
+}
+
+/// A warning the computation located at one of `nodes()` replays at that node's current
+/// location: a hit means the folded call is structurally the same, wherever it now sits. Any
+/// other print replays verbatim.
+fn const_eval_cache_get_at(
+  ctx: &EvalCtx,
+  lookup: &ConstEvalCacheLookup,
+  nodes: &dyn Fn() -> Vec<SourceLoc>,
+) -> Option<Value> {
   let Some(hit) = ctx.const_eval_cache.borrow_mut().get(lookup.key) else {
     lookup.started.set(Some(ctx.cache_cost_clock()));
     return None;
@@ -112,9 +119,18 @@ pub(crate) fn const_eval_cache_get(ctx: &EvalCtx, lookup: &ConstEvalCacheLookup)
   if let Some(rng_end_state) = hit.rng_end_state {
     ctx.set_rng_state(rng_end_state);
   }
-  for msg in hit.prints {
-    match (lookup.anchor.get(), crate::parse_warning(&msg)) {
-      (Some(loc), Some((.., text))) => ctx.push_warning(loc, text),
+  let nodes = if hit.sites.is_empty() {
+    Vec::new()
+  } else {
+    nodes()
+  };
+  for (i, msg) in hit.prints.into_iter().enumerate() {
+    let site = hit.sites.iter().find(|(p, _)| *p as usize == i);
+    match (
+      site.and_then(|(_, k)| nodes.get(*k as usize)),
+      crate::parse_warning(&msg),
+    ) {
+      (Some(&node), Some((.., text))) => ctx.push_warning(node, text),
       _ => ctx.push_print(msg),
     }
   }
@@ -123,12 +139,38 @@ pub(crate) fn const_eval_cache_get(ctx: &EvalCtx, lookup: &ConstEvalCacheLookup)
 }
 
 pub(crate) fn const_eval_cache_store(ctx: &EvalCtx, lookup: ConstEvalCacheLookup, value: Value) {
+  const_eval_cache_store_at(ctx, lookup, value, &Vec::new)
+}
+
+fn const_eval_cache_store_at(
+  ctx: &EvalCtx,
+  lookup: ConstEvalCacheLookup,
+  value: Value,
+  nodes: &dyn Fn() -> Vec<SourceLoc>,
+) {
   let prints = ctx
     .prints
     .borrow()
     .get(lookup.prints_start..)
     .unwrap_or_default()
     .to_vec();
+  let mut sites = Vec::new();
+  if prints.iter().any(|p| crate::parse_warning(p).is_some()) {
+    let nodes = nodes();
+    for (i, (module, line, col, _)) in prints
+      .iter()
+      .enumerate()
+      .filter_map(|(i, p)| Some((i, crate::parse_warning(p)?)))
+    {
+      let at = |&n: &SourceLoc| {
+        ctx.resolve_loc(n) == (line, col)
+          && ctx.loc_module(n).flatten().unwrap_or_default() == module
+      };
+      if let Some(k) = nodes.iter().position(at) {
+        sites.push((i as u32, k as u32));
+      }
+    }
+  }
   let rng_end_state = if lookup.uses.rng {
     Some(ctx.rng_state())
   } else {
@@ -139,10 +181,40 @@ pub(crate) fn const_eval_cache_store(ctx: &EvalCtx, lookup: ConstEvalCacheLookup
     value,
     rng_end_state,
     lookup.uses.pins,
-    prints,
+    (prints, sites),
     crate::async_deps_since(lookup.async_deps_clock),
     lookup.started.get().map_or(0., |s| ctx.cache_cost_since(s)),
   );
+}
+
+/// Every node location under `callee`'s body and `exprs`, closure literals included, in an order
+/// fixed by the structure the cache key hashes.
+fn node_locs(callee: Option<&Callable>, exprs: &[&Expr]) -> Vec<SourceLoc> {
+  fn closure(c: &Callable, out: &mut Vec<SourceLoc>, seen: &mut FxHashSet<*const ClosureBody>) {
+    if let Callable::Closure(c) = c {
+      if seen.insert(Rc::as_ptr(&c.body)) {
+        (c.body.0.iter().flat_map(|s| s.exprs())).for_each(|e| expr(e, out, seen));
+      }
+    }
+  }
+  fn expr(e: &Expr, out: &mut Vec<SourceLoc>, seen: &mut FxHashSet<*const ClosureBody>) {
+    e.traverse(&mut |e| {
+      out.push(e.loc());
+      if let Expr::Literal {
+        value: Value::Callable(c),
+        ..
+      } = e
+      {
+        closure(c, out, seen);
+      }
+    });
+  }
+  let (mut out, mut seen) = (Vec::new(), FxHashSet::default());
+  callee
+    .into_iter()
+    .for_each(|c| closure(c, &mut out, &mut seen));
+  exprs.iter().for_each(|e| expr(e, &mut out, &mut seen));
+  out
 }
 
 /// Key for memoizing a pure builtin call made at runtime, where the fold couldn't reach it
@@ -1320,20 +1392,21 @@ fn const_eval_call_value(
   if ambient_fold_blocked(ctx, &cache_lookup) {
     return Ok(None);
   }
+  let nodes = || {
+    node_locs(
+      Some(callable),
+      &args.iter().chain(kwargs.values()).collect::<Vec<_>>(),
+    )
+  };
   if let Some(lookup) = &cache_lookup {
-    let locs = args
-      .iter()
-      .chain(kwargs.values())
-      .map(|e| ctx.resolve_loc(e.loc()));
-    lookup.anchor.set(locs.filter(|l| l.0 > 0).min());
-    if let Some(cached) = const_eval_cache_get(ctx, lookup) {
+    if let Some(cached) = const_eval_cache_get_at(ctx, lookup, &nodes) {
       return Ok(Some(cached));
     }
   }
 
   let evaled = ctx.invoke_callable(callable, arg_vals, kwarg_vals)?;
   if let Some(lookup) = cache_lookup {
-    const_eval_cache_store(ctx, lookup, evaled.clone());
+    const_eval_cache_store_at(ctx, lookup, evaled.clone(), &nodes);
   }
   Ok(Some(evaled))
 }
@@ -2040,8 +2113,9 @@ fn fold_constants<'a>(
       if ambient_fold_blocked(ctx, &cache_lookup) {
         return Ok(());
       }
+      let nodes = || node_locs(None, &[lhs, rhs]);
       if let Some(lookup) = &cache_lookup {
-        if let Some(cached) = const_eval_cache_get(ctx, lookup) {
+        if let Some(cached) = const_eval_cache_get_at(ctx, lookup, &nodes) {
           *expr = cached.into_literal_expr(expr_loc);
           return Ok(());
         }
@@ -2054,7 +2128,7 @@ fn fold_constants<'a>(
           err.with_loc(line, col)
         })?;
       if let Some(lookup) = cache_lookup {
-        const_eval_cache_store(ctx, lookup, val.clone());
+        const_eval_cache_store_at(ctx, lookup, val.clone(), &nodes);
       }
       *expr = val.into_literal_expr(expr_loc);
       Ok(())
@@ -5611,7 +5685,15 @@ fn test_const_eval_cache_evicts_cheapest_per_byte_and_spares_inputs() {
   let val = |name| ctx.get_global(name).unwrap();
   let mut cache = crate::ConstEvalCache::default();
   let insert = |cache: &mut crate::ConstEvalCache, key, name, pins: Vec<Value>, cost| {
-    cache.insert(key, val(name), None, pins, Vec::new(), 0, cost)
+    cache.insert(
+      key,
+      val(name),
+      None,
+      pins,
+      (Vec::new(), Vec::new()),
+      0,
+      cost,
+    )
   };
   insert(&mut cache, 1, "big_a", vec![], 500.);
   insert(&mut cache, 2, "big_b", vec![], 1.);

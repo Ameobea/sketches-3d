@@ -112,6 +112,7 @@ const CASES: Case[] = [
   // `from` is contextual: a valid identifier/kwarg name everywhere except an import.
   { src: 'align(from=1, to=2)', expected: { ok: 1 } },
   { src: 'from = 5', expected: { ok: 1 } },
+  { src: 'voronoi(p, return="cell")', expected: { ok: 1 } },
   { src: 'import { a, b } from "mod"', expected: { ok: 1 } },
   // `@` global-resolve sigil
   { src: '@sin(1.0)', expected: { ok: 1 } },

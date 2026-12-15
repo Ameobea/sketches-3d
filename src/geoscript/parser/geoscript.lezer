@@ -98,7 +98,7 @@ ElseIfExpr { ElseIf !cond Expr BlockExpr }
 ElseExpr { Else BlockExpr }
 
 FunctionArg {
-  Expr | Kwarg { Identifier "=" Expr }
+  Expr | Kwarg { (Identifier | Return) "=" Expr }
 }
 
 BinaryExpr {

@@ -4654,7 +4654,7 @@ var AsciiToString_cache = {};
 var AsciiToString = ptr => {
   ptr >>>= 0;
   var origPtr = ptr;
-  var useCache = ptr >= 1048576 && ptr < 1091025;
+  var useCache = ptr >= 1048576 && ptr < 1091153;
   if (useCache) {
     var rtn = AsciiToString_cache[origPtr];
     if (rtn != null) {
@@ -6462,7 +6462,7 @@ var UTF8ToString_cache = {};
   ptr >>>= 0;
   // Only cache full string reads (when maxBytesToRead is omitted).
   // We use `== null` here since its shorter than `=== undefined`
-  var useCache = maxBytesToRead == null && ptr >= 1048576 && ptr < 1091025;
+  var useCache = maxBytesToRead == null && ptr >= 1048576 && ptr < 1091153;
   if (useCache) {
     var rtn = UTF8ToString_cache[ptr];
     if (rtn != null) {

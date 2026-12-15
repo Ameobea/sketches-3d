@@ -45,6 +45,7 @@ import PLAYER_SHADOW_FRAGMENT from './playerShadow.frag?raw';
 import { GraphicsQuality, loadVizConfig } from 'src/viz/conf';
 import type { CascadedShadowMap } from 'src/viz/shadows/CascadedShadowMap';
 import { runPOMAssertions } from './pomAssertions';
+import { buildGlintUniforms, glintMode, GLINT_PARS_GLSL } from './glints';
 
 export { MaterialClass } from './customShader.types';
 export type {
@@ -308,7 +309,8 @@ const buildRunColorShaderFragment = (
 // after `<lights_fragment_end>` so it reaches specular too, not just albedo.
 const buildRunLightAttenuationFragment = (
   lightAttenuationShader: string | undefined,
-  pomActive: boolean
+  pomActive: boolean,
+  glints: boolean
 ): string => {
   if (!lightAttenuationShader) {
     return '';
@@ -321,7 +323,7 @@ const buildRunLightAttenuationFragment = (
     reflectedLight.directDiffuse *= _lightAtten.x;
     reflectedLight.directSpecular *= _lightAtten.x;
     reflectedLight.indirectDiffuse *= _lightAtten.y;
-    reflectedLight.indirectSpecular *= _lightAtten.y;
+    reflectedLight.indirectSpecular *= _lightAtten.y;${glints ? '\n    glintRadiance *= _lightAtten.x;' : ''}
   }`;
 };
 
@@ -400,7 +402,11 @@ float specAaBase = max( roughnessFactor, 0.045 );
 float geometryRoughness = sqrt( sqrt( saturate( pow4( specAaBase ) + specAaKernel ) ) ) - specAaBase;`
 );
 
-const buildLightsFragmentBegin = (ambientLightScale: number, amp: AmbientDistanceAmpParams | undefined) => {
+const buildLightsFragmentBegin = (
+  ambientLightScale: number,
+  amp: AmbientDistanceAmpParams | undefined,
+  glintSetup: string | null
+) => {
   const scale = ambientLightScale.toFixed(4);
   const ampFrag = amp
     ? /* glsl */ `
@@ -429,8 +435,16 @@ const buildLightsFragmentBegin = (ambientLightScale: number, amp: AmbientDistanc
       `getHemisphereLightIrradiance( hemisphereLights[ i ], geometryNormal ) * ${scale};`,
     ],
   ];
+  if (glintSetup) {
+    const call =
+      'RE_Direct( directLight, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );';
+    splices.push([
+      call,
+      `${call}\n#if GLINT_MODE > 0\n\t\tglintDirect( directLight, geometryNormal, geometryViewDir, glintRadiance );\n#endif`,
+    ]);
+  }
   const src = splices.reduce((src, [p, r]) => splice(src, p, r), THREE.ShaderChunk.lights_fragment_begin);
-  return `float totalShadow = 1.;\n${src}`;
+  return `float totalShadow = 1.;\n${glintSetup ? `vec3 glintRadiance = vec3(0.);\n#if GLINT_MODE > 0\n${glintSetup}\n#endif\n` : ''}${src}`;
 };
 
 export interface PlayerShadowParams {
@@ -844,10 +858,14 @@ export const buildCustomShaderArgs = (
     clearcoatRoughness = 0,
     clearcoatNormalMap,
     clearcoatNormalScale = 1,
+    clearcoatMap,
+    clearcoatRoughnessMap,
     iridescence = 0,
     sheen = 0,
     sheenColor = new THREE.Color(0xffffff),
     sheenRoughness = 0,
+    sheenColorMap,
+    sheenRoughnessMap,
     color = new THREE.Color(0xffffff),
     transmission = 0,
     ior = 1.5,
@@ -875,6 +893,14 @@ export const buildCustomShaderArgs = (
     heightAlpha,
     transparent,
     vertexColors,
+    glintDensity,
+    glintScale,
+    glintIntensity,
+    glintRoughness,
+    glintSpread,
+    glintColor,
+    glintBloom,
+    glintMap,
   }: CustomShaderProps = {},
   {
     customVertexFragment,
@@ -919,8 +945,10 @@ export const buildCustomShaderArgs = (
     vertexLighting = false,
     vertexLightingShininess = 0,
     useOrenNayarDiffuse = true,
+    glints,
   }: CustomShaderOptions = {}
 ) => {
+  const useGlints = !vertexLighting && glintMode(glints, loadVizConfig().graphics.quality) > 0;
   const stackMap = map instanceof THREE.DataArrayTexture;
   const stackNormalMap = normalMap instanceof THREE.DataArrayTexture;
   const stackRoughnessMap = roughnessMap instanceof THREE.DataArrayTexture;
@@ -948,6 +976,8 @@ export const buildCustomShaderArgs = (
       ? { ...vertexAttrs, [activeStackIndexAttr]: 'float' }
       : vertexAttrs;
 
+  const layerMaps = { clearcoatMap, clearcoatRoughnessMap, sheenColorMap, sheenRoughnessMap };
+  const activeLayerMaps = Object.entries(layerMaps).filter(([, t]) => t) as [string, THREE.Texture][];
   // Only LINEAR-magnified slots need the snap; the triplanar functions are shared across slots, so
   // they go by any-of.
   const slotTextures: Record<string, THREE.Texture | undefined> = {
@@ -957,6 +987,7 @@ export const buildCustomShaderArgs = (
     clearcoatNormalMap,
     metalnessMap,
     emissiveMap,
+    ...layerMaps,
   };
   // LINEAR-magnified slots get the texel-center hold above Low quality (textures default to LINEAR
   // there so hardware anisotropic filtering stays on); Low keeps plain sampling everywhere.
@@ -966,7 +997,7 @@ export const buildCustomShaderArgs = (
   const sharp = sharpQuality && Object.values(slotTextures).some(linearMag);
   const gradArgs = (g?: SampleGrad) => (g ? `, ${g.res}, ${g.dx}, ${g.dy}` : '');
   const hardArg = (hard: boolean) => (hard ? ', 1.' : ', 0.');
-  const hardEdgeSlot = (sampler: string) => /(ormalMap|roughnessMap|metalnessMap)$/.test(sampler);
+  const hardEdgeSlot = (sampler: string) => /(ormalMap|oughnessMap|metalnessMap|clearcoatMap)$/.test(sampler);
   const sample2D = (
     sampler: string,
     uv: string,
@@ -1012,6 +1043,7 @@ export const buildCustomShaderArgs = (
   uniforms.normalScale = { value: new THREE.Vector2(normalScale, normalScale) };
 
   const triplanarUsesWorldSpace = useTriplanarMapping ? (useWorldSpaceUVs ?? true) : false;
+  const glintInstanced = useGlints && !!useTriplanarMapping && !triplanarUsesWorldSpace;
   const generatedUVsUseWorldSpace = useGeneratedUVs ? (useWorldSpaceUVs ?? false) : false;
 
   const pomTexturing: PomTexturing = useTriplanarMapping
@@ -1036,6 +1068,10 @@ export const buildCustomShaderArgs = (
     value: new THREE.Vector2(clearcoatNormalScale, clearcoatNormalScale),
   };
   uniforms.clearcoatNormalMapTransform = { value: clearcoatNormalMap?.matrix };
+  for (const [name, tex] of activeLayerMaps) {
+    uniforms[name] = { value: tex };
+    uniforms[`${name}Transform`] = { value: tex.matrix };
+  }
   uniforms.iridescence = { value: iridescence };
   uniforms.iridescenceIOR = { value: 1.3 };
   uniforms.iridescenceThicknessMinimum = { value: 100 };
@@ -1107,6 +1143,22 @@ export const buildCustomShaderArgs = (
   // after the manager exists and have every material see it.
   uniforms.csmShadowArray = csmShadowArrayUniform;
 
+  if (useGlints) {
+    Object.assign(
+      uniforms,
+      buildGlintUniforms({
+        glintDensity,
+        glintScale,
+        glintIntensity,
+        glintRoughness,
+        glintSpread,
+        glintColor,
+        glintBloom,
+        glintMap,
+      })
+    );
+  }
+
   // Bound post-merge so live object references (e.g. a shared per-frame uniform object) survive
   // `UniformsUtils.merge`'s deep clone.
   if (customUniforms) {
@@ -1132,6 +1184,7 @@ export const buildCustomShaderArgs = (
   for (const [slot, tex] of [
     ['clearcoatNormalMap', clearcoatNormalMap],
     ['transmissionMap', transmissionMap],
+    ...activeLayerMaps,
   ] as const) {
     if (tex instanceof THREE.DataArrayTexture) {
       throw new Error(
@@ -1247,12 +1300,36 @@ export const buildCustomShaderArgs = (
   if (needMetalnessMapMean) {
     uniforms.metalnessMapMeanColor = { value: getTextureMeanColor(metalnessMap!) };
   }
+  if (meanConsumersActive) {
+    for (const [name, tex] of activeLayerMaps)
+      uniforms[`${name}MeanColor`] = { value: getTextureMeanColor(tex) };
+  }
+  const needGlintMapMean = useGlints && !!glintMap && meanConsumersActive;
+  if (needGlintMapMean) {
+    uniforms.glintMapMeanColor = { value: getTextureMeanColor(glintMap!) };
+  }
 
   const triplanarPosSym = pom ? 'triplanarSamplePos' : 'vTriplanarPos';
   const triplanarNormalSym = pom ? '_pomNormalW' : 'vTriplanarNormal';
 
   const pomGen = !!pom && pomTexturing === 'generated';
   const pomTangent = !!pom && pomTexturing === 'tangent';
+  const glintSetup = (() => {
+    if (!useGlints) return null;
+    const [pos, nrm] = useTriplanarMapping
+      ? [triplanarPosSym, triplanarNormalSym]
+      : ['vWorldPos', 'vWorldNormal'];
+    const uv = pomGen || pomTangent ? '_pomGenUv' : 'vUv';
+    const mask = !glintMap
+      ? '1.'
+      : useTriplanarMapping
+        ? `triplanarTexture(glintMap, ${pos}, vec2(uvTransform[0][0], uvTransform[1][1]), ${nrm}, glintMapMeanColor).r`
+        : `${tileBreaking ? buildTileBreakSampleExpr('glintMap', uv, tileBreaking) : sample2D('glintMap', uv, false)}.r`;
+    const call = (toView: string) => `glintSetup(${pos}, ${nrm}, ${toView}, normal, specAaKernel, ${mask});`;
+    return glintInstanced
+      ? `#ifdef USE_INSTANCING\n${call('mat3(viewMatrix) * mat3(modelMatrix) * vGlintInstance')}\n#else\n${call('mat3(viewMatrix) * mat3(modelMatrix)')}\n#endif`
+      : call('mat3(viewMatrix)');
+  })();
   const pomProjected = !!pom && (pom.tier ?? 'field') === 'projectedField';
   const pomGrid = !!pom && pom.tier === 'grid';
   const cellPitch = pom?.cellPitch ?? 1;
@@ -1419,6 +1496,26 @@ export const buildCustomShaderArgs = (
     : tileBreaking
       ? buildTileBreakSampleExpr('metalnessMap', metalnessUv, tileBreaking)
       : sample2D('metalnessMap', metalnessUv);
+
+  const lightsPhysicalFragment = activeLayerMaps.reduce((src, [name]) => {
+    const varying = `v${name[0].toUpperCase()}${name.slice(1)}Uv`;
+    const uv = pomGen || pomTangent ? '_pomGenUv' : varying;
+    const expr = useTriplanarMapping
+      ? `${name === 'sheenColorMap' ? 'triplanarTexture' : 'triplanarTextureHard'}(${name}, ${triplanarPosSym}, vec2(uvTransform[0][0], uvTransform[1][1]), ${triplanarNormalSym}, ${name}MeanColor)`
+      : tileBreaking
+        ? buildTileBreakSampleExpr(name, uv, tileBreaking)
+        : sample2D(name, uv);
+    const stock = `texture2D( ${name}, ${varying} )`;
+    return name === 'sheenRoughnessMap'
+      ? splice(
+          src,
+          `material.sheenRoughness *= ${stock}.a;`,
+          `material.sheenRoughness = max( material.sheenRoughness * ${expr}.g, 0.0001 );`
+        )
+      : expr === stock
+        ? src
+        : splice(src, stock, expr);
+  }, LIGHTS_PHYSICAL_FRAGMENT);
 
   // Samples with the material's UV scheme (triplanar / tile-breaking / mesh UVs) rather than
   // the stock `emissivemap_fragment` chunk, which only knows `vEmissiveMapUv`.
@@ -1687,7 +1784,7 @@ varying float vTerminatorSoftenGate;
 ${randomizeUVOffset ? 'uniform float uvOffsetSeed;' : ''}
 ${randomizeUVOffset ? hashSeedToVec2GLSL : ''}
 ${useTriplanarMapping ? 'varying vec3 vTriplanarPos;' : ''}
-${useTriplanarMapping ? 'varying vec3 vTriplanarNormal;' : ''}
+${useTriplanarMapping ? 'varying vec3 vTriplanarNormal;' : ''}${glintInstanced ? '\n#ifdef USE_INSTANCING\nvarying mat3 vGlintInstance;\n#endif' : ''}
 ${useTriplanarMapping && randomizeUVOffset ? hashSeedToVec3GLSL : ''}
 ${pomTangent ? '#ifndef USE_TANGENT\nattribute vec4 tangent;\n#endif\nvarying vec3 vWorldTangent;' : ''}
 ${vertexAttrDecls}
@@ -1780,7 +1877,7 @@ ${vertexAttrAssigns}
       vTriplanarPos = ${pos} + _uvOffset3 * _safeScale;`
       : /* glsl */ `vTriplanarPos = ${pos};`;
     return /* glsl */ `${offsetExpr}
-      vTriplanarNormal = ${norm};`;
+      vTriplanarNormal = ${norm};${glintInstanced ? '\n      #ifdef USE_INSTANCING\n      vGlintInstance = mat3(instanceMatrix);\n      #endif' : ''}`;
   })()}
 
   #ifdef USE_UV
@@ -1826,6 +1923,18 @@ ${vertexAttrAssigns}
   #endif
   #if defined(USE_CLEARCOAT_NORMALMAP)
     vClearcoatNormalMapUv = ( clearcoatNormalMapTransform * vec3( vUv, 1 ) ).xy;
+  #endif
+  #if defined(USE_CLEARCOATMAP)
+    vClearcoatMapUv = ( clearcoatMapTransform * vec3( vUv, 1 ) ).xy;
+  #endif
+  #if defined(USE_CLEARCOAT_ROUGHNESSMAP)
+    vClearcoatRoughnessMapUv = ( clearcoatRoughnessMapTransform * vec3( vUv, 1 ) ).xy;
+  #endif
+  #if defined(USE_SHEEN_COLORMAP)
+    vSheenColorMapUv = ( sheenColorMapTransform * vec3( vUv, 1 ) ).xy;
+  #endif
+  #if defined(USE_SHEEN_ROUGHNESSMAP)
+    vSheenRoughnessMapUv = ( sheenRoughnessMapTransform * vec3( vUv, 1 ) ).xy;
   #endif
 
   #include <shadowmap_vertex>
@@ -1928,7 +2037,7 @@ ${stackMap ? spliceChunk('map_pars_fragment', 'uniform sampler2D map;', 'uniform
 ${enableFog ? '#include <fog_pars_fragment>' : ''}
 #include <lights_pars_begin>
 #include <normal_pars_fragment>
-${buildPhysicalParsFragment(useOrenNayarDiffuse)}
+${buildPhysicalParsFragment(useOrenNayarDiffuse)}${useGlints ? `${needGlintMapMean ? 'uniform vec4 glintMapMeanColor;\n' : ''}${GLINT_PARS_GLSL(glintMap ? 'glintMap' : null)}` : ''}
 #include <transmission_pars_fragment>
 ${PCF_SHADOW_PARS}
 // #include <bumpmap_pars_fragment>
@@ -2027,8 +2136,9 @@ ${needNormalMapMean ? 'uniform vec4 normalMapMeanColor;' : ''}
 ${needClearcoatNormalMapMean ? 'uniform vec4 clearcoatNormalMapMeanColor;' : ''}
 ${needEmissiveMapMean ? 'uniform vec4 emissiveMapMeanColor;' : ''}
 ${needMetalnessMapMean ? 'uniform vec4 metalnessMapMeanColor;' : ''}
+${meanConsumersActive ? activeLayerMaps.map(([name]) => `uniform vec4 ${name}MeanColor;`).join('\n') : ''}
 ${useTriplanarMapping ? 'varying vec3 vTriplanarPos;' : ''}
-${useTriplanarMapping ? 'varying vec3 vTriplanarNormal;' : ''}
+${useTriplanarMapping ? 'varying vec3 vTriplanarNormal;' : ''}${glintInstanced ? '\n#ifdef USE_INSTANCING\nvarying mat3 vGlintInstance;\n#endif' : ''}
 ${pomTangent ? 'varying vec3 vWorldTangent;' : ''}
 
 ${normalShader ? 'uniform mat3 normalMatrix;' : ''}
@@ -2254,7 +2364,7 @@ void main() {
   }
 
   ${pomTangent ? 'pomComputeUvGradients();' : ''}
-  ${pom ? buildPomMainBlock(pomBounded, pomProjected, pomGrid, pomSafe, pomAnalytic, pomTexturing, pom.normalEps, pomSelfShadow ? { strength: pomSelfShadow.strength } : null, !!pomHeightMap, pomHitFrame && pomProjected ? '_pomHitData = gridComputeHit(domProject(_pomHit, domAxis(_pomNormalW)));' : null) : ''}
+  ${pom ? buildPomMainBlock(pomBounded, pomProjected, pomGrid, pomSafe, pomAnalytic, pomTexturing, pom.normalEps, pomSelfShadow ? { strength: pomSelfShadow.strength } : null, !!pomHeightMap, !!pomHeightMap && !stackPomHeightMap, pomHitFrame && pomProjected ? '_pomHitData = gridComputeHit(domProject(_pomHit, domAxis(_pomNormalW)));' : null) : ''}
 
 	ReflectedLight reflectedLight = ReflectedLight( vec3( 0.0 ), vec3( 0.0 ), vec3( 0.0 ), vec3( 0.0 ) );
 	vec3 totalEmissiveRadiance = emissive * emissiveIntensity;
@@ -2321,18 +2431,18 @@ void main() {
     vertexLighting
       ? VERTEX_LIGHTING_FRAGMENT
       : /* glsl */ `
-	${LIGHTS_PHYSICAL_FRAGMENT}
+	${lightsPhysicalFragment}
   ${buildRunIridescenceShaderFragment(iridescenceShader)}
   ${iridescenceReverseColorRamp ? 'material.iridescence = iridescenceFromColor(sampledDiffuseColor_.rgb);' : ''}
 
-  ${buildLightsFragmentBegin(ambientLightScale, ambientDistanceAmp)}
+  ${buildLightsFragmentBegin(ambientLightScale, ambientDistanceAmp, glintSetup)}
 	#include <lights_fragment_maps>
 	#include <lights_fragment_end>
 
 	// modulation
 	#include <aomap_fragment>
-  ${pomSelfShadow ? buildPomSelfShadowApply() : ''}
-  ${buildRunLightAttenuationFragment(lightAttenuationShader, !!pom)}
+  ${pomSelfShadow ? buildPomSelfShadowApply() + (glintSetup ? '\n  glintRadiance *= _pomShadowVis;' : '') : ''}
+  ${buildRunLightAttenuationFragment(lightAttenuationShader, !!pom, !!glintSetup)}${glintSetup ? '\n  reflectedLight.directSpecular += glintRadiance;' : ''}
 
 	vec3 totalDiffuse = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse;
 	vec3 totalSpecular = reflectedLight.directSpecular + reflectedLight.indirectSpecular;
@@ -2383,7 +2493,7 @@ void main() {
   // Coverage = emissive luminance, so a dark base reads through 0-alpha and bright
   // detail composites over it.
 #ifdef INLINE_EMISSIVE_BYPASS
-  outEmissiveBypass = vec4(totalEmissiveRadiance, clamp(dot(totalEmissiveRadiance, vec3(0.2126, 0.7152, 0.0722)), 0., 1.));
+  ${glintSetup ? 'totalEmissiveRadiance += glintRadiance * glintBloom;\n  ' : ''}outEmissiveBypass = vec4(totalEmissiveRadiance, clamp(dot(totalEmissiveRadiance, vec3(0.2126, 0.7152, 0.0722)), 0., 1.));
 #endif`
       : ''
   }
@@ -2451,6 +2561,10 @@ export class CustomShaderMaterial extends THREE.ShaderMaterial {
   public clearcoatRoughness?: number;
   public clearcoatNormalMap?: THREE.Texture;
   public clearcoatNormalScale?: THREE.Vector2;
+  public clearcoatMap?: THREE.Texture;
+  /** Read only by `FrameGovernor`'s texture hash. */
+  public glintMap?: THREE.Texture;
+  public clearcoatRoughnessMap?: THREE.Texture;
 
   constructor(args: THREE.ShaderMaterialParameters, materialClass: MaterialClass) {
     super(args);
@@ -2518,8 +2632,12 @@ export const buildCustomShader = (
     mat.defines.USE_IRIDESCENCE = '1';
   }
 
+  if (props.clearcoatMap) mat.clearcoatMap = props.clearcoatMap;
+  if (props.clearcoatRoughnessMap) mat.clearcoatRoughnessMap = props.clearcoatRoughnessMap;
   if (props.sheen) {
     mat.defines.USE_SHEEN = '1';
+    if (props.sheenColorMap) mat.defines.USE_SHEEN_COLORMAP = '1';
+    if (props.sheenRoughnessMap) mat.defines.USE_SHEEN_ROUGHNESSMAP = '1';
   }
 
   mat.metalness = props.metalness ?? 0;
@@ -2527,6 +2645,13 @@ export const buildCustomShader = (
 
   mat.defines.PHYSICAL = '1';
   mat.defines.USE_UV = '1';
+  const glintModeDefine = opts?.vertexLighting
+    ? 0
+    : glintMode(opts?.glints, loadVizConfig().graphics.quality);
+  if (glintModeDefine) {
+    mat.defines.GLINT_MODE = glintModeDefine;
+    mat.glintMap = props.glintMap;
+  }
   if (props.map) {
     // `material.map` is only set to have three define `USE_MAP`; three also copies it onto the
     // shared shadow `MeshDepthMaterial`, whose `map` is a `sampler2D`, so a stack would get bound

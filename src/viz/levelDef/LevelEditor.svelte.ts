@@ -1596,7 +1596,7 @@ export class LevelEditor {
       const pool = new TextureFetchPool();
       await Promise.all(
         newTextures.map(([key, def]) =>
-          pool.load(def, key).then(
+          pool.load(def, key, material.type === 'customShader' && material.props?.pomHeightMap === key).then(
             tex => {
               this.viz.renderer.initTexture(tex);
               this.loadedTextures.set(key, tex);

@@ -2102,7 +2102,7 @@ bump = |p: vec2|: vec3 {
   r2 = p.x*p.x + p.y*p.y
   vec3(p.x, exp(-r2), p.y)
 }
-opaque = |p: vec2|: vec3 { vec3(p.x, fbm(vec3(p.x, p.y, 0)), p.y) }
+opaque = |p: vec2|: vec3 { vec3(p.x, worley_noise(vec3(p.x, p.y, 0)), p.y) }
 "#;
     let ctx = crate::parse_and_eval_program(src).unwrap();
     let Value::Callable(bump) = ctx.get_global("bump").unwrap() else {
@@ -2128,7 +2128,7 @@ opaque = |p: vec2|: vec3 { vec3(p.x, fbm(vec3(p.x, p.y, 0)), p.y) }
       assert!((a.normal - fd.normal).norm() < 1e-2, "normal @ {uv:?}");
     }
 
-    // Graceful fallback: `fbm` has no derivative rule, so `try_build` returns None.
+    // Graceful fallback: `worley_noise` has no derivative rule, so `try_build` returns None.
     let Value::Callable(opaque) = ctx.get_global("opaque").unwrap() else {
       panic!("opaque not callable")
     };

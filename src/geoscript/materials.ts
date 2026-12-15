@@ -67,7 +67,7 @@ const needsSrgbReload = (tex: Promise<THREE.Texture> | THREE.Texture, srgb: bool
   tex.colorSpace !== THREE.SRGBColorSpace &&
   !(tex.image as ImageBitmap).width;
 
-/* Separate cache: POM heightmaps use RedFormat + mipmaps-off */
+/* Separate cache: POM heightmaps use RedFormat + always-linear filtering */
 const LoadedPomHeightTextures: Map<string, Promise<THREE.Texture> | THREE.Texture> = new Map();
 
 const maybeLoadTexture = (
@@ -117,12 +117,9 @@ const maybeLoadPomHeightTexture = (
   const texP = loadLibraryTexture(loader, mapDef.url, {
     format: THREE.RedFormat,
     magFilter: THREE.LinearFilter,
-    minFilter: THREE.LinearFilter,
+    minFilter: THREE.LinearMipmapLinearFilter,
   });
-  texP.then(tex => {
-    tex.generateMipmaps = false;
-    LoadedPomHeightTextures.set(handle, tex);
-  });
+  texP.then(tex => LoadedPomHeightTextures.set(handle, tex));
   LoadedPomHeightTextures.set(handle, texP);
   return texP;
 };

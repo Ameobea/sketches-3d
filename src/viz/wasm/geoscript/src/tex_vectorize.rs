@@ -27,9 +27,8 @@ use crate::{
     ramp::{RampCallable, SyncRamp},
     resolve_tile_period, tex_kernels as kern,
   },
-  get_args,
-  noise::{self, RangeFunction, WorleyReturnType},
-  noise_batch,
+  cell_noise::{self as cn, Vor, N_OUT},
+  get_args, noise_batch,
   path::PathFn,
   sdf2d::{SdfFn, SyncSdf},
   seq::EagerSeq,
@@ -40,11 +39,16 @@ use crate::{
 };
 
 pub(crate) const MIN_TEXELS: usize = 64;
+/// Fewest lanes one call must run through the scalar fallback before it's worth an editor warning.
+const SLOW_PATH_WARN_LANES: usize = 16384;
+const SLOW_TAIL: &str = " — this closure ran ";
 const MAX_CACHED_PLANS: usize = 512;
 /// Bail once a body's counters approach the `u16` register/uniform index space.
 const MAX_PLAN_SLOTS: usize = 60_000;
 /// Longest sequence a texel body may loop over (each element unrolls its body once).
 const MAX_UNROLL: usize = 256;
+/// Longest sequence a non-constant index selects from (one compare + select per element).
+const MAX_SELECT_INDEX: usize = 16;
 /// Int lanes ride in f32 planes holding integers of magnitude ≤ this, so `+ - *`, compares,
 /// truncating `%` and the `as i32` bit ops are exact; any value at or past 2²⁴ aborts to scalar.
 const INT_LIM: u64 = (1 << 24) - 1;
@@ -161,10 +165,10 @@ pub struct VectorizeReport {
   pub vectorized: bool,
   /// Bail reason naming the offending construct.
   pub reason: Option<String>,
-  /// (line, col) of the offending node (or the body on success), within `module`'s source.
+  /// (line, col) of the offending node (or the body on success), within `module`'s source;
+  /// (0, 0) for sources no editor shows.
   pub loc: (u32, u32),
-  /// Module being evaluated at invocation — the defining module for all but cross-module
-  /// helper closures, which is what the host needs to attribute the loc to a node.
+  /// The module whose source defines the closure.
   pub module: Option<String>,
   /// Plan listing (+ per-step ms) for this invocation; only with `VectorizeState::profile`.
   pub plan: Option<String>,
@@ -225,6 +229,7 @@ enum OpKind {
   /// std `sin`/`cos` (what `sin_cos` lowers to), not the libm-routed `dmath` ones.
   SinStd,
   CosStd,
+  FractFloor,
   Add,
   Sub,
   Mul,
@@ -234,6 +239,11 @@ enum OpKind {
   Atan2,
   Min,
   Max,
+  ModFloor,
+  /// `min`/`max` over a sequence: `b` replaces `a` only if it orders strictly before/after it
+  /// under `total_cmp`, the sequence builtins' key order.
+  MinTotal,
+  MaxTotal,
   Clamp,
   SmoothStep,
   /// `((x - e0) / (e1 - e0)).clamp(0., 1.)`, srcs (x, e0, e1).
@@ -264,6 +274,19 @@ enum OpKind {
   BitOr,
   /// `float as i64` on a float lane: trunc, NaN → 0 (range-checked by a following `Check`).
   ToInt,
+  // Fused pairs (`fuse_ops`): the same f32 ops in the same order as the two steps they replace.
+  /// `a*b + c`
+  MulAdd,
+  /// `a*b - c`
+  MulSub,
+  /// `c - a*b`
+  MulRsub,
+  /// `(a + b) * c`
+  AddMul,
+  /// `(a - b) * c`
+  SubMul,
+  /// `a*b + c*d`
+  Dot2,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -273,6 +296,8 @@ enum Check {
   Range,
   /// Integer `%` errors on a zero divisor in the scalar path.
   NonZero,
+  /// A sequence index must lie in `0..len`.
+  Index(u16),
 }
 
 enum UniSrc {
@@ -363,9 +388,13 @@ struct FrameSpec {
   baked_callee: Option<Rc<Callable>>,
 }
 
+/// `fbm` / `fbm_grad` (`chans == 1`: dst = value, then the gradient for 2D/3D pos) or
+/// `fbm2` / `fbm3` (dst = one fbm per channel, seed + k); `live` masks the dsts read.
 struct FbmStep {
   dim: u8,
-  dst: u16,
+  chans: u8,
+  dst: ArrayVec<u16, 4>,
+  live: u8,
   pos: [Src; 3],
   /// seed, octaves, frequency, lacunarity, persistence — uniform-table indices.
   params: [u16; 5],
@@ -435,21 +464,49 @@ struct ClosestStep {
   rix: u16,
 }
 
+/// `hash` / `hash2` / `hash3` channel `chan`: the integer hash of 1–4 components, one pass.
+struct HashStep {
+  comps: ArrayVec<Src, 4>,
+  seed: Src,
+  chan: u8,
+  dst: u16,
+}
+
+/// `voronoi` / `worley_noise`: one kernel pass filling every output slot; `live` masks the
+/// slots anything reads, so a dead edge distance skips its pass.
+struct VorStep {
+  dim: u8,
+  pos: [Src; 3],
+  /// Uniform-table indices: period, seed, jitter, metric (worley: its `range_fn`).
+  params: [u16; 4],
+  /// `worley_noise`'s `return_type`; its result fills the slot past the kernel's.
+  worley: Option<u16>,
+  dst: [u16; N_OUT + 1],
+  live: u8,
+  rix: u16,
+}
+
+#[derive(Clone, Copy)]
+struct VorResolved {
+  vor: Vor,
+  /// worley: (square f1, return the cell id).
+  worley: Option<(bool, bool)>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum NoiseFn {
-  Worley,
   Curl,
   Ridged,
 }
 
-/// `worley_noise` / `curl_noise` / `ridged_multifractal`: the scalar kernel per texel, with
-/// its params resolved once per run.
+/// `curl_noise` / `ridged_multifractal` on the batched perlin kernels, params resolved once
+/// per run.
 struct NoiseStep {
   f: NoiseFn,
   dim: u8,
   pos: [Src; 3],
-  /// Uniform-table indices: worley (seed, range_fn, return_type); otherwise (seed, octaves,
-  /// frequency, lacunarity, persistence), plus ridged's gain.
+  /// Uniform-table indices: (seed, octaves, frequency, lacunarity, persistence), plus ridged's
+  /// gain.
   params: ArrayVec<u16, 6>,
   dst: ArrayVec<u16, 3>,
   rix: u16,
@@ -462,6 +519,7 @@ enum Step {
     a: Src,
     b: Src,
     c: Src,
+    d: Src,
   },
   Fbm(FbmStep),
   Dyn(DynStep),
@@ -469,6 +527,8 @@ enum Step {
   Sdf(SdfStep),
   Closest(ClosestStep),
   Noise(NoiseStep),
+  Hash(HashStep),
+  Voronoi(VorStep),
   Srand(SrandStep),
   Check {
     kind: Check,
@@ -495,6 +555,7 @@ pub(crate) struct Plan {
   n_sdf: u16,
   n_closest: u16,
   n_noise: u16,
+  n_vor: u16,
   /// Step index of the last read per register (`u32::MAX` = output, never freed).
   reg_last: Vec<u32>,
   /// Non-output registers ordered by `reg_last`; step `i`'s end at `dying_end[i]`.
@@ -519,6 +580,9 @@ pub(crate) struct Plan {
   /// the pixel/vertex index lanes, the pins each non-constant int uniform's magnitude.
   ix_dims: Option<(usize, usize)>,
   int_pins: Vec<(u16, u64)>,
+  /// String uniforms baked into the plan's structure (`voronoi(return=…)`); another value
+  /// recompiles.
+  str_pins: Vec<(u16, Rc<str>)>,
 }
 
 impl Plan {
@@ -546,82 +610,25 @@ struct UniRun {
   sdf: Vec<Option<(Rc<mesh::bvh::TriBvh>, bool)>>,
   closest: Vec<Option<Rc<mesh::bvh::TriBvh>>>,
   noise: Vec<Option<NoiseResolved>>,
+  vor: Vec<Option<VorResolved>>,
+  /// Per uniform index: the hash state of an int uniform used as a `hash` seed.
+  hash_seeds: Vec<u32>,
   guards: Vec<bool>,
 }
 
 #[derive(Clone, Copy)]
 enum NoiseResolved {
-  Worley(u32, RangeFunction, WorleyReturnType),
   Curl(FbmResolved),
   Ridged(FbmResolved, f32),
 }
 
 impl NoiseResolved {
-  fn lane_us(&self) -> f32 {
-    match self {
-      NoiseResolved::Worley(..) => WORLEY_US,
-      NoiseResolved::Curl(o) => o.octaves as f32 * NOISE_OCTAVE_US * 4.,
-      NoiseResolved::Ridged(o, _) => o.octaves as f32 * NOISE_OCTAVE_US,
-    }
-  }
-
-  #[inline]
-  fn eval(&self, dim: u8, [x, y, z]: [f32; 3]) -> [f32; 3] {
-    let (p2, p3) = (Vec2::new(x, y), Vec3::new(x, y, z));
-    match (*self, dim) {
-      (NoiseResolved::Worley(seed, rf, rt), 3) => {
-        [noise::worley_noise_3d(seed, p3, rf, rt), 0., 0.]
-      }
-      (NoiseResolved::Worley(seed, rf, rt), _) => {
-        [noise::worley_noise_2d(seed, p2, rf, rt), 0., 0.]
-      }
-      (NoiseResolved::Curl(o), 3) => noise::curl_noise_3d(
-        o.seed,
-        o.octaves,
-        o.frequency,
-        o.persistence,
-        o.lacunarity,
-        p3,
-      )
-      .into(),
-      (NoiseResolved::Curl(o), _) => {
-        let v = noise::curl_noise_2d(
-          o.seed,
-          o.octaves,
-          o.frequency,
-          o.persistence,
-          o.lacunarity,
-          p2,
-        );
-        [v.x, v.y, 0.]
-      }
-      (NoiseResolved::Ridged(o, g), 3) => [
-        noise::ridged_3d(
-          o.seed,
-          o.octaves,
-          o.frequency,
-          o.persistence,
-          o.lacunarity,
-          g,
-          p3,
-        ),
-        0.,
-        0.,
-      ],
-      (NoiseResolved::Ridged(o, g), _) => [
-        noise::ridged_2d(
-          o.seed,
-          o.octaves,
-          o.frequency,
-          o.persistence,
-          o.lacunarity,
-          g,
-          p2,
-        ),
-        0.,
-        0.,
-      ],
-    }
+  fn lane_us(&self, dim: u8) -> f32 {
+    let (o, passes) = match self {
+      NoiseResolved::Curl(o) => (o, if dim == 3 { 12. } else { 4. }),
+      NoiseResolved::Ridged(o, _) => (o, 1.),
+    };
+    o.octaves as f32 * FBM_OCTAVE_US * passes * if dim == 3 { 2.5 } else { 1. }
   }
 }
 
@@ -764,11 +771,14 @@ enum CseKey {
     srcs: [SrcKey; 3],
     guard: Option<u16>,
   },
+  /// One entry per output, inserted together.
   Fbm {
     dim: u8,
+    chans: u8,
     pos: [SrcKey; 3],
     params: [u16; 5],
     tileable: Option<u16>,
+    chan: u8,
     guard: Option<u16>,
   },
   /// One entry per output channel, inserted together.
@@ -792,6 +802,22 @@ enum CseKey {
     mesh: u16,
     pos: [SrcKey; 3],
     chan: u8,
+    guard: Option<u16>,
+  },
+  Hash {
+    comps: [SrcKey; 4],
+    n: u8,
+    seed: SrcKey,
+    chan: u8,
+    guard: Option<u16>,
+  },
+  /// One entry per output slot, inserted together.
+  Vor {
+    dim: u8,
+    pos: [SrcKey; 3],
+    params: [u16; 4],
+    worley: Option<u16>,
+    slot: u8,
     guard: Option<u16>,
   },
   /// One entry per output channel, inserted together.
@@ -1056,6 +1082,7 @@ struct Compiler<'a> {
   n_sdf: u16,
   n_closest: u16,
   n_noise: u16,
+  n_vor: u16,
   /// Ops answered at emission by `peephole` (exact identities / all-constant folds).
   n_folded: u16,
   /// Value-numbering table for CSE: `(op, operands, guard)` → the register already holding
@@ -1079,6 +1106,7 @@ struct Compiler<'a> {
   /// >0 while compiling a varying conditional's arm or a `&&`/`||` rhs.
   spec_depth: u32,
   int_pins: Vec<(u16, u64)>,
+  str_pins: Vec<(u16, Rc<str>)>,
 }
 
 const MAX_INLINE_DEPTH: usize = 8;
@@ -1132,15 +1160,50 @@ impl<'a> Compiler<'a> {
     self.step_guards.push(self.guard);
   }
 
-  fn push_op(&mut self, kind: OpKind, a: Src, b: Src, c: Src) -> Src {
+  /// Whether `s` can hold `-0.0`, the one value `s + 0.0` changes.
+  fn maybe_neg_zero(&self, s: Src) -> bool {
+    match s {
+      Src::Uv(_) | Src::Ix(_) => false,
+      Src::Const(k) => k.to_bits() == 0x8000_0000,
+      Src::Reg(r) => !self.steps.iter().rev().any(|st| {
+        matches!(st, Step::Op { kind, dst, a, b, .. } if *dst == r
+          && (matches!(kind, OpKind::Abs | OpKind::Gt | OpKind::Lt | OpKind::Gte | OpKind::Lte
+            | OpKind::Eq | OpKind::Neq | OpKind::And | OpKind::Or | OpKind::Not)
+            || *kind == OpKind::Mul && a == b))
+      }),
+      _ => true,
+    }
+  }
+
+  fn push_op(&mut self, mut kind: OpKind, a: Src, mut b: Src, c: Src) -> Src {
     if let Some(s) = peephole(kind, a, b, c) {
       self.n_folded += 1;
       return s;
     }
-    // Commuting `+`/`*`/`==`/`!=`/mask-and/or only moves which NaN payload survives, which
-    // the contract already excludes; `min`/`max` can flip a signed zero, so they stay ordered.
+    match (kind, a, b) {
+      (OpKind::Add, x, Src::Const(k)) | (OpKind::Add, Src::Const(k), x)
+        if k.to_bits() == 0 && !self.maybe_neg_zero(x) =>
+      {
+        self.n_folded += 1;
+        return x;
+      }
+      // Both round the same real quotient once, so the product is the quotient bit for bit.
+      (OpKind::Div, _, Src::Const(k)) if exact_recip(k) => {
+        (kind, b) = (OpKind::Mul, Src::Const(1. / k))
+      }
+      _ => {}
+    }
+    // Commuting these only moves which NaN payload survives, which the contract already
+    // excludes.
     let (a, b) = match kind {
-      OpKind::Add | OpKind::Mul | OpKind::Eq | OpKind::Neq | OpKind::And | OpKind::Or
+      OpKind::Add
+      | OpKind::Mul
+      | OpKind::Eq
+      | OpKind::Neq
+      | OpKind::And
+      | OpKind::Or
+      | OpKind::Min
+      | OpKind::Max
         if SrcKey::from(b) < SrcKey::from(a) =>
       {
         (b, a)
@@ -1163,7 +1226,14 @@ impl<'a> Compiler<'a> {
       return s;
     }
     let dst = self.alloc_reg();
-    self.push_step(Step::Op { kind, dst, a, b, c });
+    self.push_step(Step::Op {
+      kind,
+      dst,
+      a,
+      b,
+      c,
+      d: Src::Const(0.),
+    });
     self.cse.insert(key(self.guard), Src::Reg(dst));
     Src::Reg(dst)
   }
@@ -1400,8 +1470,20 @@ impl<'a> Compiler<'a> {
         let val = self.uni_val(*uix);
         let ar = num_arity(val).expect("chan() on non-numeric uniform");
         let int = matches!(val, Value::Int(_));
+        let c = c.min(ar - 1);
+        // A baked float reads as a constant, which the peepholes and CSE can see through.
+        let baked = match self.const_uniform_value(v) {
+          Some(Value::Float(f)) => Some(f),
+          Some(Value::Vec2(v)) => Some(v[c as usize]),
+          Some(Value::Vec3(v)) => Some(v[c as usize]),
+          Some(Value::Vec4(v)) => Some(v[c as usize]),
+          _ => None,
+        };
+        if let Some(k) = baked {
+          return Src::Const(k);
+        }
         self.unis[*uix as usize].shape = UniShape::Num { ar, int };
-        Src::Uni(*uix, c.min(ar - 1))
+        Src::Uni(*uix, c)
       }
       AbsVal::V(vv) => vv.chans[c as usize],
       AbsVal::Seq(_) => unreachable!("arity() rejects sequences"),
@@ -1613,8 +1695,12 @@ impl<'a> Compiler<'a> {
         lhs, field, field2, ..
       } => {
         let l = self.compile_expr(lhs)?;
-        let AbsVal::Seq(s) = &l else {
-          return bail("indexing a varying value", loc);
+        let s = match &l {
+          AbsVal::Seq(s) => s.clone(),
+          AbsVal::U(uix) if matches!(self.uni_val(*uix), Value::Sequence(_)) => {
+            self.seq_elements(&l, loc)?
+          }
+          _ => return bail("indexing a varying value", loc),
         };
         if field2.is_some() {
           return bail("two-index access on a sequence", loc);
@@ -1626,16 +1712,16 @@ impl<'a> Compiler<'a> {
           );
         }
         let f = self.compile_expr(field)?;
-        let Some(Value::Int(i)) = self.const_uniform_value(&f) else {
-          return bail("sequence index must be an int literal", loc);
-        };
-        match usize::try_from(i).ok().and_then(|i| s.els.get(i)) {
-          Some(e) => Ok(e.clone()),
-          None => bail(
-            format!("sequence index {i} out of bounds (len {})", s.els.len()),
-            loc,
-          ),
+        if let Some(Value::Int(i)) = self.const_uniform_value(&f) {
+          return match usize::try_from(i).ok().and_then(|i| s.els.get(i)) {
+            Some(e) => Ok(e.clone()),
+            None => bail(
+              format!("sequence index {i} out of bounds (len {})", s.els.len()),
+              loc,
+            ),
+          };
         }
+        self.lower_index(&s.els, &f, loc)
       }
       Expr::Range { .. } => bail("range over a varying value", loc),
       Expr::ArrayLiteral { elements, .. } => {
@@ -1660,6 +1746,32 @@ impl<'a> Compiler<'a> {
       Expr::Closure { .. } => bail("closure capturing a varying value", loc),
       Expr::Literal { .. } => unreachable!("literals are uniform"),
     }
+  }
+
+  /// `seq[i]` for a non-constant int `i`: a select chain over the elements, behind a check
+  /// that aborts the run to the scalar path (and its out-of-bounds error) if any lane misses.
+  fn lower_index(&mut self, els: &[AbsVal], ix: &AbsVal, loc: SourceLoc) -> Result<AbsVal, CErr> {
+    if !self.is_int(ix) {
+      return bail("sequence index is not an int", loc);
+    }
+    if els.is_empty() {
+      return bail("varying index into an empty sequence", loc);
+    }
+    if els.len() > MAX_SELECT_INDEX {
+      return bail(
+        format!("varying index into a sequence longer than {MAX_SELECT_INDEX}"),
+        loc,
+      );
+    }
+    let reach = (self.int_bound(ix) as usize).min(els.len() - 1);
+    let i = self.chan(ix, 0);
+    self.push_check(Check::Index(els.len() as u16), i);
+    let mut acc = els[reach].clone();
+    for k in (0..reach).rev() {
+      let m = self.push_op(OpKind::Eq, i, Src::Const(k as f32), Src::Const(0.));
+      acc = self.emit_select(m, &els[k], &acc, loc)?;
+    }
+    Ok(acc)
   }
 
   /// Register, uniform, and guard indices are `u16`; a pathological body must bail, not wrap.
@@ -2348,6 +2460,9 @@ impl<'a> Compiler<'a> {
       "vec3",
       "vec4",
       "fbm",
+      "fbm_grad",
+      "fbm2",
+      "fbm3",
       "linearstep",
       "remap",
       "add",
@@ -2357,6 +2472,10 @@ impl<'a> Compiler<'a> {
       "sample",
       "sdf",
       "worley_noise",
+      "voronoi",
+      "hash",
+      "hash2",
+      "hash3",
       "curl_noise",
       "ridged_multifractal",
       "closest_point",
@@ -2385,6 +2504,9 @@ impl<'a> Compiler<'a> {
       "cross",
       "rot",
       "srgb",
+      "fract_floor",
+      "mod_floor",
+      "step",
     ];
     const INT_BUILTINS: &[&str] = &["int", "bit_and", "bit_or", "srandf", "srandi", "srandv"];
     if !WHITELIST.contains(name) && !INT_BUILTINS.contains(name) {
@@ -2427,12 +2549,13 @@ impl<'a> Compiler<'a> {
     }
     match (*name, def_ix) {
       // The named arithmetic builtins share the operators' signature tables.
-      ("add" | "sub" | "mul" | "div", _) => {
+      ("add" | "sub" | "mul" | "div" | "mod", _) => {
         let (a, b) = (arg(self, 0), arg(self, 1));
         let (op, kind) = match *name {
           "add" => (BinOp::Add, OpKind::Add),
           "sub" => (BinOp::Sub, OpKind::Sub),
           "mul" => (BinOp::Mul, OpKind::Mul),
+          "mod" => (BinOp::Mod, OpKind::Mod),
           _ => (BinOp::Div, OpKind::Div),
         };
         self.lower_arith(op, kind, a, b, loc)
@@ -2493,6 +2616,18 @@ impl<'a> Compiler<'a> {
         let x = arg(self, 0);
         self.elementwise(OpKind::Trunc, &x)
       }
+      ("fract_floor", _) => {
+        let x = arg(self, 0);
+        self.elementwise(OpKind::FractFloor, &x)
+      }
+      ("mod_floor", _) => {
+        let (a, b) = (arg(self, 0), arg(self, 1));
+        self.broadcast(OpKind::ModFloor, &[a, b])
+      }
+      ("step", _) => {
+        let (e, x) = (arg(self, 0), arg(self, 1));
+        self.broadcast(OpKind::Gte, &[x, e])
+      }
       ("sigmoid", _) => {
         let x = arg(self, 0);
         self.elementwise(OpKind::Sigmoid, &x)
@@ -2512,15 +2647,6 @@ impl<'a> Compiler<'a> {
           chans.push(self.push_op(OpKind::Pow, b, e, Src::Const(0.)));
         }
         Ok(VV::num(chans))
-      }
-      ("mod", 1) => {
-        let (a, b) = (arg(self, 0), arg(self, 1));
-        let (a, b) = (self.chan(&a, 0), self.chan(&b, 0));
-        Ok(VV::num(
-          [self.push_op(OpKind::Mod, a, b, Src::Const(0.))]
-            .into_iter()
-            .collect(),
-        ))
       }
       ("atan2", 0) => {
         let y = arg(self, 0);
@@ -2569,6 +2695,23 @@ impl<'a> Compiler<'a> {
           chans.push(self.push_op(OpKind::Clamp, xs, ls, hs));
         }
         Ok(VV::num(chans))
+      }
+      ("smoothstep", 2..=4) => {
+        let (e0, e1, x) = (arg(self, 0), arg(self, 1), arg(self, 2));
+        self.broadcast(OpKind::SmoothStep, &[x, e0, e1])
+      }
+      ("lerp", 8..=10) => {
+        let (t, a, b) = (arg(self, 0), arg(self, 1), arg(self, 2));
+        self.broadcast(OpKind::LerpV, &[a, b, t])
+      }
+      ("distance", 4) => {
+        let (a, b) = (arg(self, 0), arg(self, 1));
+        let d = self.broadcast(OpKind::Sub, &[a, b])?;
+        self.elementwise(OpKind::Abs, &d)
+      }
+      ("min" | "max", 8) => {
+        let (seq, by) = (arg(self, 0), arg(self, 1));
+        self.lower_min_max_seq(*name == "max", &seq, &by, loc)
       }
       ("smoothstep", 0) => {
         let e0 = arg(self, 0);
@@ -2683,6 +2826,16 @@ impl<'a> Compiler<'a> {
         let x = arg(self, 0);
         self.construct(&[(x.clone(), 0), (x.clone(), 0), (x.clone(), 0), (x, 0)])
       }
+      ("vec4", 6..=9) => {
+        let mut parts = Vec::new();
+        for i in 0..if def_ix == 6 { 2 } else { 3 } {
+          let v = arg(self, i);
+          for c in 0..self.arity(&v)? {
+            parts.push((v.clone(), c));
+          }
+        }
+        self.construct(&parts)
+      }
       ("linearstep", 0) => {
         let (e0, e1, x) = (arg(self, 0), arg(self, 1), arg(self, 2));
         let (e0s, e1s, xs) = (self.chan(&e0, 0), self.chan(&e1, 0), self.chan(&x, 0));
@@ -2729,16 +2882,41 @@ impl<'a> Compiler<'a> {
         }
         Ok(VV::num(chans))
       }
-      ("fbm", _) => self.lower_fbm(def_ix, &mut arg, loc),
+      ("fbm", _) => self.lower_fbm(def_ix, 0, &mut arg, loc),
+      ("fbm_grad", _) => self.lower_fbm(def_ix, 1, &mut arg, loc),
+      ("fbm2", _) => self.lower_fbm(def_ix, 2, &mut arg, loc),
+      ("fbm3", _) => self.lower_fbm(def_ix, 3, &mut arg, loc),
       ("sample", _) => self.lower_sample(&mut arg, loc),
       ("sdf", 0) => self.lower_sdf(&mut arg, loc),
-      ("worley_noise", _) => self.lower_noise(NoiseFn::Worley, def_ix, &mut arg, loc),
+      ("worley_noise", _) => self.lower_worley(&mut arg, loc),
+      ("voronoi", _) => self.lower_voronoi(&mut arg, loc),
+      ("hash" | "hash2" | "hash3", _) => {
+        let (x, seed) = (arg(self, 0), arg(self, 1));
+        if !matches!(seed, AbsVal::U(_)) {
+          self.int_bound(&seed);
+        }
+        let seed = self.chan(&seed, 0);
+        let comps: ArrayVec<Src, 4> = (0..self.arity(&x)?).map(|c| self.chan(&x, c)).collect();
+        let n_out = match *name {
+          "hash" => 1,
+          "hash2" => 2,
+          _ => 3,
+        };
+        Ok(VV::num(
+          (0..n_out)
+            .map(|chan| self.push_hash(&comps, seed, chan))
+            .collect(),
+        ))
+      }
       ("curl_noise", _) => self.lower_noise(NoiseFn::Curl, def_ix, &mut arg, loc),
       ("ridged_multifractal", _) => self.lower_noise(NoiseFn::Ridged, def_ix, &mut arg, loc),
       ("closest_point", 0) => self.lower_closest(&mut arg, loc),
       ("pos", _) => Ok(arg(self, 0)),
       ("float", 0) => {
         let x = arg(self, 0);
+        if matches!(self.typed_value(&x), Value::Bool(_)) {
+          return Ok(VV::num([self.mask_src(&x, loc)?].into_iter().collect()));
+        }
         self.arity(&x)?;
         Ok(VV::num([self.chan(&x, 0)].into_iter().collect()))
       }
@@ -2850,7 +3028,10 @@ impl<'a> Compiler<'a> {
         }
         Ok(VV::num(chans))
       }
-      _ => bail(format!("`{name}` def {def_ix} is not vectorizable"), loc),
+      _ => bail(
+        format!("`{name}` is not vectorizable with these argument types (def {def_ix})"),
+        loc,
+      ),
     }
   }
 
@@ -2997,6 +3178,70 @@ impl<'a> Compiler<'a> {
     })
   }
 
+  /// `kind` per channel over the widest operand, numbers applying to every channel.
+  fn broadcast(&mut self, kind: OpKind, vals: &[AbsVal]) -> Result<AbsVal, CErr> {
+    let ars = vals
+      .iter()
+      .map(|v| self.arity(v))
+      .collect::<Result<ArrayVec<u8, 3>, _>>()?;
+    let mut chans = ArrayVec::new();
+    for c in 0..ars.iter().copied().max().unwrap() {
+      let mut s = [Src::Const(0.); 3];
+      for (i, v) in vals.iter().enumerate() {
+        s[i] = self.chan(v, c.min(ars[i] - 1));
+      }
+      chans.push(self.push_op(kind, s[0], s[1], s[2]));
+    }
+    Ok(VV::num(chans))
+  }
+
+  /// `min(seq)` / `max(seq)` without `by`: a fold keeping the first element whose key orders
+  /// strictly before (after) the best so far. Elements must share one kind — all ints or all
+  /// floats — since a mix gives the scalar path texel-dependent result typing.
+  fn lower_min_max_seq(
+    &mut self,
+    max: bool,
+    seq: &AbsVal,
+    by: &AbsVal,
+    loc: SourceLoc,
+  ) -> Result<AbsVal, CErr> {
+    if !matches!(self.const_uniform_value(by), Some(Value::Nil)) {
+      return bail("`min`/`max` with a `by` key in a texel body", loc);
+    }
+    let s = self.seq_elements(seq, loc)?;
+    let Some(first) = s.els.first() else {
+      return bail("`min`/`max` of an empty sequence in a texel body", loc);
+    };
+    let int = self.is_int(first);
+    let mut bound = 0;
+    for e in s.els.iter() {
+      if self.arity(e).ok() != Some(1) || self.is_int(e) != int {
+        return bail(
+          "`min`/`max` over elements that aren't all ints or all floats",
+          loc,
+        );
+      }
+      if int {
+        bound = bound.max(self.int_bound(e));
+      }
+    }
+    let kind = if max {
+      OpKind::MaxTotal
+    } else {
+      OpKind::MinTotal
+    };
+    let mut acc = self.chan(first, 0);
+    for e in &s.els[1..] {
+      let x = self.chan(e, 0);
+      acc = self.push_op(kind, acc, x, Src::Const(0.));
+    }
+    Ok(if int {
+      AbsVal::V(VV::int(acc, bound))
+    } else {
+      VV::num([acc].into_iter().collect())
+    })
+  }
+
   /// nalgebra's `dot` (hence `len`/`distance`/`normalize`): left-to-right for 2/3-vectors,
   /// but the 4-vector unroll accumulates `(p0 + p2) + (p1 + p3)`.
   fn sum_of_products(&mut self, a: &AbsVal, b: &AbsVal) -> Result<Src, CErr> {
@@ -3030,9 +3275,11 @@ impl<'a> Compiler<'a> {
     Ok(VV::num(chans))
   }
 
+  /// `kind`: 0 = fbm, 1 = fbm_grad, 2/3 = fbm2/fbm3.
   fn lower_fbm(
     &mut self,
     def_ix: usize,
+    kind: u8,
     arg: &mut dyn FnMut(&mut Self, usize) -> AbsVal,
     loc: SourceLoc,
   ) -> Result<AbsVal, CErr> {
@@ -3086,29 +3333,51 @@ impl<'a> Compiler<'a> {
       None => None,
     };
 
-    let key = |guard| CseKey::Fbm {
+    let chans = kind.max(1);
+    let n_dst = match (chans, dim) {
+      (1, 1) => 1,
+      (1, d) => 1 + d,
+      (c, _) => c,
+    };
+    let key = |chan: u8, guard| CseKey::Fbm {
       dim,
-      pos: [pos_srcs[0].into(), pos_srcs[1].into(), pos_srcs[2].into()],
+      chans,
+      pos: pos_srcs.map(Into::into),
       params,
       tileable,
+      chan,
       guard,
     };
-    if let Some(s) = self.cse_lookup(&key) {
-      return Ok(VV::num([s].into_iter().collect()));
-    }
-    let dst = self.alloc_reg();
-    let rix = self.n_fbm;
-    self.n_fbm += 1;
-    self.push_step(Step::Fbm(FbmStep {
-      dim,
-      dst,
-      pos: pos_srcs,
-      params,
-      tileable,
-      rix,
-    }));
-    self.cse.insert(key(self.guard), Src::Reg(dst));
-    Ok(VV::num([Src::Reg(dst)].into_iter().collect()))
+    let dst: ArrayVec<Src, 4> = match self.cse_lookup(&|g| key(0, g)) {
+      Some(s0) => [s0]
+        .into_iter()
+        .chain((1..n_dst).map(|c| self.cse_lookup(&|g| key(c, g)).expect("inserted together")))
+        .collect(),
+      None => {
+        let dst: ArrayVec<u16, 4> = (0..n_dst).map(|_| self.alloc_reg()).collect();
+        for (c, r) in dst.iter().enumerate() {
+          self.cse.insert(key(c as u8, self.guard), Src::Reg(*r));
+        }
+        let rix = self.n_fbm;
+        self.n_fbm += 1;
+        self.push_step(Step::Fbm(FbmStep {
+          dim,
+          chans,
+          dst: dst.clone(),
+          live: u8::MAX,
+          pos: pos_srcs,
+          params,
+          tileable,
+          rix,
+        }));
+        dst.into_iter().map(Src::Reg).collect()
+      }
+    };
+    Ok(VV::num(if kind == 0 {
+      dst.into_iter().take(1).collect()
+    } else {
+      dst
+    }))
   }
 
   fn lower_sdf(
@@ -3196,9 +3465,138 @@ impl<'a> Compiler<'a> {
     Ok(VV::num(dst.iter().map(|r| Src::Reg(*r)).collect()))
   }
 
-  /// Def layouts mirror the scalar impls: worley is 0 = vec3 / 1 = vec2 with pos first; curl
-  /// and ridged are 0/1 = vec3, 2/3 = vec2, odd defs spelling out the fbm params (and ridged's
-  /// gain) ahead of pos.
+  fn push_hash(&mut self, comps: &[Src], seed: Src, chan: u8) -> Src {
+    let mut ck = [SrcKey::Const(0); 4];
+    for (k, c) in ck.iter_mut().zip(comps) {
+      *k = (*c).into();
+    }
+    let key = |guard| CseKey::Hash {
+      comps: ck,
+      n: comps.len() as u8,
+      seed: seed.into(),
+      chan,
+      guard,
+    };
+    if let Some(s) = self.cse_lookup(&key) {
+      return s;
+    }
+    let dst = self.alloc_reg();
+    self.cse.insert(key(self.guard), Src::Reg(dst));
+    self.push_step(Step::Hash(HashStep {
+      comps: comps.iter().copied().collect(),
+      seed,
+      chan,
+      dst,
+    }));
+    Src::Reg(dst)
+  }
+
+  /// Every output slot of one voronoi kernel run at `pos`, shared through CSE by every call
+  /// with the same arguments whatever it reads.
+  fn lower_vor(
+    &mut self,
+    pos: &AbsVal,
+    params: [u16; 4],
+    worley: Option<u16>,
+    loc: SourceLoc,
+  ) -> Result<[Src; N_OUT + 1], CErr> {
+    let dim = self.arity(pos)?;
+    if !(2..=3).contains(&dim) {
+      return bail("voronoi pos must be a vec2 or vec3", loc);
+    }
+    let mut p = [Src::Const(0.); 3];
+    for c in 0..dim {
+      p[c as usize] = self.chan(pos, c);
+    }
+    let key = |slot: u8, guard| CseKey::Vor {
+      dim,
+      pos: p.map(Into::into),
+      params,
+      worley,
+      slot,
+      guard,
+    };
+    if let Some(s0) = self.cse_lookup(&|g| key(0, g)) {
+      let mut out = [s0; N_OUT + 1];
+      for (slot, o) in out.iter_mut().enumerate().skip(1) {
+        *o = (self.cse_lookup(&|g| key(slot as u8, g))).expect("inserted together");
+      }
+      return Ok(out);
+    }
+    let dst = [0; N_OUT + 1].map(|_| self.alloc_reg());
+    for (slot, r) in dst.iter().enumerate() {
+      self.cse.insert(key(slot as u8, self.guard), Src::Reg(*r));
+    }
+    let rix = self.n_vor;
+    self.n_vor += 1;
+    self.push_step(Step::Voronoi(VorStep {
+      dim,
+      pos: p,
+      params,
+      worley,
+      dst,
+      live: cn::LIVE_ALL,
+      rix,
+    }));
+    Ok(dst.map(Src::Reg))
+  }
+
+  /// A string uniform the plan's structure depends on, pinned unless it's a literal.
+  fn plan_str(&mut self, v: &AbsVal, what: &str, loc: SourceLoc) -> Result<String, CErr> {
+    let AbsVal::U(uix) = v else {
+      return bail(format!("varying `{what}` argument"), loc);
+    };
+    let Value::String(s) = self.uni_val(*uix).clone() else {
+      return bail(format!("non-string `{what}` argument"), loc);
+    };
+    if self.const_uniform_value(v).is_none() {
+      self.str_pins.push((*uix, s.as_str().into()));
+    }
+    Ok(s)
+  }
+
+  fn lower_voronoi(
+    &mut self,
+    arg: &mut dyn FnMut(&mut Self, usize) -> AbsVal,
+    loc: SourceLoc,
+  ) -> Result<AbsVal, CErr> {
+    let pos = arg(self, 0);
+    let mut params = [0u16; 4];
+    for (i, p) in params.iter_mut().enumerate() {
+      let AbsVal::U(uix) = arg(self, i + 1) else {
+        return bail("varying voronoi parameter", loc);
+      };
+      *p = uix;
+    }
+    let mode = arg(self, 5);
+    let mode = self.plan_str(&mode, "return", loc)?;
+    let dim = self.arity(&pos)? as usize;
+    let Some((slots, _)) = cn::return_slots(&mode, dim) else {
+      return bail("invalid voronoi `return`", loc);
+    };
+    let out = self.lower_vor(&pos, params, None, loc)?;
+    Ok(VV::num(slots.iter().map(|&s| out[s]).collect()))
+  }
+
+  fn lower_worley(
+    &mut self,
+    arg: &mut dyn FnMut(&mut Self, usize) -> AbsVal,
+    loc: SourceLoc,
+  ) -> Result<AbsVal, CErr> {
+    let pos = arg(self, 0);
+    let (AbsVal::U(seed), AbsVal::U(rf), AbsVal::U(rt)) =
+      (arg(self, 1), arg(self, 2), arg(self, 3))
+    else {
+      return bail("varying worley_noise parameter", loc);
+    };
+    let mut c = |v: Value| self.push_uni(UniSrc::Const(v.clone()), v, None, None);
+    let params = [c(Value::Int(0)), seed, c(Value::Float(1.)), rf];
+    let out = self.lower_vor(&pos, params, Some(rt), loc)?;
+    Ok(VV::num([out[N_OUT]].into_iter().collect()))
+  }
+
+  /// Def layouts mirror the scalar impls: 0/1 = vec3, 2/3 = vec2, odd defs spelling out the fbm
+  /// params (and ridged's gain) ahead of pos.
   fn lower_noise(
     &mut self,
     f: NoiseFn,
@@ -3207,15 +3605,11 @@ impl<'a> Compiler<'a> {
     loc: SourceLoc,
   ) -> Result<AbsVal, CErr> {
     let (dim, n_params) = match f {
-      NoiseFn::Worley => (3 - def_ix as u8, 3),
       NoiseFn::Curl => (if def_ix < 2 { 3 } else { 2 }, 5),
       NoiseFn::Ridged => (if def_ix < 2 { 3 } else { 2 }, 6),
     };
-    let full = f == NoiseFn::Worley || def_ix % 2 == 1;
-    let (param_ix, pos_ix) = match f {
-      NoiseFn::Worley => (1, 0),
-      _ => (0, if full { n_params } else { 0 }),
-    };
+    let full = def_ix % 2 == 1;
+    let (param_ix, pos_ix) = (0, if full { n_params } else { 0 });
     let mut params = ArrayVec::<u16, 6>::new();
     if full {
       for i in 0..n_params {
@@ -3372,6 +3766,20 @@ impl<'a> Compiler<'a> {
     // in-range int lanes; `eq`/`neq` sig 4 is (Bool, Bool); the nil/string arms bail.
     let (a, b) = match (def_ix, op) {
       (0 | 1, _) => (self.chan(l, 0), self.chan(r, 0)),
+      (6..=8, BinOp::Eq | BinOp::Neq) => {
+        let (kind, join) = if op == BinOp::Eq {
+          (OpKind::Eq, OpKind::And)
+        } else {
+          (OpKind::Neq, OpKind::Or)
+        };
+        let mut acc = None;
+        for c in 0..def_ix as u8 - 4 {
+          let (a, b) = (self.chan(l, c), self.chan(r, c));
+          let m = self.push_op(kind, a, b, Src::Const(0.));
+          acc = Some(acc.map_or(m, |acc| self.push_op(join, acc, m, Src::Const(0.))));
+        }
+        return Ok(VV::mask(acc.unwrap()));
+      }
       (4, BinOp::Eq | BinOp::Neq) => (self.mask_src(l, loc)?, self.mask_src(r, loc)?),
       _ => {
         return bail(
@@ -4332,7 +4740,13 @@ fn prefilter(closure: &Closure) -> Result<(), CErr> {
       } = e
       {
         if c.is_side_effectful() || c.is_rng_dependent() {
-          bad = Some((format!("side-effectful or rng-dependent call: {c:?}"), *loc));
+          let what = match &**c {
+            Callable::Builtin { fn_entry_ix, .. } => {
+              format!("`{}`", fn_sigs().entries[*fn_entry_ix].0)
+            }
+            c => format!("{c:?}"),
+          };
+          bad = Some((format!("side-effectful or rng-dependent call {what}"), *loc));
         }
       }
     });
@@ -4659,6 +5073,8 @@ fn validate_uniforms(plan: &Plan, vals: Vec<Value>, guards: Vec<bool>) -> Option
   let mut sdf = vec![None; plan.n_sdf as usize];
   let mut closest = vec![None; plan.n_closest as usize];
   let mut noise = vec![None; plan.n_noise as usize];
+  let mut vor_res = vec![None; plan.n_vor as usize];
+  let mut hash_seeds = vec![0u32; vals.len()];
   let mut fbm = vec![
     FbmResolved {
       seed: 0,
@@ -4712,16 +5128,30 @@ fn validate_uniforms(plan: &Plan, vals: Vec<Value>, guards: Vec<bool>) -> Option
       Step::Noise(st) => {
         let p = |i: usize| &vals[st.params[i] as usize];
         noise[st.rix as usize] = Some(match st.f {
-          NoiseFn::Worley => NoiseResolved::Worley(
-            u32::try_from(p(0).as_int()?).ok()?,
-            RangeFunction::from_str(p(1).as_str()?)?,
-            WorleyReturnType::from_str(p(2).as_str()?)?,
-          ),
           NoiseFn::Curl => NoiseResolved::Curl(resolve_octaves(&vals, &st.params)?),
           NoiseFn::Ridged => {
             NoiseResolved::Ridged(resolve_octaves(&vals, &st.params)?, p(5).as_float()?)
           }
         });
+      }
+      Step::Voronoi(st) => {
+        let p = |i: usize| &vals[st.params[i] as usize];
+        let (metric, worley) = match st.worley {
+          Some(rt) => {
+            u32::try_from(p(1).as_int()?).ok()?;
+            let (m, square) = crate::builtins::worley_metric(p(3).as_str()?).ok()?;
+            let value = crate::builtins::worley_value(vals[rt as usize].as_str()?).ok()?;
+            (Value::String(m.to_owned()), Some((square, value)))
+          }
+          None => (p(3).clone(), None),
+        };
+        let vor = cn::vor_params(st.dim as usize, p(0), p(1), p(2), &metric).ok()?;
+        vor_res[st.rix as usize] = Some(VorResolved { vor, worley });
+      }
+      Step::Hash(hs) => {
+        if let Src::Uni(u, _) = hs.seed {
+          hash_seeds[u as usize] = cn::seed_state(vals[u as usize].as_int()? as u32);
+        }
       }
       Step::Op { .. } | Step::Dyn(_) | Step::Srand(_) | Step::Check { .. } => {}
     }
@@ -4734,6 +5164,8 @@ fn validate_uniforms(plan: &Plan, vals: Vec<Value>, guards: Vec<bool>) -> Option
     sdf,
     closest,
     noise,
+    vor: vor_res,
+    hash_seeds,
     guards,
   })
 }
@@ -4793,8 +5225,7 @@ impl RSrc<'_> {
 // Single-threaded µs per lane, for `par::sized`.
 const FBM_OCTAVE_US: f32 = 0.007;
 const GATHER_US: f32 = 0.008;
-const WORLEY_US: f32 = 0.05;
-const NOISE_OCTAVE_US: f32 = 0.012;
+const VORONOI_US: f32 = 0.025;
 
 struct Exec<'a> {
   t: &'a Tile<'a>,
@@ -4901,6 +5332,83 @@ fn coord_plane<'a>(ex: &'a Exec, s: Src, splat: &'a Option<Vec<f32>>) -> &'a [f3
   }
 }
 
+trait Lanes: Copy {
+  fn at(self, i: usize) -> f32;
+}
+impl Lanes for &[f32] {
+  #[inline(always)]
+  fn at(self, i: usize) -> f32 {
+    self[i]
+  }
+}
+impl Lanes for f32 {
+  #[inline(always)]
+  fn at(self, _: usize) -> f32 {
+    self
+  }
+}
+
+trait SeedLanes: Copy {
+  fn state(self, i: usize) -> u32;
+}
+impl SeedLanes for &[f32] {
+  #[inline(always)]
+  fn state(self, i: usize) -> u32 {
+    cn::seed_state(self[i] as i32 as u32)
+  }
+}
+impl SeedLanes for u32 {
+  #[inline(always)]
+  fn state(self, _: usize) -> u32 {
+    self
+  }
+}
+
+fn hash_lanes(out: &mut [f32], seed: impl SeedLanes, comps: &[&[f32]], chan: u8) {
+  #[inline(always)]
+  fn go<const C: usize>(out: &mut [f32], seed: impl SeedLanes, comps: [&[f32]; C], chan: u8) {
+    let n = out.len();
+    let comps = comps.map(|c| &c[..n]);
+    for (i, o) in out.iter_mut().enumerate() {
+      let mut h = seed.state(i);
+      for c in comps {
+        h = cn::absorb(h, cn::key_bits(c[i]));
+      }
+      *o = cn::unit(cn::chan(h, chan as u32));
+    }
+  }
+  match *comps {
+    [a] => go(out, seed, [a], chan),
+    [a, b] => go(out, seed, [a, b], chan),
+    [a, b, c] => go(out, seed, [a, b, c], chan),
+    [a, b, c, d] => go(out, seed, [a, b, c, d], chan),
+    _ => unreachable!("1-4 hash components"),
+  }
+}
+
+/// `a*b + c*d`, one monomorphic loop per plane/constant shape.
+fn dot2_lanes(out: &mut [f32], a: RSrc, b: RSrc, c: RSrc, d: RSrc) {
+  #[inline(always)]
+  fn go(out: &mut [f32], a: impl Lanes, b: impl Lanes, c: impl Lanes, d: impl Lanes) {
+    for (i, o) in out.iter_mut().enumerate() {
+      *o = a.at(i) * b.at(i) + c.at(i) * d.at(i);
+    }
+  }
+  let n = out.len();
+  macro_rules! peel {
+    ($x:ident, $body:expr) => {
+      match $x {
+        RSrc::S($x) => {
+          let $x = &$x[..n];
+          $body
+        }
+        RSrc::K($x) => $body,
+      }
+    };
+  }
+  peel!(a, peel!(b, peel!(c, peel!(d, go(out, a, b, c, d)))))
+}
+
 fn run_ternary(out: &mut [f32], a: RSrc, b: RSrc, c: RSrc, f: impl Fn(f32, f32, f32) -> f32) {
   match (a, b, c) {
     (RSrc::S(a), RSrc::S(b), RSrc::S(c)) => kern::zip3_out(out, a, b, c, f),
@@ -4962,6 +5470,7 @@ const EXEC_TILE: usize = noise_batch::TILE;
 /// per vertex) still spread over every helper.
 const TILE_US: f32 = 250.;
 const TILE_POOL_MAX: usize = 64;
+const MIN_TILES: usize = 64;
 
 type TileBufs = (Vec<Vec<f32>>, Vec<Option<Vec<f32>>>);
 
@@ -5011,6 +5520,8 @@ struct Tile<'a> {
   chans: &'a [[f32; 4]],
   fbm: &'a [FbmResolved],
   noise: &'a [Option<NoiseResolved>],
+  vor: &'a [Option<VorResolved>],
+  hash_seeds: &'a [u32],
   gather: Vec<Option<GatherRun<'a>>>,
   sdf: Vec<Option<(SyncBvh<'a>, bool)>>,
   closest: Vec<Option<SyncBvh<'a>>>,
@@ -5062,9 +5573,26 @@ impl Step {
         ..
       } if matches!(t.uniform(*b), Some(2. | 1. | -1. | 0.5)) => OpKind::Mul.lane_us(),
       Step::Op { kind, .. } => kind.lane_us(),
-      Step::Fbm(f) => t.fbm[f.rix as usize].octaves as f32 * FBM_OCTAVE_US,
+      Step::Fbm(f) => {
+        let passes = match f.chans {
+          1 if f.live > 1 => 1.5,
+          1 => 1.,
+          _ => f.live.count_ones() as f32,
+        };
+        t.fbm[f.rix as usize].octaves as f32 * FBM_OCTAVE_US * passes
+      }
       Step::Gather(_) => GATHER_US,
-      Step::Noise(st) => t.noise[st.rix as usize].map_or(0., |r| r.lane_us()),
+      Step::Noise(st) => t.noise[st.rix as usize].map_or(0., |r| r.lane_us(st.dim)),
+      Step::Hash(_) => 0.002,
+      Step::Voronoi(st) => {
+        VORONOI_US
+          * if st.dim == 3 { 2.5 } else { 1. }
+          * if st.live & cn::LIVE_EDGE != 0 {
+            1.5
+          } else {
+            1.
+          }
+      }
       Step::Sdf(_) | Step::Closest(_) => 1.,
       Step::Dyn(_) => 0.004,
       Step::Srand(_) => 0.02,
@@ -5110,6 +5638,8 @@ fn exec(
     chans: &uni.chans,
     fbm: &uni.fbm,
     noise: &uni.noise,
+    vor: &uni.vor,
+    hash_seeds: &uni.hash_seeds,
     gather: (uni.gather.iter())
       .map(|g| {
         g.as_ref().map(|g| {
@@ -5173,10 +5703,15 @@ fn exec(
     .filter(|(i, _)| tile.on(*i))
     .map(|(_, s)| s.lane_us(&tile))
     .sum();
-  let tile_len = ((TILE_US / us) as usize).clamp(crate::par::QUERY_GRAIN, EXEC_TILE)
+  let work_len = (TILE_US / us) as usize;
+  // Short tiles only pay off when lanes are scarce: with at least `MIN_TILES` to share out,
+  // longer ones run faster per lane.
+  let tile_len = work_len
+    .max(n / MIN_TILES)
+    .clamp(crate::par::QUERY_GRAIN, EXEC_TILE)
     / crate::par::QUERY_GRAIN
     * crate::par::QUERY_GRAIN;
-  if needs_owner || n <= tile_len {
+  if needs_owner || n <= work_len.clamp(crate::par::QUERY_GRAIN, EXEC_TILE) {
     let owner = Owner { ctx, plan, uni };
     if let Some(ms) = step_ms.as_deref_mut() {
       ms.clear();
@@ -5276,6 +5811,7 @@ fn run_tile(
         a: Src::Uni(uix, ch),
         b,
         c,
+        ..
       } => {
         let pick = if t.chans[*uix as usize][*ch as usize] != 0. {
           *b
@@ -5293,7 +5829,23 @@ fn run_tile(
         ex.regs[*dst as usize] = Some(buf);
         ex.release_dead(step_ix);
       }
-      Step::Op { kind, dst, a, b, c } => {
+      Step::Op {
+        kind: OpKind::Dot2,
+        dst,
+        a,
+        b,
+        c,
+        d,
+      } => {
+        let mut buf = ex.dst_buf();
+        let [a, b, c, d] = [*a, *b, *c, *d].map(|s| ex.resolve(s));
+        dot2_lanes(&mut buf, a, b, c, d);
+        ex.regs[*dst as usize] = Some(buf);
+        ex.release_dead(step_ix);
+      }
+      Step::Op {
+        kind, dst, a, b, c, ..
+      } => {
         let (mut buf, stolen) = ex.grab_dst(step_ix, &[*a, *b, *c]);
         let arg = |s: Src| match (s, stolen) {
           (Src::Reg(r), Some(st)) if r == st => Arg::Out,
@@ -5309,45 +5861,46 @@ fn run_tile(
       }
       Step::Fbm(f) => {
         let p = t.fbm[f.rix as usize];
-        let mut buf = ex.dst_buf();
         let mut srcs: ArrayVec<Src, 3> = f.pos[..f.dim as usize].iter().copied().collect();
         // `fbm_1d` is `fbm_2d` against a zero y.
         if f.dim == 1 {
           srcs.push(Src::Const(0.));
         }
+        let live = |c: usize| f.live >> c & 1 != 0;
+        // (seed offset, outputs): one value-only pass per live channel, or one pass with the
+        // gradient when any of it is read.
+        let runs: ArrayVec<(u32, ArrayVec<usize, 4>), 3> = if f.chans > 1 {
+          (0..f.chans as usize)
+            .filter(|&c| live(c))
+            .map(|c| (c as u32, [c].into_iter().collect()))
+            .collect()
+        } else if (1..f.dst.len()).any(live) {
+          [(0, (0..f.dst.len()).collect())].into_iter().collect()
+        } else {
+          [(0, [0].into_iter().collect())].into_iter().collect()
+        };
         let tmp: ArrayVec<Option<Vec<f32>>, 3> = srcs.iter().map(|&s| ex.splat(s)).collect();
-        {
-          let pl: ArrayVec<&[f32], 3> = (srcs.iter().zip(&tmp))
-            .map(|(&s, t)| coord_plane(&ex, s, t))
-            .collect();
-          if f.dim == 3 {
-            noise_batch::fbm_3d_batch(
-              p.seed,
-              p.octaves,
-              p.frequency,
-              p.persistence,
-              p.lacunarity,
-              pl[0],
-              pl[1],
-              pl[2],
-              &mut buf,
-            );
-          } else {
-            noise_batch::fbm_2d_batch(
-              p.seed,
-              p.octaves,
-              p.frequency,
-              p.persistence,
-              p.lacunarity,
-              p.tileable,
-              pl[0],
-              pl[1],
-              &mut buf,
-            );
+        for (k, ixs) in runs {
+          let mut outs: ArrayVec<Vec<f32>, 4> = ixs.iter().map(|_| ex.dst_buf()).collect();
+          {
+            let pl: ArrayVec<&[f32], 3> = (srcs.iter().zip(&tmp))
+              .map(|(&s, t)| coord_plane(&ex, s, t))
+              .collect();
+            let mut o: ArrayVec<&mut [f32], 4> = outs.iter_mut().map(|o| &mut o[..]).collect();
+            let seed = p.seed.wrapping_add(k);
+            let (oct, freq, pers, lac) = (p.octaves, p.frequency, p.persistence, p.lacunarity);
+            if f.dim == 3 {
+              noise_batch::fbm_3d_batch(seed, oct, freq, pers, lac, pl[0], pl[1], pl[2], &mut o);
+            } else {
+              let tile = p.tileable;
+              noise_batch::fbm_2d_batch(seed, oct, freq, pers, lac, tile, pl[0], pl[1], &mut o);
+            }
+          }
+          for (c, o) in ixs.into_iter().zip(outs) {
+            ex.regs[f.dst[c] as usize] = Some(o);
           }
         }
         ex.pool.extend(tmp.into_iter().flatten());
-        ex.regs[f.dst as usize] = Some(buf);
         ex.release_dead(step_ix);
       }
       Step::Gather(g) => {
@@ -5404,12 +5957,90 @@ fn run_tile(
       Step::Noise(st) => {
         let r = t.noise[st.rix as usize].expect("resolved for every unguarded noise");
         let mut outs: ArrayVec<Vec<f32>, 3> = st.dst.iter().map(|_| ex.dst_buf()).collect();
-        let pos = st.pos.map(|s| ex.resolve(s));
-        for i in 0..n {
-          for (o, v) in (outs.iter_mut()).zip(r.eval(st.dim, pos.map(|p| p.at(i)))) {
-            o[i] = v;
+        let dim = st.dim as usize;
+        let splats: ArrayVec<Option<Vec<f32>>, 3> =
+          st.pos[..dim].iter().map(|s| ex.splat(*s)).collect();
+        let n_scratch = if matches!(r, NoiseResolved::Curl(_)) {
+          4
+        } else {
+          1
+        };
+        let mut scratch: ArrayVec<Vec<f32>, 4> = (0..n_scratch).map(|_| ex.dst_buf()).collect();
+        {
+          let pos: ArrayVec<&[f32], 3> = (st.pos.iter().zip(&splats))
+            .map(|(s, sp)| coord_plane(&ex, *s, sp))
+            .collect();
+          let mut o: ArrayVec<&mut [f32], 3> = outs.iter_mut().map(|o| &mut o[..]).collect();
+          match (r, &mut scratch[..]) {
+            (NoiseResolved::Ridged(p, gain), [w]) => noise_batch::ridged_batch(
+              p.seed,
+              p.octaves,
+              p.frequency,
+              p.persistence,
+              p.lacunarity,
+              gain,
+              &pos,
+              o[0],
+              w,
+            ),
+            (NoiseResolved::Curl(p), [a, b, c, d]) => noise_batch::curl_batch(
+              p.seed,
+              p.octaves,
+              p.frequency,
+              p.persistence,
+              p.lacunarity,
+              &pos,
+              &mut o,
+              [a, b, c, d],
+            ),
+            _ => unreachable!(),
           }
         }
+        ex.pool.extend(splats.into_iter().flatten().chain(scratch));
+        for (d, o) in st.dst.iter().zip(outs) {
+          ex.regs[*d as usize] = Some(o);
+        }
+        ex.release_dead(step_ix);
+      }
+      Step::Hash(hs) => {
+        let mut buf = ex.dst_buf();
+        let splats: ArrayVec<Option<Vec<f32>>, 4> = hs.comps.iter().map(|s| ex.splat(*s)).collect();
+        {
+          let comps: ArrayVec<&[f32], 4> = (hs.comps.iter().zip(&splats))
+            .map(|(s, sp)| coord_plane(&ex, *s, sp))
+            .collect();
+          match (hs.seed, ex.resolve(hs.seed)) {
+            (Src::Uni(u, _), _) => hash_lanes(&mut buf, t.hash_seeds[u as usize], &comps, hs.chan),
+            (_, RSrc::K(k)) => {
+              hash_lanes(&mut buf, cn::seed_state(k as i32 as u32), &comps, hs.chan)
+            }
+            (_, RSrc::S(s)) => hash_lanes(&mut buf, s, &comps, hs.chan),
+          }
+        }
+        ex.pool.extend(splats.into_iter().flatten());
+        ex.regs[hs.dst as usize] = Some(buf);
+        ex.release_dead(step_ix);
+      }
+      Step::Voronoi(st) => {
+        let r = t.vor[st.rix as usize].expect("resolved for every unguarded voronoi");
+        let mut outs: [Vec<f32>; N_OUT + 1] = std::array::from_fn(|_| ex.dst_buf());
+        let dim = st.dim as usize;
+        let splats: ArrayVec<Option<Vec<f32>>, 3> =
+          st.pos[..dim].iter().map(|s| ex.splat(*s)).collect();
+        {
+          let pos: ArrayVec<&[f32], 3> = (st.pos.iter().zip(&splats))
+            .map(|(s, sp)| coord_plane(&ex, *s, sp))
+            .collect();
+          let [o0, o1, o2, o3, o4, o5, o6, wo] = outs.each_mut().map(|o| &mut o[..]);
+          let mut parts = [o0, o1, o2, o3, o4, o5, o6];
+          cn::voronoi_planes(&r.vor, &pos, st.live, &mut parts);
+          if let Some((square, value)) = r.worley {
+            for (i, w) in wo.iter_mut().enumerate() {
+              *w = crate::builtins::worley_out(parts[0][i], parts[2][i], square, value);
+            }
+          }
+        }
+        ex.pool.extend(splats.into_iter().flatten());
         for (d, o) in st.dst.iter().zip(outs) {
           ex.regs[*d as usize] = Some(o);
         }
@@ -5512,6 +6143,7 @@ fn run_tile(
         let bad = |x: f32| match kind {
           Check::Range => !(x.abs() <= INT_LIM as f32),
           Check::NonZero => x == 0.,
+          Check::Index(n) => !(0. ..*n as f32).contains(&x),
         };
         let hit = match ex.resolve(*src) {
           RSrc::S(sl) => sl.iter().fold(false, |acc, &x| acc | bad(x)),
@@ -5521,6 +6153,7 @@ fn run_tile(
           return Err(ExecErr::Abort(match kind {
             Check::Range => "int value outside the exact f32 range (|v| >= 2^24)".into(),
             Check::NonZero => "integer modulo by zero".into(),
+            Check::Index(n) => format!("sequence index out of bounds (len {n})").into(),
           }));
         }
         ex.release_dead(step_ix);
@@ -5665,6 +6298,7 @@ fn op_lanes(kind: OpKind, out: &mut [f32], a: Arg, b: Arg, c: Arg) {
     OpKind::SrgbDecode => unary!(sk::srgb_decode),
     OpKind::SinStd => unary!(f32::sin),
     OpKind::CosStd => unary!(f32::cos),
+    OpKind::FractFloor => unary!(crate::builtins::fract_floor),
     OpKind::Not => unary!(sk::not),
     OpKind::Add => binary!(sk::add),
     OpKind::Sub => binary!(sk::sub),
@@ -5682,6 +6316,9 @@ fn op_lanes(kind: OpKind, out: &mut [f32], a: Arg, b: Arg, c: Arg) {
     OpKind::Atan2 => binary!(sk::atan2),
     OpKind::Min => binary!(sk::min),
     OpKind::Max => binary!(sk::max),
+    OpKind::ModFloor => binary!(crate::builtins::mod_floor),
+    OpKind::MinTotal => binary!(sk::min_total),
+    OpKind::MaxTotal => binary!(sk::max_total),
     OpKind::Gt => binary!(sk::gt),
     OpKind::Lt => binary!(sk::lt),
     OpKind::Gte => binary!(sk::gte),
@@ -5700,6 +6337,12 @@ fn op_lanes(kind: OpKind, out: &mut [f32], a: Arg, b: Arg, c: Arg) {
     OpKind::BitAnd => binary!(sk::bit_and),
     OpKind::BitOr => binary!(sk::bit_or),
     OpKind::ToInt => unary!(sk::to_int),
+    OpKind::MulAdd => ternary!(|a: f32, b: f32, c: f32| a * b + c),
+    OpKind::MulSub => ternary!(|a: f32, b: f32, c: f32| a * b - c),
+    OpKind::MulRsub => ternary!(|a: f32, b: f32, c: f32| c - a * b),
+    OpKind::AddMul => ternary!(|a: f32, b: f32, c: f32| (a + b) * c),
+    OpKind::SubMul => ternary!(|a: f32, b: f32, c: f32| (a - b) * c),
+    OpKind::Dot2 => unreachable!("run by `dot2_lanes`"),
   }
 }
 
@@ -5841,11 +6484,27 @@ mod sk {
   }
   #[inline(always)]
   pub fn min(x: f32, y: f32) -> f32 {
-    x.min(y)
+    x.minimum(y)
   }
   #[inline(always)]
   pub fn max(x: f32, y: f32) -> f32 {
-    x.max(y)
+    x.maximum(y)
+  }
+  #[inline(always)]
+  pub fn min_total(a: f32, b: f32) -> f32 {
+    if b.total_cmp(&a).is_lt() {
+      b
+    } else {
+      a
+    }
+  }
+  #[inline(always)]
+  pub fn max_total(a: f32, b: f32) -> f32 {
+    if b.total_cmp(&a).is_gt() {
+      b
+    } else {
+      a
+    }
   }
   #[inline(always)]
   pub fn gt(x: f32, y: f32) -> f32 {
@@ -5896,15 +6555,9 @@ mod sk {
   pub fn lerp_f(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
   }
-  /// nalgebra axpy skips the `beta * y` term when `beta == 0`, so `t == 1` must not read `a`.
   #[inline(always)]
   pub fn lerp_v(a: f32, b: f32, t: f32) -> f32 {
-    let c = 1. - t;
-    if c == 0. {
-      t * b
-    } else {
-      t * b + c * a
-    }
+    crate::builtins::lerp_axpy(a, b, t)
   }
 
   #[inline(always)]
@@ -5962,6 +6615,7 @@ mod sk {
       SrgbDecode => srgb_decode(a),
       SinStd => a.sin(),
       CosStd => a.cos(),
+      FractFloor => crate::builtins::fract_floor(a),
       Not => not(a),
       Add => add(a, b),
       Sub => sub(a, b),
@@ -5972,6 +6626,9 @@ mod sk {
       Atan2 => atan2(a, b),
       Min => min(a, b),
       Max => max(a, b),
+      ModFloor => crate::builtins::mod_floor(a, b),
+      MinTotal => min_total(a, b),
+      MaxTotal => max_total(a, b),
       Gt => gt(a, b),
       Lt => lt(a, b),
       Gte => gte(a, b),
@@ -5991,6 +6648,12 @@ mod sk {
       BitAnd => bit_and(a, b),
       BitOr => bit_or(a, b),
       ToInt => to_int(a),
+      MulAdd => a * b + c,
+      MulSub => a * b - c,
+      MulRsub => c - a * b,
+      AddMul => (a + b) * c,
+      SubMul => (a - b) * c,
+      Dot2 => unreachable!("fused after folding"),
     }
   }
 }
@@ -6125,6 +6788,7 @@ fn compile(
     n_sdf: 0,
     n_closest: 0,
     n_noise: 0,
+    n_vor: 0,
     n_folded: 0,
     baked: Vec::new(),
     cse: FxHashMap::default(),
@@ -6141,6 +6805,7 @@ fn compile(
     branch_aborts: Vec::new(),
     spec_depth: 0,
     int_pins: Vec::new(),
+    str_pins: Vec::new(),
   };
   compiler.push_frame(
     meta.n_slots,
@@ -6165,14 +6830,20 @@ fn compile(
   };
   let mut ix_dims = None;
   let mut uses_ix = false;
-  for (i, param) in closure.params.iter().enumerate().take(n_bound) {
-    let vv = input_vv(i);
-    if xy_from.is_none()
-      && flat_hint(&param.type_hint, SourceLoc::default())?
-        .is_some_and(|h| !Compiler::hint_fits(h, &vv))
-    {
+  // The scalar path checks every hint on every call, referenced or not.
+  for (i, param) in closure.params.iter().enumerate() {
+    let stand_in = match i.checked_sub(n_bound) {
+      None => phantom(arities[i]),
+      Some(0) if xy_from.is_some() => phantom(2),
+      Some(1 | 2) if xy_from.is_some() => Value::Int(0),
+      _ => continue,
+    };
+    if (param.type_hint.as_ref()).is_some_and(|h| h.validate_val(&stand_in).is_err()) {
       return bail("param type hint mismatch", SourceLoc::default());
     }
+  }
+  for (i, _) in closure.params.iter().enumerate().take(n_bound) {
+    let vv = input_vv(i);
     compiler.cur_mut().slot_abs[meta.param_slots[i] as usize] = SlotState::Varying(vv);
   }
   if let CompileKind::Vertex { bag, ix, .. } = kind {
@@ -6189,19 +6860,14 @@ fn compile(
     let Some(i) = xy_from.map(|x| x + k as usize) else {
       break;
     };
-    let Some(param) = closure.params.get(i) else {
+    if i >= closure.params.len() {
       break;
-    };
+    }
     let slot = meta.param_slots[i] as usize;
     if !param_slot_referenced(closure, slot) {
       continue;
     }
     let vv = VV::int(Src::Ix(k), index_bound(n)?);
-    if flat_hint(&param.type_hint, SourceLoc::default())?
-      .is_some_and(|h| !Compiler::hint_fits(h, &vv))
-    {
-      return bail("param type hint mismatch", SourceLoc::default());
-    }
     compiler.cur_mut().slot_abs[slot] = SlotState::Varying(vv);
     (uses_ix, ix_dims) = (true, Some((w, h)));
   }
@@ -6290,6 +6956,7 @@ fn compile(
     live[r as usize] = true;
   }
   let mut keep = vec![false; compiler.steps.len()];
+  let mut live_masks = Vec::new();
   for ix in (0..compiler.steps.len()).rev() {
     let step = &compiler.steps[ix];
     let root = match step {
@@ -6299,6 +6966,19 @@ fn compile(
     };
     if root || step_dsts(step).iter().any(|&d| live[d as usize]) {
       keep[ix] = true;
+      if let Step::Voronoi(st) = step {
+        let slot = |i: usize| live[st.dst[i] as usize] as u8;
+        let seed = slot(4) | slot(5) | slot(6);
+        let worley = slot(N_OUT) * 0b101;
+        live_masks.push((ix, (0..4).fold(seed << 4 | worley, |m, i| m | slot(i) << i)));
+      }
+      if let Step::Fbm(st) = step {
+        let m = st.dst.iter().enumerate();
+        live_masks.push((
+          ix,
+          m.fold(0, |m, (i, &d)| m | (live[d as usize] as u8) << i),
+        ));
+      }
       for s in step_srcs(step) {
         if let Src::Reg(r) = s {
           live[r as usize] = true;
@@ -6306,11 +6986,25 @@ fn compile(
       }
     }
   }
+  for (ix, m) in live_masks {
+    match &mut compiler.steps[ix] {
+      Step::Voronoi(st) => st.live = m,
+      Step::Fbm(st) => st.live = m,
+      _ => unreachable!(),
+    }
+  }
   let n_dead = keep.iter().filter(|k| !**k).count() as u16;
   let mut keep_it = keep.iter();
   compiler.steps.retain(|_| *keep_it.next().unwrap());
   let mut keep_it = keep.iter();
   compiler.step_guards.retain(|_| *keep_it.next().unwrap());
+
+  fuse_ops(
+    &mut compiler.steps,
+    &mut compiler.step_guards,
+    &out_regs,
+    n_regs,
+  );
 
   // Last read per register (write-only dsts free at their own step); outputs never free.
   let mut reg_last = vec![0u32; n_regs];
@@ -6374,6 +7068,7 @@ fn compile(
       n_sdf: compiler.n_sdf,
       n_closest: compiler.n_closest,
       n_noise: compiler.n_noise,
+      n_vor: compiler.n_vor,
       reg_last,
       dying,
       dying_end,
@@ -6389,6 +7084,7 @@ fn compile(
       uses_ix,
       ix_dims,
       int_pins: compiler.int_pins,
+      str_pins: compiler.str_pins,
     },
     compiler.uni_vals,
   ))
@@ -6397,12 +7093,14 @@ fn compile(
 fn step_dsts(step: &Step) -> &[u16] {
   match step {
     Step::Op { dst, .. } => std::slice::from_ref(dst),
-    Step::Fbm(f) => std::slice::from_ref(&f.dst),
+    Step::Fbm(f) => &f.dst,
     Step::Dyn(d) => &d.dst,
     Step::Gather(g) => &g.dst,
     Step::Sdf(st) => std::slice::from_ref(&st.dst),
     Step::Closest(st) => &st.dst,
     Step::Noise(st) => &st.dst,
+    Step::Hash(hs) => std::slice::from_ref(&hs.dst),
+    Step::Voronoi(st) => &st.dst,
     Step::Srand(r) => &r.dst,
     Step::Check { .. } => &[],
   }
@@ -6411,12 +7109,16 @@ fn step_dsts(step: &Step) -> &[u16] {
 fn step_srcs(step: &Step) -> ArrayVec<Src, 16> {
   let mut out = ArrayVec::new();
   match step {
-    Step::Op { kind, a, b, c, .. } => out.extend([*a, *b, *c].into_iter().take(op_arity(*kind))),
+    Step::Op {
+      kind, a, b, c, d, ..
+    } => out.extend([*a, *b, *c, *d].into_iter().take(op_arity(*kind))),
     Step::Fbm(f) => out.extend(f.pos.iter().copied().take(f.dim as usize)),
     Step::Gather(g) => out.extend([g.u, g.v]),
     Step::Sdf(st) => out.extend(st.pos),
     Step::Closest(st) => out.extend(st.pos),
     Step::Noise(st) => out.extend(st.pos.iter().copied().take(st.dim as usize)),
+    Step::Hash(hs) => out.extend(hs.comps.iter().copied().chain([hs.seed])),
+    Step::Voronoi(st) => out.extend(st.pos.iter().copied().take(st.dim as usize)),
     Step::Check { src, .. } => out.push(*src),
     Step::Srand(r) => {
       out.push(r.seed);
@@ -6435,6 +7137,97 @@ fn step_srcs(step: &Step) -> ArrayVec<Src, 16> {
     }
   }
   out
+}
+
+/// `k` and `1/k` are both normal powers of two.
+fn exact_recip(k: f32) -> bool {
+  let pow2 = |x: f32| x.is_normal() && x.to_bits() & 0x007f_ffff == 0;
+  pow2(k) && pow2(1. / k)
+}
+
+/// Folds a single-use product or sum into its only reader: one pass over the lanes instead of
+/// two, with the intermediate never stored.
+fn fuse_ops(steps: &mut Vec<Step>, guards: &mut Vec<Option<u16>>, out_regs: &[u16], n_regs: usize) {
+  use OpKind::*;
+  let mut uses = vec![0u8; n_regs];
+  for src in steps.iter().flat_map(step_srcs) {
+    if let Src::Reg(r) = src {
+      uses[r as usize] = uses[r as usize].saturating_add(1);
+    }
+  }
+  for &r in out_regs {
+    uses[r as usize] = u8::MAX;
+  }
+  let mut def = vec![usize::MAX; n_regs];
+  for (i, step) in steps.iter().enumerate() {
+    if let Step::Op { dst, .. } = step {
+      def[*dst as usize] = i;
+    }
+  }
+  let mut dead = vec![false; steps.len()];
+  for i in 0..steps.len() {
+    let Step::Op {
+      kind, dst, a, b, ..
+    } = steps[i]
+    else {
+      continue;
+    };
+    let part = |s: Src, want: &[OpKind]| {
+      let Src::Reg(r) = s else { return None };
+      let j = def[r as usize];
+      if j == usize::MAX || uses[r as usize] != 1 || guards[j] != guards[i] {
+        return None;
+      }
+      match steps[j] {
+        Step::Op { kind, a, b, .. } if want.contains(&kind) => Some((j, kind, a, b)),
+        _ => None,
+      }
+    };
+    let k0 = Src::Const(0.);
+    let (kind, srcs, gone) = match kind {
+      Add => match (part(a, &[Mul]), part(b, &[Mul])) {
+        (Some((j, _, x, y)), Some((k, _, z, w))) => (Dot2, [x, y, z, w], [j, k]),
+        (Some((j, _, x, y)), None) => (MulAdd, [x, y, b, k0], [j, j]),
+        (None, Some((j, _, x, y))) => (MulAdd, [x, y, a, k0], [j, j]),
+        _ => continue,
+      },
+      Sub => match (part(a, &[Mul]), part(b, &[Mul])) {
+        (Some((j, _, x, y)), _) => (MulSub, [x, y, b, k0], [j, j]),
+        (None, Some((j, _, x, y))) => (MulRsub, [x, y, a, k0], [j, j]),
+        _ => continue,
+      },
+      Mul => match (part(a, &[Add, Sub]), part(b, &[Add, Sub])) {
+        (Some((j, k, x, y)), _) => (
+          if k == Add { AddMul } else { SubMul },
+          [x, y, b, k0],
+          [j, j],
+        ),
+        (None, Some((j, k, x, y))) => (
+          if k == Add { AddMul } else { SubMul },
+          [x, y, a, k0],
+          [j, j],
+        ),
+        _ => continue,
+      },
+      _ => continue,
+    };
+    let [a, b, c, d] = srcs;
+    steps[i] = Step::Op {
+      kind,
+      dst,
+      a,
+      b,
+      c,
+      d,
+    };
+    for j in gone {
+      dead[j] = true;
+    }
+  }
+  let mut it = dead.iter();
+  steps.retain(|_| !*it.next().unwrap());
+  let mut it = dead.iter();
+  guards.retain(|_| !*it.next().unwrap());
 }
 
 /// Emission-time peephole. Only identities that are bit-exact in IEEE f32 qualify —
@@ -6463,7 +7256,7 @@ fn peephole(kind: OpKind, a: Src, b: Src, c: Src) -> Option<Src> {
     OpKind::Sub if is(b, POS_ZERO) => Some(a),
     OpKind::Add if is(b, NEG_ZERO) => Some(a),
     OpKind::Add if is(a, NEG_ZERO) => Some(b),
-    OpKind::Select if b == c => Some(b),
+    OpKind::Select if SrcKey::from(b) == SrcKey::from(c) => Some(b),
     OpKind::Select => match a {
       K(m) => Some(if m != 0. { b } else { c }),
       _ => None,
@@ -6719,6 +7512,76 @@ fn try_vectorized(
   }))))
 }
 
+/// After `n` lanes of `cb` ran through the scalar interpreter: a located warning, if that's
+/// enough to matter and the vectorizer recorded why it couldn't run the body.
+pub(crate) fn warn_slow_fallback(ctx: &EvalCtx, cb: &Callable, n: usize, unit: &str) {
+  let state = &ctx.tex_vectorize;
+  let Callable::Closure(c) = cb else { return };
+  if n < SLOW_PATH_WARN_LANES || state.verify.get() || state.no_vectorize.get() {
+    return;
+  }
+  let reports = state.reports.borrow();
+  let Some(r) = reports
+    .get(&c.resolved.id)
+    .filter(|r| !r.vectorized && r.loc != (0, 0))
+  else {
+    return;
+  };
+  let Some(reason) = &r.reason else { return };
+  let msg = slow_message(
+    &format!("Not vectorized: {reason}"),
+    n,
+    &format!("{unit} through the slow scalar path"),
+  );
+  ctx.push_print(crate::warning_print(
+    r.module.as_deref().unwrap_or_default(),
+    r.loc,
+    &msg,
+  ));
+}
+
+pub(crate) fn slow_message(head: &str, n: usize, tail: &str) -> String {
+  format!("{head}{SLOW_TAIL}{n} {tail}")
+}
+
+/// `(head, lanes, tail)` of a `slow_message`.
+pub(crate) fn slow_lanes(msg: &str) -> Option<(&str, usize, &str)> {
+  let (head, rest) = msg.split_once(SLOW_TAIL)?;
+  let (n, tail) = rest.split_once(' ')?;
+  Some((head, n.parse().ok()?, tail))
+}
+
+/// Counts a callback's successful scalar runs and passes the total to `warn_slow_fallback` when
+/// dropped.
+pub(crate) struct ScalarTally<'a> {
+  ctx: &'a EvalCtx,
+  cb: Option<&'a Callable>,
+  n: Cell<usize>,
+}
+
+impl<'a> ScalarTally<'a> {
+  pub fn new(ctx: &'a EvalCtx, cb: Option<&'a Callable>) -> Self {
+    ScalarTally {
+      ctx,
+      cb,
+      n: Cell::new(0),
+    }
+  }
+
+  pub fn tick<T>(&self, res: Result<T, ErrorStack>) -> Result<T, ErrorStack> {
+    self.n.set(self.n.get() + res.is_ok() as usize);
+    res
+  }
+}
+
+impl Drop for ScalarTally<'_> {
+  fn drop(&mut self) {
+    if let Some(cb) = self.cb {
+      warn_slow_fallback(self.ctx, cb, self.n.get(), "points");
+    }
+  }
+}
+
 /// Compile-or-replay `cb`'s plan and run it over `w * h` elements of `input`'s planes.
 fn run_vectorized(
   ctx: &EvalCtx,
@@ -6753,13 +7616,14 @@ fn run_vectorized(
         Some(role) => reason.map(|r| format!("{role}: {r}")),
         None => reason,
       };
+      let module = ctx.loc_module(body_loc(closure));
       state.reports.borrow_mut().insert(
         key.body_id,
         VectorizeReport {
           vectorized,
           reason,
-          loc,
-          module: ctx.current_module.borrow().clone(),
+          loc: module.as_ref().map_or((0, 0), |_| loc),
+          module: module.flatten(),
           plan,
         },
       );
@@ -6793,7 +7657,11 @@ fn run_vectorized(
         return None;
       }
       Some(PlanEntry::Ok(plan)) => match eval_uniforms(ctx, &plan, closure, cb) {
-        Ok((vals, _)) if int_bounds_stale(&plan, &vals, (w, h)) => {
+        Ok((vals, _))
+          if int_bounds_stale(&plan, &vals, (w, h))
+            || (plan.str_pins.iter())
+              .any(|(u, s)| !matches!(&vals[*u as usize], Value::String(v) if **v == **s)) =>
+        {
           evict();
           continue;
         }
@@ -6917,8 +7785,10 @@ fn op_arity(kind: OpKind) -> usize {
   match kind {
     Neg | Abs | Sqrt | Sin | Cos | Tan | Asin | Acos | Atan | Exp | Log2 | Floor | Ceil | Round
     | Fract | Trunc | Sigmoid | Signum | Sinh | Cosh | Tanh | Log10 | Ln | FixFloat
-    | SrgbDecode | SinStd | CosStd | Not | ToInt => 1,
-    Clamp | SmoothStep | LinearStep | LerpF | LerpV | Select => 3,
+    | SrgbDecode | SinStd | CosStd | FractFloor | Not | ToInt => 1,
+    Clamp | SmoothStep | LinearStep | LerpF | LerpV | Select | MulAdd | MulSub | MulRsub
+    | AddMul | SubMul => 3,
+    Dot2 => 4,
     _ => 2,
   }
 }
@@ -7047,8 +7917,15 @@ fn render_plan(
   let _ = writeln!(o, "steps:");
   for (ix, step) in plan.steps.iter().enumerate() {
     let (dst, body) = match step {
-      Step::Op { kind, dst, a, b, c } => {
-        let srcs: Vec<String> = [*a, *b, *c]
+      Step::Op {
+        kind,
+        dst,
+        a,
+        b,
+        c,
+        d,
+      } => {
+        let srcs: Vec<String> = [*a, *b, *c, *d]
           .iter()
           .take(op_arity(*kind))
           .map(|s| src_name(*s, plan))
@@ -7074,12 +7951,16 @@ fn render_plan(
           .tileable
           .map(|t| format!(" tile=u{t}"))
           .unwrap_or_default();
+        let dst: Vec<String> = f.dst.iter().map(|r| format!("r{r}")).collect();
         (
-          format!("r{}", f.dst),
+          dst.join(","),
           format!(
-            "fbm{}d   ({}) seed=u{seed} oct=u{oct} freq=u{freq} lac=u{lac} pers=u{pers}{tile}",
+            "fbm{}d   ({}) seed=u{seed} oct=u{oct} freq=u{freq} lac=u{lac} pers=u{pers}{tile} \
+             chans={} live={:#x}",
             f.dim,
-            pos.join(", ")
+            pos.join(", "),
+            f.chans,
+            f.live
           ),
         )
       }
@@ -7117,6 +7998,34 @@ fn render_plan(
             st.dim,
             pos.join(", "),
             params.join(" ")
+          ),
+        )
+      }
+      Step::Hash(hs) => {
+        let comps: Vec<String> = hs.comps.iter().map(|s| src_name(*s, plan)).collect();
+        (
+          format!("r{}", hs.dst),
+          format!(
+            "hash.{}  ({}) seed={}",
+            hs.chan,
+            comps.join(", "),
+            src_name(hs.seed, plan)
+          ),
+        )
+      }
+      Step::Voronoi(st) => {
+        let pos: Vec<String> = (st.pos.iter().take(st.dim as usize))
+          .map(|s| src_name(*s, plan))
+          .collect();
+        let dst: Vec<String> = st.dst.iter().map(|r| format!("r{r}")).collect();
+        let [per, seed, jit, metric] = st.params;
+        (
+          dst.join(","),
+          format!(
+            "voronoi{}d ({}) period=u{per} seed=u{seed} jitter=u{jit} metric=u{metric} live={:#x}",
+            st.dim,
+            pos.join(", "),
+            st.live
           ),
         )
       }
@@ -7401,6 +8310,37 @@ i = |x: int| x * 2
     }
   }
 
+  /// `fbm_grad` / `fbm2` / `fbm3` over every dim/tiling/arg form, plus `grad` of a kwargs `fbm`.
+  /// `fbm` and `fbm_grad` with the same args share one step, and unread outputs are masked off.
+  #[test]
+  fn fbm_family_vectorizes_bit_identical() {
+    let ctx = assert_all_vectorized(
+      r#"
+s = 3
+p3 = |uv| v3(uv * 4. - 2., uv.x * uv.y)
+gf = grad(|p: vec2| fbm(pos=p * 3., seed=2, octaves=3, tileable=1.5))
+[
+  texture(24, 20, |uv| fbm_grad(uv * 3.)),
+  texture(24, 20, |uv| fbm_grad(p3(uv))),
+  texture(24, 20, |uv| fbm_grad(pos=uv * 5., seed=s, octaves=3, tileable=2.5).zy),
+  texture(24, 20, |uv| fbm_grad(pos=uv, frequency=4., tileable=true).x - fbm(pos=uv, frequency=4., tileable=true)),
+  texture(24, 20, |uv| fbm2(pos=uv, frequency=6., tileable=true, seed=s)),
+  texture(24, 20, |uv| fbm3(1, 5, 0.7, 1.9, 0.6, p3(uv))),
+  texture(24, 20, |uv| fbm3(pos=uv * 3., seed=4).z),
+  texture(24, 20, |uv| gf(uv)),
+] | for_each(|t, i| render_texture(t, name=str(i)))
+"#,
+    );
+    let lives = std::cell::RefCell::new(Vec::new());
+    count_steps(
+      &ctx,
+      |s| matches!(s, Step::Fbm(f) if { lives.borrow_mut().push(f.live); true }),
+    );
+    let mut lives = lives.into_inner();
+    lives.sort();
+    assert_eq!(lives, [1, 3, 4, 6, 6, 7, 7, 15]);
+  }
+
   #[test]
   fn noise_builtins_vectorize_bit_identical() {
     let ctx = assert_all_vectorized(
@@ -7428,7 +8368,8 @@ mk(1, "euclidean") | render_texture(name="a")
 mk(2, "chebyshev") | render_texture(name="b")
 "#,
     );
-    assert_eq!(count_steps(&ctx, |s| matches!(s, Step::Noise(_))), 18);
+    assert_eq!(count_steps(&ctx, |s| matches!(s, Step::Noise(_))), 10);
+    assert_eq!(count_steps(&ctx, |s| matches!(s, Step::Voronoi(_))), 8);
 
     for bad in [
       r#"texture(16, 16, |uv| worley(uv, range_fn="nope")) | render_texture(name="o")"#,
@@ -7441,6 +8382,170 @@ mk("nope") | render_texture(name="b")"#,
     ] {
       assert_both_error(bad);
     }
+  }
+
+  /// Every `return` mode / dimension / metric, int and `-0.` hash keys, varying hash seeds; one
+  /// voronoi step per distinct argument list whatever it reads, its edge pass only when read.
+  #[test]
+  fn cell_noise_builtins_vectorize_bit_identical() {
+    let ctx = assert_all_vectorized(
+      r#"
+s = 5
+p3 = |uv| v3(uv * 6. - 3., uv.x * uv.y * 4.)
+[
+  texture(32, 24, |uv, x, y| hash(uv * 9.) + hash(x) * 0.5 + hash(v2(x, y), s)),
+  texture(32, 24, |uv, x, y| hash2(v2(x - 16, -0.)) * hash3(v4(uv.x, uv.y, -uv.x, y), seed=x).yz),
+  texture(32, 24, |uv, x| hash(v3(floor(uv * 5.), 1.), seed=x % 3 - 1)),
+  texture(32, 24, |uv| voronoi(uv * 6.)),
+  texture(32, 24, |uv| voronoi(uv * 4., 4, s, 0.8, return="cell")),
+  texture(32, 24, |uv| voronoi(uv * 4., v2(3, 0), metric="manhattan").x + voronoi(uv * 4., v2(3, 0), metric="manhattan", return="cell").z),
+  texture(32, 24, |uv| voronoi(p3(uv), 2, metric="chebyshev")),
+  texture(32, 24, |uv| voronoi(p3(uv), return="cell", jitter=1.5)),
+  texture(32, 24, |uv| voronoi(uv * 3. - 100.5, jitter=0.).w),
+  texture(32, 24, |uv| { v = voronoi(uv * 7.)
+v.x + voronoi(uv * 7., return="cell").x }),
+] | for_each(|t, i| render_texture(t, name=str(i)))
+vc = |p, mode| voronoi(p, return=mode)
+texture(16, 16, |uv| vc(uv * 3., "cell")) | render_texture(name="m")
+white_noise(40, 30, 3) | render_texture(name="w")
+texture(40, 30, |uv, x, y| hash(v2(x, y), 3)) | render_texture(name="t")
+"#,
+    );
+    let vor =
+      |pred: fn(&VorStep) -> bool| count_steps(&ctx, |s| matches!(s, Step::Voronoi(v) if pred(v)));
+    assert_eq!(vor(|_| true), 8);
+    assert_eq!(vor(|v| v.live & cn::LIVE_EDGE == 0), 5);
+    assert_eq!(vor(|v| v.live & cn::LIVE_F2 == 0), 6);
+    let tex = |name: &str| {
+      let r = ctx.rendered_textures.borrow();
+      let t = &r.iter().find(|t| t.name == name).unwrap().texture;
+      Value::Texture(Rc::clone(t))
+    };
+    assert_bit_identical(&tex("w"), &tex("t")).unwrap();
+
+    let (vec_ctx, scalar_ctx) = eval_both(
+      r#"mk = |mode| texture(16, 16, |uv| voronoi(uv * 3., return=mode))
+mk("cell") | render_texture(name="a")
+mk("distances") | render_texture(name="b")
+mk("cell") | render_texture(name="c")"#,
+    );
+    assert_identical_outputs(&vec_ctx, &scalar_ctx);
+    assert_vectorized(&vec_ctx);
+    for bad in [
+      r#"texture(16, 16, |uv| voronoi(uv, return="nope")) | render_texture(name="o")"#,
+      r#"texture(16, 16, |uv| voronoi(uv, metric="nope")) | render_texture(name="o")"#,
+      r#"texture(16, 16, |uv| voronoi(uv, period=-2)) | render_texture(name="o")"#,
+      r#"texture(16, 16, |uv| voronoi(uv, period=v3(1, 2, 3))) | render_texture(name="o")"#,
+      r#"texture(16, 16, |uv| voronoi(uv, period=v2(1.5, 2))) | render_texture(name="o")"#,
+      r#"mk = |m| texture(16, 16, |uv| voronoi(uv, metric=m))
+mk("manhattan") | render_texture(name="a")
+mk("nope") | render_texture(name="b")"#,
+    ] {
+      assert_both_error(bad);
+    }
+  }
+
+  /// A float period is the int period it equals, literal or captured, across runs that flip
+  /// the captured value's int/float class.
+  #[test]
+  fn voronoi_float_period_matches_int() {
+    let (vec_ctx, scalar_ctx) = eval_both(
+      r#"mk = |n| texture(16, 16, |uv| voronoi(uv * 8., n) + voronoi(v3(uv * 4., 1.), period=v3(n, 2., 0)).yxzw)
+mk(8) | render_texture(name="0")
+mk(8.) | render_texture(name="1")
+mk(4.) | render_texture(name="2")
+mk(4) | render_texture(name="3")
+texture(16, 16, |uv| voronoi(uv * 8., 8.) + voronoi(v3(uv * 4., 1.), period=v3(8., 2., 0.)).yxzw) | render_texture(name="4")
+texture(16, 16, |uv| voronoi(uv * 8., period=8.) + voronoi(v3(uv * 4., 1.), v3(8, 2, 0)).yxzw) | render_texture(name="5")"#,
+    );
+    assert_identical_outputs(&vec_ctx, &scalar_ctx);
+    assert_vectorized(&vec_ctx);
+    let tex = |name: &str| {
+      let r = vec_ctx.rendered_textures.borrow();
+      Value::Texture(Rc::clone(
+        &r.iter().find(|t| t.name == name).unwrap().texture,
+      ))
+    };
+    for (a, b) in [("0", "1"), ("0", "4"), ("0", "5"), ("2", "3")] {
+      assert_bit_identical(&tex(a), &tex(b)).unwrap();
+    }
+    for bad in [
+      r#"texture(16, 16, |uv| voronoi(uv, 8.5)) | render_texture(name="o")"#,
+      r#"n = 2.5
+texture(16, 16, |uv| voronoi(uv, period=n)) | render_texture(name="o")"#,
+      r#"mk = |n| texture(16, 16, |uv| voronoi(uv, n))
+mk(8.) | render_texture(name="a")
+mk(8.5) | render_texture(name="b")"#,
+    ] {
+      assert_both_error(bad);
+    }
+  }
+
+  /// Every mixed-arity vec3/vec4 constructor, plus calls that must still pick (or fail) as before.
+  #[test]
+  fn mixed_vec_constructors_vectorize_bit_identical() {
+    assert_all_vectorized(
+      r#"
+k = v2(0.25, -3)
+[
+  texture(16, 12, |uv| v4(uv.x, v3(uv, 1.))),
+  texture(16, 12, |uv| vec4(uv, 2, uv.x * uv.y)),
+  texture(16, 12, |uv| v4(uv.y, uv * 3., 1)),
+  texture(16, 12, |uv| vec4(0.5, uv.x, k)),
+  texture(16, 12, |uv| v4(uv, k) - v4(v3(uv, k.x), k.y)),
+  texture(16, 12, |uv| v3(uv.x, k) + vec3(uv, 1)),
+] | for_each(|t, i| render_texture(t, name=str(i)))
+"#,
+    );
+    let ctx = parse_and_eval_program(
+      "a = v4(1, v3(2, 3, 4))\nb = vec4(v2(1, 2), 3, 4)\nc = v4(1, v2(2, 3), 4)\nd = vec4(1, 2, \
+       v2(3, 4))\ne = v4(v3(1, 2, 3), 4)\nf = vec4(v2(1, 2), v2(3, 4))\ng = v4(1)\nh = v4(1, 2, 3)",
+    )
+    .unwrap();
+    for name in ["a", "b", "c", "d", "e", "f"] {
+      let v = ctx.get_global(name).unwrap();
+      assert_eq!(*v.as_vec4().unwrap(), Vec4::new(1., 2., 3., 4.), "{name}");
+    }
+    assert_eq!(
+      *ctx.get_global("g").unwrap().as_vec4().unwrap(),
+      Vec4::new(1., 1., 1., 1.)
+    );
+    assert!(ctx.get_global("h").unwrap().as_callable().is_some());
+    for bad in [
+      "vec4(1, \"asdf\", v2(1, 2))",
+      "vec4(v2(1, 2), v3(1, 2, 3))",
+      "vec4(1, v2(1, 2), v2(1, 2))",
+      "vec4(v3(1, 2, 3), v2(1, 2))",
+      "vec4(1, 2, 3, v2(1, 2))",
+    ] {
+      assert!(parse_and_eval_program(bad).is_err(), "{bad}");
+    }
+  }
+
+  #[test]
+  fn voronoi_per_vertex_bit_identical() {
+    let (vec_ctx, scalar_ctx) = eval_both(
+      r#"a = icosphere(radius=2, resolution=3) | set_attr("t", |p| voronoi(p * 2., 3, return="cell").xyz - p)
+b = icosphere(radius=2, resolution=3) | set_attr("t", |p| voronoi(p * 3.).yw)"#,
+    );
+    let chan = |ctx: &EvalCtx, name: &str| {
+      let mesh = ctx.get_global(name).unwrap();
+      let mesh = &mesh.as_mesh().unwrap().mesh;
+      let ch = &mesh.vertex_channels["t"];
+      (mesh.vertices.keys())
+        .flat_map(|k| {
+          ch.get(k)
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>()
+    };
+    for name in ["a", "b"] {
+      assert_eq!(chan(&vec_ctx, name), chan(&scalar_ctx, name));
+    }
+    assert_vectorized(&vec_ctx);
   }
 
   #[test]
@@ -7559,6 +8664,101 @@ texture(16, 16, |uv| mod(floor(uv.y * 8.) - 3., 2.) * 0.5 + mod(uv.x, 0.3)) | re
     let (vec_ctx, scalar_ctx) = eval_both(src);
     assert_identical_outputs(&vec_ctx, &scalar_ctx);
     assert!(reports(&vec_ctx).iter().all(|r| r.vectorized));
+  }
+
+  #[test]
+  fn small_helpers_vectorize_bit_identical() {
+    let ctx = assert_all_vectorized(
+      r#"
+m = |uv| (uv.x - 0.5) * 6.
+OFFS = [v2(0.1, 0.2), v2(0.7, 0.4), v2(0.3, 0.9)]
+pal = [v3(1, 0, 0), v3(0, 1, 0), v3(0, 0, 1), v3(0.5)]
+[
+  texture(16, 16, |uv| v4(distance(m(uv), uv.y), distance(2, int(m(uv))), distance(uv.x, 1), float(m(uv) > 0.))),
+  texture(16, 16, |uv| v3(m(uv), uv.y, -uv.x) % v3(0.7, -0.3, uv.y + 0.1) + mod(v3(uv, m(uv)), 0.4) + v3(uv % 0.3, 1.)),
+  texture(16, 16, |uv| v4(uv, v2(m(uv), -m(uv))) % v4(0.3) + mod(uv, uv.yx + 0.2).xyxy),
+  texture(16, 16, |uv| {
+    q = floor(uv * 4.)
+    a = if q == v2(1, 2) { 1. } else { 0. }
+    b = if v3(q, 1.) != v3(2, 2, 1) { 0.5 } else { 0. }
+    c = if v4(q, q) == v4(q.x) { 0.25 } else { 0. }
+    d = if v3(floor(uv.x * 2.)) == v3(1) { 2. } else { 0. }
+    a + b + c + d
+  }),
+  texture(16, 16, |uv| v4(fract_floor(v3(m(uv), -uv.y, uv.x * -7.)), gfract(m(uv)))),
+  texture(16, 16, |uv| v4(v2(gmod(m(uv), 0.7), gmod(-m(uv), -0.3)), mod_floor(v2(m(uv), uv.y - 0.5), v2(0.4, -0.2)))),
+  texture(16, 16, |uv| v3(gmod(v2(m(uv), -m(uv)), 1.3), gmod(int(m(uv)), 3))),
+  texture(16, 16, |uv| v4(v2(step(0.5, uv.x), step(uv.y, uv.x)), step(v2(0.2, 0.6), uv)) + step(0.3, v4(uv, v2(m(uv), 0.3)))),
+  texture(16, 16, |uv| smoothstep(0.2, 0.8, v3(uv, m(uv))) + smoothstep(v3(0., 0.5, -1.), v3(1., 0.2, 1.), v3(uv.yx, m(uv)))),
+  texture(16, 16, |uv| v4(lerp(uv, v2(1, 0), v2(0, 1)), mix(v2(uv.x, 1.), uv, uv.yx))),
+  texture(16, 16, |uv| lerp(v3(uv, step(0.5, uv.x)), v3(m(uv)), pal[1]) + mix(v4(uv, v2(1., 0.)), v4(0), v4(1, 2, 3, 4)).xyz),
+  texture(16, 16, |uv| v4(
+    min(OFFS -> |o| distance(o, fract(uv * 5.))),
+    max([uv.x, -uv.y, m(uv)]),
+    float(min([int(m(uv)), 2, -int(uv.y * 9.)])),
+    [m(uv), uv.x * 2., 0.5] | max
+  )),
+  texture(16, 16, |uv| pal[int(clamp(0., 3.9, uv.x * 4.))] + [uv.x, uv.y, m(uv)][int(uv.y * 2.9)]),
+  texture(16, 16, |uv: vec2, x: int, y: int| [x, y, x + y][(x + y) % 3] * 0.1),
+] | for_each(|t, i| render_texture(t, name=str(i)))
+"#,
+    );
+    assert!(
+      count_steps(&ctx, |s| matches!(
+        s,
+        Step::Check {
+          kind: Check::Index(_),
+          ..
+        }
+      )) >= 3
+    );
+  }
+
+  /// Out-of-range lanes abort to the scalar path, which errors only if a texel reads one.
+  #[test]
+  fn varying_index_out_of_range() {
+    assert_both_error(
+      r#"texture(16, 16, |uv| [1., 2.][int(uv.x * 3.)]) | render_texture(name="o")"#,
+    );
+    let (vec_ctx, scalar_ctx) = eval_both(
+      r#"texture(16, 16, |uv| if uv.x < 0.6 { [1., 2.][int(uv.x * 3.)] } else { 0. }) | render_texture(name="o")"#,
+    );
+    assert_identical_outputs(&vec_ctx, &scalar_ctx);
+    assert_reason(&vec_ctx, "sequence index out of bounds");
+    let (vec_ctx, scalar_ctx) = eval_both(
+      r#"f = |e| texture(8, 8, |uv, x, y| if x > 100 { e[x] } else { uv.x })
+f([]) | render_texture(name="o")"#,
+    );
+    assert_identical_outputs(&vec_ctx, &scalar_ctx);
+  }
+
+  #[test]
+  fn union_and_coord_hints_match_scalar() {
+    let (vec_ctx, scalar_ctx) = eval_both(
+      r#"a = texture(16, 16, |uv| v3(uv, 1.))
+b = texture(16, 16, |uv| uv.x)
+[a, b] | texture_zip(|c: <vec3 | vec4>, n| c * n) | render_texture(name="o")"#,
+    );
+    assert_identical_outputs(&vec_ctx, &scalar_ctx);
+    assert!(reports(&vec_ctx).iter().all(|r| r.vectorized));
+    assert_both_error(r#"texture(8, 8, |uv: float| 1.) | render_texture(name="o")"#);
+    assert_both_error(r#"texture(8, 8, |uv, x: float| uv.x) | render_texture(name="o")"#);
+  }
+
+  #[test]
+  fn mistyped_zip_param_errors_like_scalar() {
+    let src = r#"a = texture(16, 16, |uv| v3(uv, 1.))
+b = texture(16, 16, |uv| uv.x)
+[a, b] | texture_zip(|c: v4, n: num| c.x + n) | render_texture(name="o")"#;
+    let err = |no_vec| {
+      let ctx = EvalCtx::default();
+      ctx.tex_vectorize.no_vectorize.set(no_vec);
+      format!(
+        "{}",
+        crate::parse_and_eval_program_with_ctx(src.to_string(), &ctx, false).unwrap_err()
+      )
+    };
+    assert_eq!(err(false), err(true));
   }
 
   #[test]
@@ -8380,16 +9580,19 @@ d | render_texture(name="d")
     let p = &a.as_planes()[0];
     assert!((0..256 * 256).all(|i| p[i] == ((i / 256) ^ (i % 256)) as f32));
 
-    // Comp 62's shape still bails on the captured-array gather.
-    let (vec_ctx, scalar_ctx) = eval_both(
-      r#"
-perm = [3, 1, 2, 0]
-xor8 = |a: int, b: int| a + b - 2 * bit_and(a, b)
-texture(16, 16, |uv: vec2, x: int, y: int| perm[xor8(perm[y % 4], x) % 4]) | render_texture
-"#,
-    );
-    assert_identical_outputs(&vec_ctx, &scalar_ctx);
-    assert_reason(&vec_ctx, "indexing a varying value");
+    // Comp 62's captured-array gather: a select chain for short arrays; its 256-entry table bails.
+    for (perm, n, bails) in [("[3, 1, 2, 0]", 4, false), ("0..32 | collect", 32, true)] {
+      let (vec_ctx, scalar_ctx) = eval_both(&format!(
+        "perm = {perm}\nxor8 = |a: int, b: int| a + b - 2 * bit_and(a, b)\ntexture(16, 16, |uv: \
+         vec2, x: int, y: int| perm[xor8(perm[y % {n}], x) % {n}]) | render_texture"
+      ));
+      assert_identical_outputs(&vec_ctx, &scalar_ctx);
+      if bails {
+        assert_reason(&vec_ctx, "longer than 16");
+      } else {
+        assert_vectorized(&vec_ctx);
+      }
+    }
   }
 
   /// Int and float arms can't share a plan (the scalar path types per texel); int/int can.
@@ -8687,6 +9890,152 @@ h = texture(16, 16, |uv| fbm(pos=uv * 3.))
     let second = run(&ctx);
     assert_bit_identical(&Value::Texture(first), &Value::Texture(second)).unwrap();
     assert!(reports(&ctx).iter().all(|r| r.vectorized));
+  }
+
+  type Warning = (String, u32, u32, String);
+
+  fn warn_ctx() -> EvalCtx {
+    let ctx = EvalCtx::default();
+    ctx.tex_vectorize.verify.set(false);
+    ctx
+  }
+
+  fn run_for_warnings(ctx: &EvalCtx, src: &str) -> Result<Vec<Warning>, ErrorStack> {
+    ctx.clear_run_outputs();
+    ctx.tex_vectorize.reset_per_run();
+    crate::parse_and_eval_program_with_ctx(src.to_string(), ctx, false)?;
+    Ok(crate::run_warnings(&ctx.prints.borrow()))
+  }
+
+  const SLOW_BODY: &str = "0..int(v * 3.) | fold(0., |a, i| a + 1.)";
+
+  /// A scalar fallback big enough to matter becomes one located warning per closure per run,
+  /// cached or not and after the source shifts; small textures, the kill switch, verify mode
+  /// and a fallback that errors stay quiet.
+  #[test]
+  fn slow_fallbacks_warn_at_the_construct() {
+    let run = |ctx: &EvalCtx, src: &str| -> Vec<(u32, u32, String)> {
+      let w = run_for_warnings(ctx, src).unwrap();
+      w.into_iter().map(|(_, l, c, m)| (l, c, m)).collect()
+    };
+    for (body, at, needle) in [
+      ("{ print(v)\nv }", (2, 13), "call `print`"),
+      ("v + randf()", (2, 15), "call `randf`"),
+      (SLOW_BODY, (2, 11), "range over a varying"),
+    ] {
+      let src = |n: u32| {
+        format!("t = texture({n}, {n}, |uv| uv.x)\n(t -> |v| {body}) | render_texture(name=\"o\")")
+      };
+      let ctx_with = |verify: bool, no_vec: bool| {
+        let ctx = EvalCtx::default();
+        ctx.tex_vectorize.verify.set(verify);
+        ctx.tex_vectorize.no_vectorize.set(no_vec);
+        ctx
+      };
+      let ctx = ctx_with(false, false);
+      for pre in ["", "\n", "\n"] {
+        let w = run(&ctx, &format!("{pre}{}", src(128)));
+        let at = (at.0 + pre.len() as u32, at.1);
+        assert!(
+          matches!(&w[..], [(l, c, m)] if (*l, *c) == at && m.contains(needle) && m.contains("16384 texels")),
+          "{body}: {w:?}"
+        );
+      }
+      assert_eq!(run(&ctx_with(false, false), &src(64)), vec![], "{body}");
+      assert_eq!(run(&ctx_with(true, false), &src(128)), vec![], "{body}");
+      assert_eq!(run(&ctx_with(false, true), &src(128)), vec![], "{body}");
+    }
+
+    let ctx = warn_ctx();
+    let typo = "t = texture(128, 128, |uv| uv.x)\n(t -> |v: int| v) | render_texture(name=\"o\")";
+    assert!(run_for_warnings(&ctx, typo).is_err());
+    assert_eq!(crate::run_warnings(&ctx.prints.borrow()), vec![]);
+
+    let sizes = format!(
+      "f = |n| texture(n, n, |uv| {{ v = uv.x\n {SLOW_BODY} }})\n[128, 256, 128] | for_each(|n| \
+       render_texture(f(n), name=\"o\"))"
+    );
+    let w = run(&ctx, &sizes);
+    assert!(
+      matches!(&w[..], [(2, 2, m)] if m.contains("98304 texels")),
+      "{w:?}"
+    );
+  }
+
+  /// Warnings land in the module whose source holds the closure, at its current position: across
+  /// imports, and when a const-eval cache hit replays them after the source was reformatted.
+  #[test]
+  fn slow_fallback_warnings_follow_their_source() {
+    let ctx = warn_ctx();
+    ctx.module_sources.borrow_mut().insert(
+      "lib".into(),
+      format!("a = 1\nb = 2\nc = 3\nexport f = |v| {SLOW_BODY}"),
+    );
+    let main = "import { f } from \"lib\"\nt = texture(128, 128, |uv| uv.x)\n(t -> f) | \
+                render_texture(name=\"o\")";
+    for _ in 0..2 {
+      let w = run_for_warnings(&ctx, main).unwrap();
+      assert!(matches!(&w[..], [(m, 4, 16, _)] if m == "lib"), "{w:?}");
+    }
+
+    let layouts = [
+      format!("o = t -> |v| {{\n  {SLOW_BODY}\n}}"),
+      format!("o = t -> |v| {{ {SLOW_BODY} }}"),
+      format!("o = t -> |v| {{\n        {SLOW_BODY}\n}}"),
+      format!("f = |v| {SLOW_BODY}\n\n\no = t -> f"),
+    ];
+    let src = |layout: &str| {
+      format!("t = texture(128, 128, |uv| uv.x)\n{layout}\no | render_texture(name=\"o\")\nx = 1")
+    };
+    let warm = warn_ctx();
+    for layout in layouts.iter().chain(&layouts) {
+      let cold = run_for_warnings(&warn_ctx(), &src(layout)).unwrap();
+      assert_eq!(cold.len(), 1, "{layout}: {cold:?}");
+      assert_eq!(
+        run_for_warnings(&warm, &src(layout)).unwrap(),
+        cold,
+        "{layout}"
+      );
+    }
+
+    let ctx = warn_ctx();
+    let ambient = ctx
+      .evaluate_module_to_scope(&format!("f = |v| {SLOW_BODY}"))
+      .unwrap();
+    ctx.set_ambient_scope(ambient);
+    let w = run_for_warnings(&ctx, &src("o = t -> f")).unwrap();
+    assert_eq!(w, vec![]);
+  }
+
+  /// Mesh callbacks warn on the points they actually ran scalar, including those `embed_path`
+  /// evaluates one at a time after a first batch fails to vectorize.
+  #[test]
+  fn slow_mesh_callbacks_warn() {
+    let bad = |x: &str| format!("(0..int(abs({x}) * 3.) | fold(0., |a, i| a + 0.01))");
+    for (src, at) in [
+      (
+        format!(
+          "icosphere(1, 6) | set_attr(\"h\", |p| {}) | render",
+          bad("p.x")
+        ),
+        (1, 38),
+      ),
+      (
+        format!(
+          "embed_path(path=path([rect(v2(0), v2(30)), circle(v2(0), 1.847) | reverse]), \
+           embed=|uv: v2| uv.x0y + v3(0, sin(uv.x) * {}, 0), thickness=1., tolerance=0.01) | \
+           render",
+          bad("uv.x")
+        ),
+        (1, 121),
+      ),
+    ] {
+      let w = run_for_warnings(&warn_ctx(), &src).unwrap();
+      assert!(
+        matches!(&w[..], [(_, l, c, m)] if (*l, *c) == at && m.contains("points through the slow")),
+        "{src}: {w:?}"
+      );
+    }
   }
 
   /// nalgebra's vec `lerp` short-circuits when `1 - t == 0` and never touches `a`, so the
@@ -9394,18 +10743,19 @@ neg0 | render_texture(name="neg0")
       .iter()
       .map(|p| (p.steps.len(), p.n_folded, p.n_dead))
       .collect();
-    // nz: 2 muls, 3 squares, 2 adds, sqrt, 1 div (the x/y divs are dead)
+    // nz: 2 muls, the squares and adds fused into a dot2 and a muladd, sqrt, 1 div (the x/y divs
+    // are dead)
     let nz = plans
       .iter()
       .find(|p| p.n_dead == 2)
       .unwrap_or_else(|| panic!("{shapes:?}"));
-    assert_eq!(nz.steps.len(), 9, "{shapes:?}");
-    // rm: sub, div (÷ 2.0 kept), [clamp], add 0.0 (kept: −0.0 + 0.0 = +0.0); `* 1.0` folded
+    assert_eq!(nz.steps.len(), 6, "{shapes:?}");
+    // rm: sub and `÷ 2.0` (as `× 0.5`) fused, add 0.0 (kept: −0.0 + 0.0 = +0.0); `* 1.0` folded
     let rm = plans
       .iter()
       .find(|p| p.n_folded == 1)
       .unwrap_or_else(|| panic!("{shapes:?}"));
-    assert!(rm.steps.len() == 3 || rm.steps.len() == 4, "{shapes:?}");
+    assert_eq!(rm.steps.len(), 2, "{shapes:?}");
     assert!(rm
       .steps
       .iter()
@@ -9414,6 +10764,51 @@ neg0 | render_texture(name="neg0")
     // neg0 output must be +0.0 everywhere in both paths (the `+ 0.` normalizes the −0.0)
     let t = vec_ctx.rendered_textures.borrow()[2].texture.clone();
     assert!(t.as_planes()[0].iter().all(|x| x.to_bits() == 0));
+  }
+
+  #[test]
+  fn fused_ops_bit_identical() {
+    let src = r#"
+h = texture(32, 32, |uv| v3(uv.x * 7. - 3., uv.y * 5. - 2., uv.x - uv.y))
+uv_free = |p| p.z * p.z + 0. + abs(p.x) + 0.
+f = h -> |p| {
+  a = p.x * p.y + p.z
+  b = p.x * p.y - 0.25
+  c = 0.75 - p.y * p.z
+  d = (p.x + p.z) * p.y
+  e = (p.x - 0.5) / 4.
+  v3(a + b * c, dot(p, v3(d, e, 1.)), len(p.xy) + uv_free(p))
+}
+f | render_texture(name="f")
+"#;
+    let (vec_ctx, scalar_ctx) = eval_both(src);
+    assert_identical_outputs(&vec_ctx, &scalar_ctx);
+    let plans = compiled_plans(&vec_ctx);
+    use OpKind::*;
+    for kind in [MulAdd, MulSub, MulRsub, AddMul, SubMul, Dot2] {
+      let fused = |s: &Step| matches!(s, Step::Op { kind: k, .. } if *k == kind);
+      assert!(plans.iter().any(|p| p.steps.iter().any(fused)), "{kind:?}");
+    }
+    let div = |s: &Step| matches!(s, Step::Op { kind: Div, .. });
+    assert!(!plans.iter().any(|p| p.steps.iter().any(div)));
+  }
+
+  #[test]
+  fn pow2_divisors_multiply_exactly() {
+    assert!(!exact_recip(3.) && !exact_recip(0.) && !exact_recip(f32::MIN_POSITIVE / 2.));
+    let mut x = 0x9e37_79b9u32;
+    for e in -126..=126 {
+      let k = 2f32.powi(e);
+      assert!(exact_recip(k) && exact_recip(-k));
+      for _ in 0..2000 {
+        x = x.wrapping_mul(0x0019_660d).wrapping_add(0x3c6e_f35f);
+        let v = f32::from_bits(x);
+        assert!(
+          (v / k).to_bits() == (v * (1. / k)).to_bits() || v.is_nan(),
+          "{v:e} / {k:e}"
+        );
+      }
+    }
   }
 
   #[test]
@@ -9487,30 +10882,28 @@ dom | render_texture(name="dom")
       })
       .collect();
     // shared: 3 squares + 2 adds + sqrt (len) reused by dot (5 hits) and normalize (6 hits);
-    // normalize's y/z divs are dead → 3 mul + 2 add + sqrt + div + mul + add = 9 live steps
+    // normalize's y/z divs are dead → dot2 + muladd + sqrt + div + muladd = 5 live steps
     let shared = plans
       .iter()
       .find(|p| p.n_cse == 11)
       .unwrap_or_else(|| panic!("{shapes:?}"));
-    assert_eq!((shared.steps.len(), shared.n_dead), (9, 2), "{shapes:?}");
+    assert_eq!((shared.steps.len(), shared.n_dead), (5, 2), "{shapes:?}");
     let fbm_steps = |p: &Plan| p.steps.iter().filter(|s| matches!(s, Step::Fbm(_))).count();
     assert!(
       plans.iter().any(|p| fbm_steps(p) == 1 && p.n_cse >= 3),
       "{shapes:?}"
     );
     let muls = |p: &Plan| {
-      p.steps
-        .iter()
-        .filter(|s| {
-          matches!(
-            s,
-            Step::Op {
-              kind: OpKind::Mul,
-              ..
-            }
-          )
-        })
-        .count()
+      let is_mul = |s: &&Step| {
+        matches!(
+          s,
+          Step::Op {
+            kind: OpKind::Mul | OpKind::MulAdd,
+            ..
+          }
+        )
+      };
+      p.steps.iter().filter(is_mul).count()
     };
     // arms: `v * 2.` under each sibling guard stays separate (2 muls); dom: the arm reuses
     // the unguarded `d` (1 mul)
@@ -9577,6 +10970,16 @@ mod property_tests {
         2 if !self.bvars.is_empty() => {
           self.bvars[self.rng.random_range(0..self.bvars.len())].clone()
         }
+        2 | 3 if self.rng.random_range(0..3u32) == 0 => {
+          let ar = self.rng.random_range(2..=4u8);
+          let op = ["==", "!="][self.rng.random_range(0..2usize)];
+          let rhs = if self.rng.random_range(0..2u32) == 0 {
+            format!("v{ar}(1)")
+          } else {
+            format!("floor({})", self.expr(ar, d))
+          };
+          format!("(floor({}) {op} {rhs})", self.expr(ar, d))
+        }
         2 | 3 => format!("({} > {})", self.expr(1, d), self.lit()),
         4 | 5 => format!("({} && {})", self.cond(d), self.cond(d)),
         6 => format!("({} || {})", self.cond(d), self.cond(d)),
@@ -9603,7 +11006,7 @@ mod property_tests {
         return self.leaf(arity);
       }
       let d = depth - 1;
-      match self.rng.random_range(0..14u32) {
+      match self.rng.random_range(0..16u32) {
         0..=2 => {
           // arithmetic; scalar broadcast only in the directions the language defines
           let op = ["+", "-", "*", "/"][self.rng.random_range(0..4usize)];
@@ -9620,8 +11023,18 @@ mod property_tests {
         }
         3 => {
           let f = [
-            "sin", "cos", "sqrt", "abs", "exp", "floor", "fract", "sigmoid", "round",
-          ][self.rng.random_range(0..9usize)];
+            "sin",
+            "cos",
+            "sqrt",
+            "abs",
+            "exp",
+            "floor",
+            "fract",
+            "sigmoid",
+            "round",
+            "gfract",
+            "fract_floor",
+          ][self.rng.random_range(0..11usize)];
           format!("{f}({})", self.expr(arity, d))
         }
         4 => format!("-({})", self.expr(arity, d)),
@@ -9629,7 +11042,7 @@ mod property_tests {
           // clamp / smoothstep-ish scalar shapes, plus the identity / remap forms the
           // emission peephole rewrites (`* 1.`, `/ 1.`, `- 0.`, `+ 0.` must stay exact)
           if arity == 1 {
-            match self.rng.random_range(0..7u32) {
+            match self.rng.random_range(0..11u32) {
               0 => format!(
                 "smoothstep({}, {}, {})",
                 self.lit(),
@@ -9647,15 +11060,29 @@ mod property_tests {
               ),
               4 => format!("remap(-1., 1., 0., 1., {})", self.expr(1, d)),
               5 => format!("remap(0., 2., -1., 3., {}, clamp=false)", self.expr(1, d)),
+              6 => format!("gmod({}, {})", self.expr(1, d), self.lit()),
+              7 => format!("step({}, {})", self.expr(1, d), self.expr(1, d)),
+              8 => format!("distance({}, {})", self.expr(1, d), self.expr(1, d)),
+              9 => format!("float({})", self.cond(d.min(2))),
               _ => format!("-({} - {})", self.expr(1, d), self.expr(1, d)),
             }
           } else {
-            format!(
-              "clamp({}, {}, {})",
-              self.lit(),
-              self.lit(),
-              self.expr(arity, d)
-            )
+            let x = self.expr(arity, d);
+            let k = |g: &mut Self| {
+              if g.rng.random_range(0..2u32) == 0 {
+                g.lit()
+              } else {
+                g.expr(arity, d)
+              }
+            };
+            match self.rng.random_range(0..6u32) {
+              0 => format!("clamp({}, {}, {x})", self.lit(), self.lit()),
+              1 => format!("({x} % {})", k(self)),
+              2 => format!("mod_floor({x}, {})", k(self)),
+              3 => format!("step({}, {x})", k(self)),
+              4 => format!("smoothstep({}, {}, {x})", k(self), k(self)),
+              _ => format!("mix({}, {x}, {})", self.expr(arity, d), self.expr(arity, d)),
+            }
           }
         }
         6 => format!(
@@ -9680,7 +11107,7 @@ mod property_tests {
               }
             }
             2 => format!("v2({}, {})", self.expr(1, d), self.expr(1, d)),
-            3 => match self.rng.random_range(0..3u32) {
+            3 => match self.rng.random_range(0..4u32) {
               0 => format!(
                 "v3({}, {}, {})",
                 self.expr(1, d),
@@ -9688,11 +11115,20 @@ mod property_tests {
                 self.expr(1, d)
               ),
               1 => format!("v3({}, {})", self.expr(2, d), self.expr(1, d)),
+              2 => format!("vec3({}, {})", self.expr(1, d), self.expr(2, d)),
               _ => format!("normalize({})", self.expr(3, d)),
             },
-            _ => match self.rng.random_range(0..3u32) {
+            _ => match self.rng.random_range(0..5u32) {
               0 => format!("v4({}, {})", self.expr(2, d), self.expr(2, d)),
               1 => format!("normalize({})", self.expr(4, d)),
+              2 => {
+                let parts =
+                  [[1, 3, 0], [2, 1, 1], [1, 2, 1], [1, 1, 2]][self.rng.random_range(0..4)];
+                let args: Vec<_> = (parts.iter().filter(|&&a| a > 0))
+                  .map(|&a| self.expr(a, d))
+                  .collect();
+                format!("vec4({})", args.join(", "))
+              }
               _ => format!("min({}, {})", self.expr(4, d), self.expr(4, d)),
             },
           }
@@ -9705,17 +11141,69 @@ mod property_tests {
             .collect();
           format!("({}).{sw}", self.expr(src_ar, d))
         }
-        9 => {
-          if arity == 1 && self.rng.random_range(0..2u32) == 0 {
-            format!(
-              "fbm(pos=({}) * 4., octaves=2, seed={})",
-              self.expr(2, d.min(1)),
-              self.rng.random_range(0..100i64)
-            )
-          } else {
-            self.leaf(arity)
+        9 => match self.rng.random_range(0..4u32) {
+          0 => {
+            let dim = self.rng.random_range(2..=3u8);
+            let pos = self.expr(dim, d.min(1));
+            let tile = match self.rng.random_range(0..4u32) {
+              _ if dim == 3 => String::new(),
+              0 => ", tileable=true".into(),
+              1 => format!(
+                ", tileable={}",
+                ["2.5", "0.5", "3", "0.125"][self.rng.random_range(0..4)]
+              ),
+              _ => String::new(),
+            };
+            let seed = self.rng.random_range(0..100i64);
+            let (f, out_ar) = match self.rng.random_range(0..4u32) {
+              0 if arity == 1 => ("fbm", 1),
+              1 => ("fbm_grad", dim + 1),
+              2 => ("fbm2", 2),
+              _ => ("fbm3", 3),
+            };
+            let call = format!("{f}(pos=({pos}) * 4., octaves=2, seed={seed}{tile})");
+            if out_ar == 1 {
+              call
+            } else {
+              let sw: String = (0..arity)
+                .map(|_| ["x", "y", "z", "w"][self.rng.random_range(0..out_ar as usize)])
+                .collect();
+              format!("({call}).{sw}")
+            }
           }
-        }
+          1 if arity < 4 => {
+            let f = ["hash", "hash2", "hash3"][arity as usize - 1];
+            let ar = self.rng.random_range(1..=4u8);
+            let x = self.expr(ar, d.min(1));
+            match self.rng.random_range(0..3u32) {
+              0 => format!("{f}({x})"),
+              1 => format!("{f}({x}, {})", self.rng.random_range(-3..9i64)),
+              _ => format!("{f}(floor({x}), seed={})", self.rng.random_range(0..3i64)),
+            }
+          }
+          2 | 3 => {
+            let dim = self.rng.random_range(2..=3u8);
+            let pos = format!("({}) * {}", self.expr(dim, d.min(1)), self.lit());
+            let period = match self.rng.random_range(0..4u32) {
+              0 => "0".to_string(),
+              1 => format!("{}", self.rng.random_range(1..5i64)),
+              2 => format!("{}.", self.rng.random_range(0..5i64)),
+              _ if dim == 2 => format!("v2({}, {})", self.rng.random_range(0..4), 3),
+              _ => format!("v3(2, {}, 1)", self.rng.random_range(0..4)),
+            };
+            let metric = ["euclidean", "manhattan", "chebyshev"][self.rng.random_range(0..3usize)];
+            let ret = ["distances", "cell"][self.rng.random_range(0..2usize)];
+            let sw: String = (0..arity)
+              .map(|_| ["x", "y", "z", "w"][self.rng.random_range(0..4usize)])
+              .collect();
+            format!(
+              "voronoi({pos}, {period}, {}, {}, metric=\"{metric}\", return=\"{ret}\").{sw}",
+              self.rng.random_range(0..5i64),
+              self.lit()
+            )
+          }
+          _ => self.leaf(arity),
+        },
         10 => match arity {
           // captured helper closures (inlined) and ramps (per-texel dynamic kernel)
           1 => match self.rng.random_range(0..3u32) {
@@ -9726,6 +11214,28 @@ mod property_tests {
           3 => format!("shade3({})", self.expr(1, d)),
           _ => self.leaf(arity),
         },
+        // varying index into a short array literal; min/max over a sequence
+        12 => {
+          let n = self.rng.random_range(2..=4usize);
+          let els: Vec<String> = (0..n).map(|_| self.arm(arity, d)).collect();
+          format!(
+            "[{}][int(clamp(0., {}, {}))]",
+            els.join(", "),
+            n as f32 - 0.1,
+            self.expr(1, d)
+          )
+        }
+        13 if arity == 1 => {
+          let els: Vec<String> = (0..self.rng.random_range(1..=4u32))
+            .map(|_| self.arm(1, d))
+            .collect();
+          let f = ["min", "max"][self.rng.random_range(0..2usize)];
+          if self.rng.random_range(0..2u32) == 0 {
+            format!("{f}([{}])", els.join(", "))
+          } else {
+            format!("([{}] | {f})", els.join(", "))
+          }
+        }
         // `a | f(b)` is `f(b, a)` when `f(b)` alone is partial.
         11 => {
           let (a, b) = (self.expr(arity, d), self.expr(arity, d));
@@ -9805,7 +11315,7 @@ mod property_tests {
         }
         if self.rng.random_range(0..5u32) == 0 {
           let ar = self.rng.random_range(1..=4u8);
-          let init = self.expr(ar, 1);
+          let init = self.arm(ar, 1);
           self.vars.push(("acc".to_string(), ar));
           let step = self.expr(ar, 2);
           self.vars.pop();

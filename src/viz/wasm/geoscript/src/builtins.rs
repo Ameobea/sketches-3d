@@ -38,8 +38,8 @@ use crate::mesh_ops::primitive_uvs;
 use crate::mesh_ops::tessellate_polygon::GuardEval;
 use crate::mesh_ops::voxels::sample_voxels;
 use crate::noise::{
-  curl_noise_2d, curl_noise_3d, fbm_1d, fbm_2d, fbm_2d_tileable, ridged_2d, ridged_3d,
-  worley_noise_2d, worley_noise_3d, RangeFunction, WorleyReturnType,
+  curl_noise_2d, curl_noise_3d, fbm_1d, fbm_2d, fbm_2d_tileable, fbm_grad_2d, fbm_grad_3d,
+  ridged_2d, ridged_3d,
 };
 use crate::path::Path;
 use crate::path::{
@@ -83,6 +83,7 @@ pub(crate) mod blit;
 pub(crate) mod catmull_rom;
 pub mod defs;
 pub(crate) mod displace;
+pub(crate) mod distance_field;
 pub(crate) mod embed_regions;
 pub(crate) mod fillet_path;
 #[cfg(target_arch = "wasm32")]
@@ -366,6 +367,49 @@ fn as_vec_comps(v: &Value) -> ([f32; 4], usize) {
     Value::Vec3(v) => ([v.x, v.y, v.z, 0.], 3),
     Value::Vec4(v) => ([v.x, v.y, v.z, v.w], 4),
     _ => unreachable!(),
+  }
+}
+
+/// `f` per component over numbers and equal-length vectors, a number applying to every component.
+pub(crate) fn zip_comps<const N: usize>(vals: [&Value; N], f: impl Fn([f32; N]) -> f32) -> Value {
+  let comps = vals.map(|v| match v {
+    Value::Vec2(_) | Value::Vec3(_) | Value::Vec4(_) => as_vec_comps(v),
+    _ => ([v.as_float().unwrap(); 4], 1),
+  });
+  let n = comps.iter().map(|c| c.1).max().unwrap();
+  let mut o = [0f32; 4];
+  for (i, o) in o.iter_mut().enumerate().take(n) {
+    *o = f(comps.map(|(c, _)| c[i]));
+  }
+  match n {
+    1 => Value::Float(o[0]),
+    2 => Value::Vec2(Vec2::new(o[0], o[1])),
+    3 => Value::Vec3(Vec3::new(o[0], o[1], o[2])),
+    _ => Value::Vec4(Rc::new(Vec4::from(o))),
+  }
+}
+
+// Shared with the texel-closure vectorizer's kernels, which must match them bit for bit.
+#[inline(always)]
+pub(crate) fn fract_floor(x: f32) -> f32 {
+  x - x.floor()
+}
+#[inline(always)]
+pub(crate) fn mod_floor(a: f32, b: f32) -> f32 {
+  a - b * (a / b).floor()
+}
+#[inline(always)]
+pub(crate) fn step(edge: f32, x: f32) -> f32 {
+  (x >= edge) as u32 as f32
+}
+/// nalgebra's vector `lerp` (axpy), which skips the `(1 - t) * a` term when `1 - t == 0`.
+#[inline(always)]
+pub(crate) fn lerp_axpy(a: f32, b: f32, t: f32) -> f32 {
+  let c = 1. - t;
+  if c == 0. {
+    t * b
+  } else {
+    t * b + c * a
   }
 }
 
@@ -741,6 +785,7 @@ pub(crate) fn mod_impl(def_ix: usize, lhs: Value, rhs: Value) -> Result<Value, E
       let s = lhs.as_float().unwrap();
       texture::texture_map_unary_owned(rhs.into_texture().unwrap(), move |x| s % x)
     }
+    5..=7 => Ok(zip_comps([&lhs, &rhs], |[a, b]| a % b)),
     _ => unimplemented!(),
   }
 }
@@ -778,6 +823,7 @@ pub(crate) fn eq_impl(def_ix: usize, lhs: &Value, rhs: &Value) -> Result<Value, 
       let b = rhs.as_str().unwrap();
       Ok(Value::Bool(a == b))
     }
+    6..=8 => Ok(Value::Bool(as_vec_comps(lhs) == as_vec_comps(rhs))),
     _ => unimplemented!(),
   }
 }
@@ -815,6 +861,7 @@ pub(crate) fn neq_impl(def_ix: usize, lhs: &Value, rhs: &Value) -> Result<Value,
       let b = rhs.as_str().unwrap();
       Ok(Value::Bool(a != b))
     }
+    6..=8 => Ok(Value::Bool(as_vec_comps(lhs) != as_vec_comps(rhs))),
     _ => unimplemented!(),
   }
 }
@@ -1856,6 +1903,49 @@ fn fbm_impl(
   Ok(Value::Float(out))
 }
 
+/// `fbm_grad` (`chans == 0`) or `fbm2` / `fbm3`; defs mirror `fbm`'s first four.
+pub(crate) fn fbm_multi_impl(
+  name: &str,
+  chans: u32,
+  def_ix: usize,
+  arg_refs: &[ArgRef],
+  args: &[Value],
+  kwargs: &FxHashMap<Sym, Value>,
+) -> Result<Value, ErrorStack> {
+  let ((seed, octaves, freq, pers, lac), pos_ix) =
+    fbm_params(name, def_ix, arg_refs, args, kwargs)?;
+  let pos = arg_refs[pos_ix].resolve(args, kwargs);
+  if def_ix < 2 {
+    let pos = *pos.as_vec3().unwrap();
+    return Ok(match chans {
+      0 => Value::Vec4(Rc::new(
+        fbm_grad_3d(seed, octaves, freq, pers, lac, pos).into(),
+      )),
+      n => {
+        let c = |k: u32| fbm_3d(seed.wrapping_add(k), octaves, freq, pers, lac, pos);
+        match n {
+          2 => Value::Vec2(Vec2::new(c(0), c(1))),
+          _ => Value::Vec3(Vec3::new(c(0), c(1), c(2))),
+        }
+      }
+    });
+  }
+  let pos = *pos.as_vec2().unwrap();
+  let tile = resolve_tile_period(arg_refs[pos_ix + 1].resolve(args, kwargs))?;
+  let c = |k: u32| {
+    let seed = seed.wrapping_add(k);
+    match tile {
+      Some(period) => fbm_2d_tileable(seed, octaves, freq, pers, lac, period, pos),
+      None => fbm_2d(seed, octaves, freq, pers, lac, pos),
+    }
+  };
+  Ok(match chans {
+    0 => Value::Vec3(fbm_grad_2d(seed, octaves, freq, pers, lac, tile, pos).into()),
+    2 => Value::Vec2(Vec2::new(c(0), c(1))),
+    _ => Value::Vec3(Vec3::new(c(0), c(1), c(2))),
+  })
+}
+
 fn curl_noise_impl(
   def_ix: usize,
   arg_refs: &[ArgRef],
@@ -1925,49 +2015,128 @@ fn ridged_multifractal_impl(
   Ok(Value::Float(out))
 }
 
+/// `worley_noise`'s `range_fn` as a voronoi metric, plus whether the distance is squared.
+pub(crate) fn worley_metric(range_fn: &str) -> Result<(&'static str, bool), ErrorStack> {
+  Ok(match range_fn {
+    "euclidean" => ("euclidean", false),
+    "euclidean_squared" | "quadratic" => ("euclidean", true),
+    "manhattan" => ("manhattan", false),
+    "chebyshev" => ("chebyshev", false),
+    _ => {
+      return Err(ErrorStack::new(format!(
+        "Invalid range function for worley_noise: {range_fn:?}"
+      )))
+    }
+  })
+}
+
+pub(crate) fn worley_value(return_type: &str) -> Result<bool, ErrorStack> {
+  match return_type {
+    "distance" => Ok(false),
+    "value" => Ok(true),
+    _ => Err(ErrorStack::new(format!(
+      "Invalid return type for worley_noise: {return_type:?}"
+    ))),
+  }
+}
+
 fn worley_noise_impl(
-  def_ix: usize,
   arg_refs: &[ArgRef],
   args: &[Value],
   kwargs: &FxHashMap<Sym, Value>,
 ) -> Result<Value, ErrorStack> {
-  let seed = noise_seed(arg_refs[1].resolve(args, kwargs), "worley_noise")?;
-  let range_fn = arg_refs[2].resolve(args, kwargs).as_str().unwrap();
-  let range_fn = RangeFunction::from_str(range_fn).ok_or_else(|| {
-    ErrorStack::new(format!(
-      "Invalid range function for worley_noise: {range_fn:?}",
-    ))
-  })?;
-  let return_type = arg_refs[3].resolve(args, kwargs).as_str().unwrap();
-  let return_type = WorleyReturnType::from_str(return_type).ok_or_else(|| {
-    ErrorStack::new(format!(
-      "Invalid return type for worley_noise: {return_type:?}",
-    ))
-  })?;
+  let arg = |i: usize| arg_refs[i].resolve(args, kwargs);
+  let seed = noise_seed(arg(1), "worley_noise")?;
+  let (metric, square) = worley_metric(arg(2).as_str().unwrap())?;
+  let value = worley_value(arg(3).as_str().unwrap())?;
+  let v = crate::cell_noise::vor_params(
+    2,
+    &Value::Int(0),
+    &Value::Int(seed as i64),
+    &Value::Float(1.),
+    &Value::String(metric.to_owned()),
+  )?;
+  let o = crate::cell_noise::voronoi_at(&v, &num_comps(arg(0)), 1 | 1 << 2);
+  Ok(Value::Float(worley_out(o[0], o[2], square, value)))
+}
 
-  match def_ix {
-    0 => {
-      let pos = arg_refs[0].resolve(args, kwargs).as_vec3().unwrap();
+#[inline(always)]
+pub(crate) fn worley_out(f1: f32, id: f32, square: bool, value: bool) -> f32 {
+  let x = if value {
+    id
+  } else if square {
+    f1 * f1
+  } else {
+    f1
+  };
+  x * 2. - 1.
+}
 
-      Ok(Value::Float(worley_noise_3d(
-        seed,
-        *pos,
-        range_fn,
-        return_type,
-      )))
-    }
-    1 => {
-      let pos = arg_refs[0].resolve(args, kwargs).as_vec2().unwrap();
-
-      Ok(Value::Float(worley_noise_2d(
-        seed,
-        *pos,
-        range_fn,
-        return_type,
-      )))
-    }
-    _ => unimplemented!(),
+pub(crate) fn num_comps(v: &Value) -> arrayvec::ArrayVec<f32, 4> {
+  match v {
+    Value::Int(i) => [*i as f32].into_iter().collect(),
+    Value::Float(f) => [*f].into_iter().collect(),
+    Value::Vec2(v) => [v.x, v.y].into_iter().collect(),
+    Value::Vec3(v) => [v.x, v.y, v.z].into_iter().collect(),
+    Value::Vec4(v) => [v.x, v.y, v.z, v.w].into_iter().collect(),
+    _ => unreachable!("numeric arg"),
   }
+}
+
+pub(crate) fn hash_impl(n_out: u32, x: &Value, seed: &Value) -> Value {
+  let (comps, seed) = (num_comps(x), seed.as_int().unwrap() as u32);
+  let h = |k| crate::cell_noise::hash(&comps, seed, k);
+  match n_out {
+    1 => Value::Float(h(0)),
+    2 => Value::Vec2(Vec2::new(h(0), h(1))),
+    _ => Value::Vec3(Vec3::new(h(0), h(1), h(2))),
+  }
+}
+
+pub(crate) fn voronoi_impl(c: &BuiltinCall) -> Result<Value, ErrorStack> {
+  let pos = num_comps(c.arg(0));
+  let v = crate::cell_noise::vor_params(pos.len(), c.arg(1), c.arg(2), c.arg(3), c.arg(4))?;
+  let mode = c.arg(5).as_str().unwrap();
+  let (slots, live) = crate::cell_noise::return_slots(mode, pos.len()).ok_or_else(|| {
+    ErrorStack::new(format!(
+      "voronoi `return` must be \"distances\" or \"cell\"; found {mode:?}"
+    ))
+  })?;
+  let o = crate::cell_noise::voronoi_at(&v, &pos, live);
+  let [a, b, z, w] = slots.map(|s| o[s]);
+  Ok(Value::Vec4(Rc::new(Vec4::new(a, b, z, w))))
+}
+
+pub(crate) fn white_noise_impl(c: &BuiltinCall) -> Result<Value, ErrorStack> {
+  let (w, h) = (c.arg(0).as_int().unwrap(), c.arg(1).as_int().unwrap());
+  if w < 1 || h < 1 || w > texture::MAX_TEXTURE_DIM || h > texture::MAX_TEXTURE_DIM {
+    return Err(ErrorStack::new(format!(
+      "Invalid texture dims {w}x{h}; expected 1..={} per side",
+      texture::MAX_TEXTURE_DIM
+    )));
+  }
+  let (w, h, seed) = (w as usize, h as usize, c.arg(2).as_int().unwrap() as u32);
+  let mut px = crate::tex_mem::try_reserve(w * h)?;
+  {
+    let _sized = crate::par::sized((w * h) as f32 * 0.002);
+    crate::par::par_rows_into(&mut px, w, h, |y, row| {
+      for (x, o) in row.iter_mut().enumerate() {
+        *o = crate::cell_noise::hash(&[x as f32, y as f32], seed, 0);
+      }
+    });
+  }
+  Ok(Value::Texture(Rc::new(crate::TextureHandle {
+    storage: crate::TexStorage::from_plane_vecs(vec![px]),
+    width: w,
+    height: h,
+    channels: 1,
+    wrap: crate::TextureWrap::Repeat,
+    min_filter: None,
+    mag_filter: None,
+    format: None,
+    transform: Matrix4::identity(),
+    mips: Default::default(),
+  })))
 }
 
 pub(crate) fn randi_impl(
@@ -3004,9 +3173,10 @@ fn embed_path_impl(
         .as_callable()
         .unwrap()
         .clone();
-      let warn_loc = match &*embed_cb {
-        Callable::Closure(c) => ctx.resolve_loc(crate::tex_vectorize::body_loc(c)),
-        _ => (0, 0),
+      let warn_at = |msg: &str| {
+        if let Callable::Closure(c) = &*embed_cb {
+          ctx.push_warning(crate::tex_vectorize::body_loc(c), msg)
+        }
       };
       let thickness_val = arg_refs[1].resolve(args, kwargs).clone();
       let path_val = arg_refs[2].resolve(args, kwargs).clone();
@@ -3116,6 +3286,12 @@ fn embed_path_impl(
         [p.x.to_bits(), p.y.to_bits(), p.z.to_bits(), u, v]
       };
 
+      let scalar = [
+        Some(&embed_cb),
+        thickness_val.as_callable(),
+        direction_val.as_callable(),
+      ]
+      .map(|cb| crate::tex_vectorize::ScalarTally::new(ctx, cb.map(|cb| &**cb)));
       let embed = |uv: Vec2| -> Result<Vec3, ErrorStack> {
         {
           let primed = primed.borrow();
@@ -3126,8 +3302,8 @@ fn embed_path_impl(
             return Ok(pos);
           }
         }
-        let out = ctx
-          .invoke_callable(&embed_cb, &[Value::Vec2(uv)], EMPTY_KWARGS)
+        let out = scalar[0]
+          .tick(ctx.invoke_callable(&embed_cb, &[Value::Vec2(uv)], EMPTY_KWARGS))
           .map_err(|err| err.wrap("Error produced by `embed` callable in `embed_path`"))?;
         out.as_vec3().copied().ok_or_else(|| {
           ErrorStack::new(format!(
@@ -3143,8 +3319,8 @@ fn embed_path_impl(
             if let Some(&d) = primed.borrow().dist.get(&bits5(pos, uv)) {
               return Ok(d);
             }
-            let out = ctx
-              .invoke_callable(cb, &[Value::Vec3(pos), Value::Vec2(uv)], EMPTY_KWARGS)
+            let out = scalar[1]
+              .tick(ctx.invoke_callable(cb, &[Value::Vec3(pos), Value::Vec2(uv)], EMPTY_KWARGS))
               .map_err(|err| err.wrap("Error produced by `thickness` callable in `embed_path`"))?;
             out.as_float().ok_or_else(|| {
               ErrorStack::new(format!(
@@ -3198,12 +3374,12 @@ fn embed_path_impl(
           cb => match primed.borrow().dir.get(&bits5(frame.pos, uv)) {
             Some(&dir) => dir,
             None => {
-              let out = ctx
-                .invoke_callable(
+              let out = scalar[2]
+                .tick(ctx.invoke_callable(
                   cb.as_callable().unwrap(),
                   &[Value::Vec3(frame.pos), Value::Vec2(uv)],
                   EMPTY_KWARGS,
-                )
+                ))
                 .map_err(|err| {
                   err.wrap("Error produced by `direction` callable in `embed_path`")
                 })?;
@@ -3388,8 +3564,7 @@ fn embed_path_impl(
           along.is_ok_and(|a| a < 0.1)
         });
         if grazing {
-          ctx.push_warning(
-            warn_loc,
+          warn_at(
             "embed_path: `direction` runs along or into the surface somewhere on the path; the \
              solid is thin or inside out there (flip `direction` or set `flipped`)",
           );
@@ -3533,7 +3708,7 @@ fn embed_path_impl(
             ""
           },
         );
-        ctx.push_warning(warn_loc, &msg);
+        warn_at(&msg);
       };
       // Vertex index -> bitmask of guards whose zero set the refiner pinned that vertex onto.
       let crease_bits_map = |uvs: &[Vec2], crease: &CreaseUvs| -> FxHashMap<usize, u16> {
@@ -3978,10 +4153,7 @@ fn embed_path_impl(
             #[cfg(test)]
             embed_regions::LAST_SKIP.with(|c| c.set(Some(why)));
             if why != "disabled" && !embed_regions::UNNEEDED.contains(&why) {
-              ctx.push_warning(
-                warn_loc,
-                &format!("embed_path: region split skipped: {why}"),
-              );
+              warn_at(&format!("embed_path: region split skipped: {why}"));
             }
             if varying {
               embed_regions::unsplit(&paths, flipped, tol, &embed, &offset_surface, &cr, psi_step)?
@@ -5514,6 +5686,10 @@ fn distance_impl(
       let b = arg_refs[1].resolve(args, kwargs).as_vec4().unwrap();
       Ok(Value::Float((*a - *b).magnitude()))
     }
+    4 => {
+      let [a, b] = [0, 1].map(|i| arg_refs[i].resolve(args, kwargs).as_float().unwrap());
+      Ok(Value::Float((a - b).abs()))
+    }
     _ => unimplemented!(),
   }
 }
@@ -6915,6 +7091,10 @@ fn lerp_impl(
       arg_refs[1].resolve(args, kwargs),
       arg_refs[2].resolve(args, kwargs),
     ),
+    8..=10 => Ok(zip_comps(
+      [0, 1, 2].map(|i| arg_refs[i].resolve(args, kwargs)),
+      |[t, a, b]| lerp_axpy(a, b, t),
+    )),
     _ => unimplemented!(),
   }
 }
@@ -6942,6 +7122,13 @@ fn smoothstep_impl(
         t * t * (3. - 2. * t)
       })
     }
+    2..=4 => Ok(zip_comps(
+      [0, 1, 2].map(|i| arg_refs[i].resolve(args, kwargs)),
+      |[e0, e1, x]| {
+        let t = ((x - e0) / (e1 - e0)).clamp(0., 1.);
+        t * t * (3. - 2. * t)
+      },
+    )),
     _ => unimplemented!(),
   }
 }
@@ -8531,6 +8718,12 @@ fn vec4_impl(
         4,
       )
     }
+    6..=9 => {
+      let c: arrayvec::ArrayVec<f32, 4> = (arg_refs.iter())
+        .flat_map(|r| num_comps(r.resolve(args, kwargs)))
+        .collect();
+      Vec4::new(c[0], c[1], c[2], c[3])
+    }
     _ => unimplemented!(),
   };
   Ok(Value::Vec4(Rc::new(v)))
@@ -9078,6 +9271,7 @@ fn float_impl(
       let val = match val {
         _ if let Some(float) = val.as_float() => float,
         _ if let Some(int) = val.as_int() => int as f32,
+        Value::Bool(b) => *b as u8 as f32,
         Value::String(s) => s
           .parse::<f32>()
           .map_err(|_| ErrorStack::new(format!("Failed to parse string as float: {s}")))?,
@@ -9327,6 +9521,47 @@ r_distance = distance(v, w)
     assert_eq!(f("r_len"), v.magnitude());
     assert_eq!(f("r_dot"), v.dot(&w));
     assert_eq!(f("r_distance"), (v - w).magnitude());
+  }
+
+  #[test]
+  fn glsl_style_helpers() {
+    let ctx = parse_and_eval_program(
+      r#"
+a = [gfract(-0.25), gmod(-1, 3), gmod(1., -3.), -1. % 3., distance(2, -1.5), float(1 > 2), float(true)]
+b = [step(0.5, 0.5), step(0.5, 0.4), step(1, 2)]
+c = gfract(vec4(-1.75, 1.25, -0.000000001, 3))
+d = gmod(vec4(-1, 5, -7, 7.5), vec4(3, -3, 2, 2))
+e = vec4(-7, 7, -7.5, 7.5) % 2
+f = step(vec4(0, 1, 2, 3), vec4(1.5)) + smoothstep(0, vec4(1, 2, 4, 8), vec4(1))
+g = lerp(vec4(0, 1, 0.25, 1), vec4(1, 2, 0, 100000), vec4(3, 4, 4, 5))
+eqs = [v3(1, 2, 3) == v3(1, 2, 3), v3(1, 2, 3) == v3(1, 2, 4), v2(1, 2) != v2(1, 2), v4(0) != v4(0, 0, 0, 1), v3(0) == v3(-0.)]
+"#,
+    )
+    .unwrap();
+    let floats = |name: &str| -> Vec<f32> {
+      let seq = ctx.get_global(name).unwrap();
+      let seq = seq.as_sequence().unwrap();
+      seq
+        .consume(&ctx)
+        .map(|v| v.unwrap().as_float().unwrap())
+        .collect()
+    };
+    let vec = |name: &str| *ctx.get_global(name).unwrap().as_vec4().unwrap();
+    assert_eq!(floats("a"), [0.75, 2., -2., -1., 3.5, 0., 1.]);
+    assert_eq!(floats("b"), [1., 0., 1.]);
+    assert_eq!(vec("c"), Vec4::new(0.25, 0.25, 1., 0.));
+    assert_eq!(vec("d"), Vec4::new(2., -1., 1., 1.5));
+    assert_eq!(vec("e"), Vec4::new(-1., 1., -1.5, 1.5));
+    assert_eq!(
+      vec("f"),
+      Vec4::new(1., 1., 0., 0.) + Vec4::new(1., 0.5, 0.15625, 0.04296875)
+    );
+    assert_eq!(vec("g"), Vec4::new(1., 4., 1., 5.));
+    let eqs = ctx.get_global("eqs").unwrap();
+    let eqs: Vec<bool> = (eqs.as_sequence().unwrap().consume(&ctx))
+      .map(|v| v.unwrap().as_bool().unwrap())
+      .collect();
+    assert_eq!(eqs, [true, false, false, true, true]);
   }
 }
 
@@ -9757,7 +9992,7 @@ mesh = embed_path(
     let bad = r#"
 mesh = embed_path(
   path=[vec2(0, 0), vec2(2, 0), vec2(2, 2), vec2(0, 2)],
-  embed=|p: vec2|: vec3 { vec3(p.x, fbm(vec3(p.x, p.y, 0)), p.y) },
+  embed=|p: vec2|: vec3 { vec3(p.x, worley_noise(vec3(p.x, p.y, 0)), p.y) },
   thickness=0.3,
   normal_mode="autodiff"
 )
@@ -10944,8 +11179,8 @@ mesh = embed_path({SQUARE}, embed=|uv| uv.x0y + v3(0, -0.2 * abs(uv.x), 0),
     let ctx = parse_and_eval_program(
       "mesh = embed_path(path=path([rect(v2(0), v2(30)), circle(v2(0), 1.847) | reverse]), \
        embed=|uv: v2| uv.x0y + v3(0, -0.2 * pow(uv.x * 0.4, 2), 0), thickness=|p, uv| 1.2 + (if \
-       uv.x > sin(uv.y * 0.5) * 2 { 1 } else { 0 }) + (if uv.y > cos(uv.x * 0.8) * 2 { 0.5 } else \
-       { 0 }), tolerance=0.05)",
+       uv.x > sin(uv.y * 0.5) * 2 { 1. } else { 0. }) + (if uv.y > cos(uv.x * 0.8) * 2 { 0.5 } \
+       else { 0. }), tolerance=0.05)",
     )
     .unwrap();
     assert!(ctx.prints.borrow().is_empty(), "{:?}", ctx.prints.borrow());
@@ -11113,8 +11348,9 @@ mesh = embed_path({SQUARE}, embed=|uv| uv.x0y + v3(0, -0.2 * abs(uv.x), 0),
     let warnings: Vec<_> = prints
       .iter()
       .filter_map(|p| crate::parse_warning(p))
+      .filter(|w| !w.3.starts_with("Not vectorized"))
       .collect();
-    assert_eq!(warnings.len(), prints.len(), "{prints:?}");
+    assert_eq!(warnings.len(), 2, "{prints:?}");
     assert!(warnings.iter().all(|w| (w.1, w.2) == (1, 90)), "{prints:?}");
     assert!(warnings[0].3.contains("region split skipped") && warnings[0].3.contains("random"));
     assert!(warnings[1]
@@ -11422,9 +11658,9 @@ mesh = embed_path({SQUARE}, embed=|uv| uv.x0y + v3(0, -0.2 * abs(uv.x), 0),
   #[test]
   fn synthesized_closures_report_their_role() {
     let ctx = parse_and_eval_program(
-      "hs = [0., 0.5, 1.]\nmesh = embed_path(path=[vec2(0, 0), vec2(2, 0), vec2(2, 1), vec2(0, \
-       1)], embed=|p| { h = hs[int(p.x)]; v3(p.x, if p.y > 0.5 { h } else { 0. }, p.y) }, \
-       thickness=0.2, tolerance=0.05)",
+      "hs = collect(0..17 -> |i| min(i * 0.5, 1.))\nmesh = embed_path(path=[vec2(0, 0), vec2(2, \
+       0), vec2(2, 1), vec2(0, 1)], embed=|p| { h = hs[int(p.x)]; v3(p.x, if p.y > 0.5 { h } else \
+       { 0. }, p.y) }, thickness=0.2, tolerance=0.05)",
     )
     .unwrap();
     let reasons: Vec<String> = (ctx.tex_vectorize.reports.borrow().values())

@@ -46,17 +46,19 @@
     'linear_mipmap_linear',
   ];
   const MAG_FILTERS = ['nearest', 'linear'];
-  const PARAM_DEFAULTS = {
-    minFilter: defaultMinFilter(),
-    magFilter: defaultMagFilter(),
+  const paramDefaults = (usage: string | null) => ({
+    minFilter: defaultMinFilter(usage),
+    magFilter: defaultMagFilter(usage),
     format: DEFAULT_FORMAT,
-  };
+  });
 
   const setParam = (key: keyof TextureOutputGpuParams, value: string) => {
     const sel = mode.selected;
     if (!sel) return;
     // Selecting the default clears the stored override rather than pinning it.
-    onSetTextureParams?.(sel.sourceModule, sel.name, { [key]: value === PARAM_DEFAULTS[key] ? '' : value });
+    onSetTextureParams?.(sel.sourceModule, sel.name, {
+      [key]: value === paramDefaults(sel.usage)[key] ? '' : value,
+    });
   };
 
   const CHANNELS: TextureChannel[] = ['rgb', 'r', 'g', 'b', 'a'];
@@ -413,7 +415,7 @@
         <span class="label">min filter</span>
         <select
           class="value"
-          value={sel.minFilter ?? defaultMinFilter()}
+          value={sel.minFilter ?? defaultMinFilter(sel.usage)}
           onchange={e => setParam('minFilter', e.currentTarget.value)}
         >
           {#each MIN_FILTERS as f (f)}
@@ -423,7 +425,7 @@
         <span class="label">mag filter</span>
         <select
           class="value"
-          value={sel.magFilter ?? defaultMagFilter()}
+          value={sel.magFilter ?? defaultMagFilter(sel.usage)}
           onchange={e => setParam('magFilter', e.currentTarget.value)}
         >
           {#each MAG_FILTERS as f (f)}

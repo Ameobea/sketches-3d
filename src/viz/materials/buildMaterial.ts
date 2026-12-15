@@ -88,6 +88,13 @@ const resolveShaderProps = (
     'ambientDistanceAmp',
     'heightAlpha',
     'stackIndex',
+    'glintDensity',
+    'glintScale',
+    'glintIntensity',
+    'glintRoughness',
+    'glintSpread',
+    'glintColor',
+    'glintBloom',
   ]);
 
   if (propsJson.side !== undefined) props.side = SIDE_MAP[propsJson.side];
@@ -123,6 +130,7 @@ const resolveShaderOptions = (optionsJson: ShaderOptionsJson): CustomShaderOptio
     'vertexAttrs',
     'stackIndexAttr',
     'stackIndexSource',
+    'glints',
   ]);
 
   if (optionsJson.useTriplanarMapping !== undefined)

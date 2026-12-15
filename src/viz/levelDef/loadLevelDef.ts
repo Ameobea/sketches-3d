@@ -551,6 +551,14 @@ export const loadLevelDef = (
     return refs;
   };
 
+  const heightTexRefs = new Set<string>();
+  const otherTexRefs = new Set<string>();
+  for (const [matName, def] of Object.entries(levelDef.materials ?? {})) {
+    const h = def.type === 'customShader' ? def.props?.pomHeightMap : undefined;
+    for (const ref of getTextureRefsForMaterial(matName)) (ref === h ? heightTexRefs : otherTexRefs).add(ref);
+  }
+  const heightOnlyTextures = new Set([...heightTexRefs].filter(t => !otherTexRefs.has(t)));
+
   for (const matName of Object.keys(levelDef.materials ?? {})) {
     const def = levelDef.materials![matName];
     if (def.type === 'generated') {
@@ -1386,7 +1394,7 @@ export const loadLevelDef = (
   const textureFetchPromises = textureEntries
     .filter((e): e is [string, TextureDef] => !isGeotoyProcTexture(e[1]))
     .map(([texName, texDef]) =>
-      texturePool.load(texDef, texName).then(
+      texturePool.load(texDef, texName, heightOnlyTextures.has(texName)).then(
         tex => {
           // Upload to GPU immediately so cost is spread across the loading window
           // rather than spiking on the first render frame after loadingComplete resolves.

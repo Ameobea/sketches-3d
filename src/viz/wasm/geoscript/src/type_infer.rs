@@ -1318,6 +1318,33 @@ mod tests {
   }
 
   #[test]
+  fn small_math_helpers_have_exact_types() {
+    for (src, expected) in [
+      ("r = distance(1, 2.5)", "float"),
+      ("r = v3(1) % v3(2)", "vec3"),
+      ("r = mod(v2(1), 2)", "vec2"),
+      ("r = float(1 > 2)", "float"),
+      ("r = v4(1) == v4(2)", "bool"),
+      ("r = v2(1) != v2(2)", "bool"),
+      ("r = gfract(-0.25)", "float"),
+      ("r = fract_floor(v3(1.5))", "vec3"),
+      ("r = gmod(v4(1), 2)", "vec4"),
+      ("r = mod_floor(-1, 3)", "float"),
+      ("r = step(0.5, v2(1))", "vec2"),
+      ("r = step(0.5, 1)", "float"),
+      ("r = smoothstep(0, v3(1), v3(0.5))", "vec3"),
+      ("r = mix(v2(0.5), v2(0), v2(1))", "vec2"),
+      (
+        "r = v4(1, v3(1)) + vec4(1, v2(1), 2) + v4(v2(1), 1, 2) + vec4(1, 2, v2(1))",
+        "vec4",
+      ),
+      ("r = voronoi(v2(1), 8.)", "vec4"),
+    ] {
+      assert_eq!(last_binding(src), expected, "{src}");
+    }
+  }
+
+  #[test]
   fn block_types_merge_break_exits() {
     let shown = |src| infer_first_rhs(src).display_str();
     // Break through a transparent branch merges with the fall-through type.

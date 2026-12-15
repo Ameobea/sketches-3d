@@ -857,7 +857,9 @@ pub(crate) fn texture_impl(
     crate::tex_vectorize::assert_bit_identical(&vec_val, &scalar_val)?;
     return Ok(vec_val);
   }
-  texture_generate_scalar(ctx, generator, w, h, wrap)
+  let out = texture_generate_scalar(ctx, generator, w, h, wrap)?;
+  crate::tex_vectorize::warn_slow_fallback(ctx, generator, w * h, "texels");
+  Ok(out)
 }
 
 fn texture_generate_scalar(
@@ -940,7 +942,9 @@ pub(crate) fn map_texture_impl(
     crate::tex_vectorize::assert_bit_identical(&vec_val, &scalar_val)?;
     return Ok(vec_val);
   }
-  map_texture_scalar(ctx, cb, tex)
+  let out = map_texture_scalar(ctx, cb, tex)?;
+  crate::tex_vectorize::warn_slow_fallback(ctx, cb, tex.width * tex.height, "texels");
+  Ok(out)
 }
 
 fn map_texture_scalar(
@@ -1057,7 +1061,9 @@ pub(crate) fn zip_textures(
     crate::tex_vectorize::assert_bit_identical(&vec_val, &scalar_val)?;
     return Ok(vec_val);
   }
-  zip_texture_scalar(ctx, cb, texs)
+  let out = zip_texture_scalar(ctx, cb, texs)?;
+  crate::tex_vectorize::warn_slow_fallback(ctx, cb, texs[0].width * texs[0].height, "texels");
+  Ok(out)
 }
 
 /// Also the differential oracle for the vectorized path, so it must stay a faithful
@@ -1282,6 +1288,75 @@ pub(crate) fn blur_tex(sigma: f32, tex: &TextureHandle) -> Result<TextureHandle,
   })
 }
 
+/// Wrap-aware `(t[x+1] - t[x-1], t[y+1] - t[y-1])` at texel `o`. Interior taps can't leave the
+/// texture, so they skip the wrap funnel's rem_euclid.
+#[inline(always)]
+fn central_diff(src: &[f32], w: usize, h: usize, wrap: TextureWrap, o: usize) -> (f32, f32) {
+  let (x, y) = (o % w, o / w);
+  if w >= 3 && h >= 3 && x > 0 && y > 0 && x < w - 1 && y < h - 1 {
+    (src[o + 1] - src[o - 1], src[o + w] - src[o - w])
+  } else {
+    let (xi, yi) = (x as i64, y as i64);
+    let at = |x: i64, y: i64| src[wrap.coord(y, h) * w + wrap.coord(x, w)];
+    (
+      at(xi + 1, yi) - at(xi - 1, yi),
+      at(xi, yi + 1) - at(xi, yi - 1),
+    )
+  }
+}
+
+pub(crate) fn channel_plane(
+  tex: &TextureHandle,
+  channel: i64,
+  name: &str,
+) -> Result<Rc<Plane>, ErrorStack> {
+  if !(0..tex.channels as i64).contains(&channel) {
+    return Err(ErrorStack::new(format!(
+      "`{name}`: channel {channel} out of range for a {}-channel texture",
+      tex.channels
+    )));
+  }
+  Ok(tex.as_planes().swap_remove(channel as usize))
+}
+
+pub(crate) fn texture_gradient_impl(
+  arg_refs: &[ArgRef],
+  args: &[Value],
+  kwargs: &FxHashMap<Sym, Value>,
+) -> Result<Value, ErrorStack> {
+  let tex = arg_refs[0].resolve(args, kwargs).as_texture().unwrap();
+  let channel = arg_refs[1].resolve(args, kwargs).as_int().unwrap();
+  let src = channel_plane(tex, channel, "texture_gradient")?;
+  let src: &[f32] = &src;
+  let (w, h, wrap) = (tex.width, tex.height, tex.wrap);
+  let (sx, sy) = (0.5 * w as f32, 0.5 * h as f32);
+  let mut planes = crate::tex_mem::try_planes(2, w * h)?;
+  let _sized = crate::par::sized((w * h) as f32 * 0.002);
+  crate::par::par_plane_chunks(&mut planes, TEXEL_GRAIN.div_ceil(w) * w, |lo, outs| {
+    let [gx, gy] = outs else { unreachable!() };
+    for ((y, gx), gy) in (lo / w..).zip(gx.chunks_mut(w)).zip(gy.chunks_mut(w)) {
+      let row = &src[y * w..][..w];
+      let up = &src[wrap.coord(y as i64 - 1, h) * w..][..w];
+      let dn = &src[wrap.coord(y as i64 + 1, h) * w..][..w];
+      for ((o, d), u) in gy.iter_mut().zip(dn).zip(up) {
+        *o = (d - u) * sy;
+      }
+      for (o, p) in gx[1..].iter_mut().zip(row.windows(3)) {
+        *o = (p[2] - p[0]) * sx;
+      }
+      for x in [0, w - 1] {
+        gx[x] = (row[wrap.coord(x as i64 + 1, w)] - row[wrap.coord(x as i64 - 1, w)]) * sx;
+      }
+    }
+  });
+  Ok(Value::Texture(Rc::new(TextureHandle {
+    channels: 2,
+    storage: TexStorage::from_plane_vecs(planes),
+    mips: Default::default(),
+    ..(**tex).clone()
+  })))
+}
+
 pub(crate) fn height_to_normal_impl(
   def_ix: usize,
   arg_refs: &[ArgRef],
@@ -1314,19 +1389,7 @@ pub(crate) fn height_to_normal_impl(
   let wrap = tex.wrap;
   let _sized = crate::par::sized((w * h) as f32 * 0.004);
   par_fill_planes(&mut planes, TEXEL_GRAIN, |o| {
-    let (x, y) = (o % w, o / w);
-    // Interior taps can't leave the texture, so they index the plane directly instead of
-    // paying the wrap funnel's rem_euclid on all four neighbors.
-    let (dx, dy) = if w >= 3 && h >= 3 && x > 0 && y > 0 && x < w - 1 && y < h - 1 {
-      (src[o + 1] - src[o - 1], src[o + w] - src[o - w])
-    } else {
-      let (xi, yi) = (x as i64, y as i64);
-      let at = |x: i64, y: i64| src[wrap.coord(y, h) * w + wrap.coord(x, w)];
-      (
-        at(xi + 1, yi) - at(xi - 1, yi),
-        at(xi, yi + 1) - at(xi, yi - 1),
-      )
-    };
+    let (dx, dy) = central_diff(src, w, h, wrap, o);
     let [nx, ny, nz] = encode_normal(dx * 0.5 * strength, dy * 0.5 * strength);
     Some([nx, ny, nz, 0.])
   });
@@ -1733,6 +1796,46 @@ texture(4, 4, |uv| 0.5) | height_to_normal | render_texture(name="flat_n")
     assert_eq!(flat_n.channels, 3);
     for px in flat_n.as_interleaved().chunks(3) {
       assert_eq!(px, &[0.5, 0.5, 1.0]);
+    }
+  }
+
+  #[test]
+  fn texture_gradient_units_and_iso_distance() {
+    let ctx = crate::parse_and_eval_program(
+      r#"
+t = texture(64, 32, |uv| sin(uv.x * 6.2831853) * cos(uv.y * 12.5663706))
+g = texture_gradient(t)
+g1 = v2(t * 0., t) | texture_gradient(channel=1)
+lin = texture(16, 16, |uv| 0.3 * uv.x + 0.4 * uv.y, wrap="clamp")
+iso = abs(lin - 0.35) / len(texture_gradient(lin))
+"#,
+    )
+    .unwrap();
+    let tex = |n: &str| {
+      ctx
+        .get_global(n)
+        .unwrap()
+        .as_texture()
+        .unwrap()
+        .as_interleaved()
+    };
+    let (g, tau) = (tex("g"), std::f32::consts::TAU);
+    assert_eq!(g, tex("g1"));
+    for (i, d) in g.chunks(2).enumerate() {
+      let (u, v) = (
+        (i % 64) as f32 / 64. + 0.5 / 64.,
+        (i / 64) as f32 / 32. + 0.5 / 32.,
+      );
+      let du = tau * (tau * u).cos() * (2. * tau * v).cos();
+      let dv = -2. * tau * (tau * u).sin() * (2. * tau * v).sin();
+      assert!((d[0] - du).abs() < 0.03 * tau && (d[1] - dv).abs() < 0.03 * 2. * tau);
+    }
+    let iso = tex("iso");
+    for y in 1..15 {
+      for x in 1..15 {
+        let (u, v) = ((x as f32 + 0.5) / 16., (y as f32 + 0.5) / 16.);
+        assert!((iso[y * 16 + x] - (0.3 * u + 0.4 * v - 0.35).abs() / 0.5).abs() < 1e-5);
+      }
     }
   }
 

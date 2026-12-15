@@ -112,7 +112,7 @@ export const ShaderShadersJsonSchema = z.object({
  *
  * - `srgb`: color data, sampled/decoded as sRGB.
  * - `stacks`: may reference a texture stack (`DataArrayTexture`); other slots reject stacks.
- * - `red`: single-channel heightmap — loaded as RedFormat with mipmaps off.
+ * - `red`: single-channel heightmap — loaded as RedFormat, trilinear whatever the quality tier.
  * - `noPicker`: not offered by the material editor's texture picker.
  */
 export const THREE_BUILTIN_ATTRS = new Set([
@@ -138,7 +138,12 @@ export const TEXTURE_SLOT_META = {
   emissiveMap: { srgb: true },
   transmissionMap: { noPicker: true },
   clearcoatNormalMap: {},
+  clearcoatMap: {},
+  clearcoatRoughnessMap: {},
+  sheenColorMap: { srgb: true },
+  sheenRoughnessMap: {},
   pomHeightMap: { stacks: true, red: true },
+  glintMap: {},
 } as const satisfies Record<string, { srgb?: true; stacks?: true; red?: true; noPicker?: true }>;
 
 export type TextureSlot = keyof typeof TEXTURE_SLOT_META;
@@ -153,7 +158,7 @@ export type PhysicalMaterialTextureField = {
 
 /** Props holding 0xRRGGBB sRGB color ints. Drives the level-def "#rrggbb" authoring layer
  *  (hex-string input + on-disk round-trip in `colorUtils`/the Raw schemas). */
-export const COLOR_PROPS = ['color', 'sheenColor', 'emissive'] as const;
+export const COLOR_PROPS = ['color', 'sheenColor', 'emissive', 'glintColor'] as const;
 
 /**
  * Every GLSL-string slot on `shaders`, in editor-sidebar order — the single source for the
@@ -228,8 +233,26 @@ export const ShaderPropsJsonSchema = z.object({
   emissiveMap: z.string().optional(),
   transmissionMap: z.string().optional(),
   clearcoatNormalMap: z.string().optional(),
+  /** Scales `clearcoat` by the texture's R channel. */
+  clearcoatMap: z.string().optional(),
+  /** Scales `clearcoatRoughness` by the texture's G channel. */
+  clearcoatRoughnessMap: z.string().optional(),
+  /** Scales `sheenColor` by the texture's RGB. */
+  sheenColorMap: z.string().optional(),
+  /** Scales `sheenRoughness` by the texture's G channel (three reads A; G keeps 1-channel textures usable). */
+  sheenRoughnessMap: z.string().optional(),
   /** Optional heightmap texture sampled during Parallax Occlusion Mapping. Requires `options.pom`. */
   pomHeightMap: z.string().optional(),
+  /** Glint density map (`.r` ∈ [0,1] scales `glintDensity`); requires `options.glints`. */
+  glintMap: z.string().optional(),
+  /** Glint params (see `src/viz/shaders/glints.ts`); used only with `options.glints`. */
+  glintDensity: z.number().optional(),
+  glintScale: z.number().optional(),
+  glintIntensity: z.number().optional(),
+  glintRoughness: z.number().optional(),
+  glintSpread: z.number().optional(),
+  glintColor: z.number().optional(),
+  glintBloom: z.number().optional(),
   // complex but JSON-safe
   ambientDistanceAmp: AmbientDistanceAmpParamsSchema.optional(),
   heightAlpha: z
@@ -271,6 +294,8 @@ export const ShaderOptionsJsonSchema = z.object({
   useNoise2: z.boolean().optional(),
   useOrenNayarDiffuse: z.boolean().optional(),
   materialClass: z.enum(materialClassNameValues).optional(),
+  /** Stochastic glints (`glint*` props); the variant follows graphics quality, compiled out at Low. */
+  glints: z.boolean().optional(),
   pom: z
     .object({
       depth: z.number(),

@@ -110,13 +110,33 @@ pub const DEFS: &[FnDef] = &[
         "Splats a 1-channel texture into a 4-channel texture (zero-copy)",
         args![arg("x", "texture"),]
       ),
+      sig(
+        "vec4",
+        "Creates a Vec4 from an x component and a Vec3",
+        args![arg("x", "num"), arg("yzw", "vec3"),]
+      ),
+      sig(
+        "vec4",
+        "Creates a Vec4 from a Vec2 and z, w components",
+        args![arg("xy", "vec2"), arg("z", "num"), arg("w", "num"),]
+      ),
+      sig(
+        "vec4",
+        "Creates a Vec4 from an x component, a Vec2 and a w component",
+        args![arg("x", "num"), arg("yz", "vec2"), arg("w", "num"),]
+      ),
+      sig(
+        "vec4",
+        "Creates a Vec4 from x, y components and a Vec2",
+        args![arg("x", "num"), arg("y", "num"), arg("zw", "vec2"),]
+      ),
     ]),
   def("float")
     .imp(imp!(float_impl(def_ix, arg_refs, args, kwargs)))
     .sigs(sigs![sig(
       "float",
-      "Converts a value to a float",
-      args![arg("value", "num | str"),]
+      "Converts a value to a float; a bool gives `1.` or `0.`",
+      args![arg("value", "num | bool | str"),]
     ),]),
   def("int")
     .imp(imp!(int_impl(def_ix, arg_refs, args, kwargs)))

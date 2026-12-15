@@ -619,7 +619,7 @@ pub(crate) struct FieldSrc<'a> {
 
 impl<'a> FieldSrc<'a> {
   fn new(
-    ctx: &EvalCtx,
+    ctx: &'a EvalCtx,
     builtin: &str,
     field: &'a Value,
     mesh: &MeshHandle,
@@ -886,7 +886,7 @@ impl<'a> FieldSrc<'a> {
 /// `thr` contour, leaving each face wholly on one side.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cut_by_field<'a>(
-  ctx: &EvalCtx,
+  ctx: &'a EvalCtx,
   builtin: &str,
   field: &'a Value,
   mesh: &MeshHandle,

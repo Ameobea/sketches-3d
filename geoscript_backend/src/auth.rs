@@ -24,6 +24,7 @@ pub struct User {
   pub username: String,
   #[serde(skip)]
   pub password_hash: String,
+  pub is_admin: bool,
 }
 
 #[derive(Debug, Deserialize)]

@@ -731,10 +731,70 @@
                   "clearcoatNormalMap": {
                     "type": "string"
                   },
+                  "clearcoatMap": {
+                    "description": "Scales `clearcoat` by the texture's R channel.",
+                    "markdownDescription": "Scales `clearcoat` by the texture's R channel.",
+                    "type": "string"
+                  },
+                  "clearcoatRoughnessMap": {
+                    "description": "Scales `clearcoatRoughness` by the texture's G channel.",
+                    "markdownDescription": "Scales `clearcoatRoughness` by the texture's G channel.",
+                    "type": "string"
+                  },
+                  "sheenColorMap": {
+                    "description": "Scales `sheenColor` by the texture's RGB.",
+                    "markdownDescription": "Scales `sheenColor` by the texture's RGB.",
+                    "type": "string"
+                  },
+                  "sheenRoughnessMap": {
+                    "description": "Scales `sheenRoughness` by the texture's G channel (three reads A; G keeps 1-channel textures usable).",
+                    "markdownDescription": "Scales `sheenRoughness` by the texture's G channel (three reads A; G keeps 1-channel textures usable).",
+                    "type": "string"
+                  },
                   "pomHeightMap": {
                     "description": "Optional heightmap texture sampled during Parallax Occlusion Mapping. Requires `options.pom`.",
                     "markdownDescription": "Optional heightmap texture sampled during Parallax Occlusion Mapping. Requires `options.pom`.",
                     "type": "string"
+                  },
+                  "glintMap": {
+                    "description": "Glint density map (`.r` ∈ [0,1] scales `glintDensity`); requires `options.glints`.",
+                    "markdownDescription": "Glint density map (`.r` ∈ [0,1] scales `glintDensity`); requires `options.glints`.",
+                    "type": "string"
+                  },
+                  "glintDensity": {
+                    "description": "Glint params (see `src/viz/shaders/glints.ts`); used only with `options.glints`.",
+                    "markdownDescription": "Glint params (see `src/viz/shaders/glints.ts`); used only with `options.glints`.",
+                    "type": "number"
+                  },
+                  "glintScale": {
+                    "type": "number"
+                  },
+                  "glintIntensity": {
+                    "type": "number"
+                  },
+                  "glintRoughness": {
+                    "type": "number"
+                  },
+                  "glintSpread": {
+                    "type": "number"
+                  },
+                  "glintColor": {
+                    "anyOf": [
+                      {
+                        "type": "integer",
+                        "minimum": -9007199254740991,
+                        "maximum": 9007199254740991
+                      },
+                      {
+                        "type": "string",
+                        "pattern": "^#[0-9a-fA-F]{6}$"
+                      }
+                    ],
+                    "description": "Accepts a color as either a plain integer (e.g. 0x303030 → 3158064) or a\nCSS-style 6-digit hex string (e.g. \"#303030\").  No transform here; callers\nthat need an integer must run `normalizeRawDefColors`.",
+                    "markdownDescription": "Accepts a color as either a plain integer (e.g. 0x303030 → 3158064) or a\nCSS-style 6-digit hex string (e.g. \"#303030\").  No transform here; callers\nthat need an integer must run `normalizeRawDefColors`."
+                  },
+                  "glintBloom": {
+                    "type": "number"
                   },
                   "ambientDistanceAmp": {
                     "type": "object",
@@ -906,6 +966,11 @@
                       "crystal",
                       "metalplate"
                     ]
+                  },
+                  "glints": {
+                    "description": "Stochastic glints (`glint*` props); the variant follows graphics quality, compiled out at Low.",
+                    "markdownDescription": "Stochastic glints (`glint*` props); the variant follows graphics quality, compiled out at Low.",
+                    "type": "boolean"
                   },
                   "pom": {
                     "type": "object",

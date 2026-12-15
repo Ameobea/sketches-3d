@@ -3,7 +3,7 @@ use crate::{
   compositions::{
     create_composition, create_composition_version, delete_composition, fork_composition,
     get_composition, get_composition_history, get_composition_latest, get_composition_version,
-    list_my_compositions, list_public_compositions, update_composition,
+    list_my_compositions, list_public_compositions, set_composition_featured, update_composition,
   },
   db::get_db_pool,
   server::instrument_handler,
@@ -34,6 +34,13 @@ pub fn compositions_routes() -> Router {
     .route(
       "/{id}",
       delete(instrument_handler("delete_composition", delete_composition)),
+    )
+    .route(
+      "/{id}/featured",
+      patch(instrument_handler(
+        "set_composition_featured",
+        set_composition_featured,
+      )),
     )
     .route(
       "/{id}/fork",

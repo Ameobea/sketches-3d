@@ -1,4 +1,10 @@
-#![feature(impl_trait_in_bindings, adt_const_params, likely_unlikely)]
+#![feature(
+  impl_trait_in_bindings,
+  adt_const_params,
+  likely_unlikely,
+  float_minimum_maximum,
+  portable_simd
+)]
 #![cfg_attr(not(target_arch = "wasm32"), feature(thread_local))]
 
 #[cfg(target_arch = "wasm32")]
@@ -67,6 +73,7 @@ pub mod autodiff;
 pub mod builtins;
 pub mod call_binding;
 pub mod call_infer;
+pub(crate) mod cell_noise;
 pub mod color;
 mod contour;
 pub mod desugar;
@@ -1819,6 +1826,35 @@ const RUNTIME_MEMO_MAX_PER_RUN: u32 = 64;
 
 const WARNING_TAG: &str = "warning@";
 
+pub(crate) fn warning_print(module: &str, (line, col): (u32, u32), msg: &str) -> String {
+  format!("{WARNING_TAG}{module}:{line}:{col}: {msg}")
+}
+
+/// The run's warnings in `prints`, deduplicated, with each closure's slow-path warnings merged
+/// into one that totals their lane counts.
+pub fn run_warnings(prints: &[String]) -> Vec<(String, u32, u32, String)> {
+  fn parts(m: &str) -> (&str, usize, &str) {
+    tex_vectorize::slow_lanes(m).unwrap_or((m, 0, ""))
+  }
+  let mut out: Vec<(String, u32, u32, String)> = Vec::new();
+  for (module, line, col, msg) in prints.iter().filter_map(|p| parse_warning(p)) {
+    let (head, n, tail) = parts(msg);
+    let prev = out.iter_mut().find(|(m, l, c, prev)| {
+      let (h, _, t) = parts(prev);
+      (m.as_str(), *l, *c, h, t) == (module, line, col, head, tail)
+    });
+    match prev {
+      Some(prev) if !tail.is_empty() => {
+        let total = parts(&prev.3).1 + n;
+        prev.3 = tex_vectorize::slow_message(head, total, tail);
+      }
+      Some(_) => {}
+      None => out.push((module.to_owned(), line, col, msg.to_owned())),
+    }
+  }
+  out
+}
+
 /// `(module, line, col, message)` of a print made by `EvalCtx::push_warning`.
 pub fn parse_warning(print: &str) -> Option<(&str, u32, u32, &str)> {
   let (head, msg) = print.strip_prefix(WARNING_TAG)?.split_once(": ")?;
@@ -1831,6 +1867,8 @@ pub(crate) struct ConstEvalCacheHit {
   pub value: Value,
   pub rng_end_state: Option<Pcg32>,
   pub prints: Vec<String>,
+  /// `(print index, node index)` of each warning located at a node of the folded call.
+  pub sites: Vec<(u32, u32)>,
   pub async_deps: u32,
 }
 
@@ -1848,6 +1886,7 @@ pub struct ConstEvalCacheEntry {
   _pins: Vec<Value>,
   /// Diagnostics the computation printed, re-emitted on a hit.
   prints: Vec<String>,
+  sites: Vec<(u32, u32)>,
   /// Async deps the computation used, re-reported on a hit.
   async_deps: u32,
 }
@@ -1990,6 +2029,7 @@ impl ConstEvalCache {
       value: entry.value.clone(),
       rng_end_state: entry.rng_end_state.clone(),
       prints: entry.prints.clone(),
+      sites: entry.sites.clone(),
       async_deps: entry.async_deps,
     })
   }
@@ -2000,7 +2040,7 @@ impl ConstEvalCache {
     value: Value,
     rng_end_state: Option<Pcg32>,
     pins: Vec<Value>,
-    prints: Vec<String>,
+    (prints, sites): (Vec<String>, Vec<(u32, u32)>),
     async_deps: u32,
     cost_ms: f32,
   ) {
@@ -2028,6 +2068,7 @@ impl ConstEvalCache {
       retained_ids,
       _pins: pins,
       prints,
+      sites,
       async_deps,
     };
     for addr in Self::pin_addrs(&entry) {
@@ -3208,6 +3249,21 @@ pub struct SourceMap {
   /// `add()`. INVARIANT: replacements contain no newlines, so each edit only shifts
   /// columns within a single line.
   pub edits: Vec<Edit>,
+  /// Whose source the next parse reads; saved/set/restored around module parses like
+  /// `prelude_line_count`.
+  pub owner: LocOwner,
+  /// `(first loc index, owner)` per parse, ascending.
+  owners: Vec<(u32, LocOwner)>,
+}
+
+#[derive(Clone, Default)]
+pub enum LocOwner {
+  /// The entry program, under whatever module name the host runs it.
+  #[default]
+  Entry,
+  Module(Rc<str>),
+  /// Prelude / `_globals` sources, which no editor shows.
+  Ambient,
 }
 
 impl SourceMap {
@@ -3215,7 +3271,7 @@ impl SourceMap {
     let mut map = SourceMap {
       locations: Vec::new(),
       prelude_line_count,
-      edits: Vec::new(),
+      ..Default::default()
     };
     // Reserve index 0 as "unknown location" sentinel
     map.locations.push((0, 0, 0));
@@ -3241,6 +3297,16 @@ impl SourceMap {
     }
     self.locations.push((line, col, 0));
     SourceLoc(self.locations.len() as u32 - 1)
+  }
+
+  fn begin_parse(&mut self) {
+    let owner = self.owner.clone();
+    self.owners.push((self.locations.len() as u32, owner));
+  }
+
+  pub(crate) fn owner(&self, loc: SourceLoc) -> Option<&LocOwner> {
+    let i = self.owners.partition_point(|(start, _)| *start <= loc.0);
+    Some(&self.owners.get(i.checked_sub(1)?)?.1)
   }
 
   /// Get the (line, col) for a SourceLoc. Returns (0, 0) for unknown locations.
@@ -5258,7 +5324,7 @@ impl EvalCtx {
         value.clone(),
         None,
         vec![input.clone()],
-        Vec::new(),
+        (Vec::new(), Vec::new()),
         async_deps_since(deps_clock),
         self.cache_cost_since(start),
       );
@@ -5306,11 +5372,36 @@ impl EvalCtx {
     self.thresholds.get().0
   }
 
-  /// A diagnostic the host pins to `loc` (line, col) of the module being evaluated.  It rides
-  /// the print channel, so every cache that replays prints replays it.
-  pub fn push_warning(&self, loc: (u32, u32), msg: &str) {
-    let module = self.current_module.borrow().clone().unwrap_or_default();
-    self.push_print(format!("{WARNING_TAG}{module}:{}:{}: {msg}", loc.0, loc.1));
+  /// The module whose source holds `loc`; `None` for sources no editor shows.
+  pub(crate) fn loc_module(&self, loc: SourceLoc) -> Option<Option<String>> {
+    match self.source_map.borrow().owner(loc) {
+      Some(LocOwner::Module(m)) => Some(Some(m.to_string())),
+      Some(LocOwner::Ambient) => None,
+      _ => Some(self.current_module.borrow().clone()),
+    }
+  }
+
+  /// A diagnostic the host pins to `loc` in the module whose source holds it; dropped where no
+  /// editor shows it.  It rides the print channel, so every cache that replays prints replays it.
+  pub fn push_warning(&self, loc: SourceLoc, msg: &str) {
+    let at = self.resolve_loc(loc);
+    if let Some(module) = self.loc_module(loc).filter(|_| at != (0, 0)) {
+      self.push_print(warning_print(&module.unwrap_or_default(), at, msg));
+    }
+  }
+
+  /// Re-homes a peer's module-less warning onto the module that opened its `par_map` region.
+  pub fn adopt_warning(&self, print: String) -> String {
+    match print
+      .strip_prefix(WARNING_TAG)
+      .and_then(|r| r.strip_prefix(':'))
+    {
+      Some(rest) => format!(
+        "{WARNING_TAG}{}:{rest}",
+        self.current_module.borrow().as_deref().unwrap_or_default()
+      ),
+      None => print,
+    }
   }
 
   pub fn push_print(&self, msg: String) {
@@ -5538,6 +5629,19 @@ impl EvalCtx {
     }
   }
 
+  /// Module sources carry no prelude, so their locations take no prelude offset.
+  fn parse_module_src(&self, source: &str, owner: LocOwner) -> Result<Program, ErrorStack> {
+    let prev = {
+      let mut map = self.source_map.borrow_mut();
+      let owner = std::mem::replace(&mut map.owner, owner);
+      (std::mem::take(&mut map.prelude_line_count), owner)
+    };
+    let res = parse_program_src(self, source);
+    let mut map = self.source_map.borrow_mut();
+    (map.prelude_line_count, map.owner) = prev;
+    res
+  }
+
   /// Evaluate `source` as a module body and return the resulting scope. The base scope
   /// is taken from `fresh_module_scope()` (so this composes: callers can stack evaluations
   /// by installing the previous result as the ambient scope before the next call). Exports
@@ -5546,14 +5650,7 @@ impl EvalCtx {
   pub fn evaluate_module_to_scope(&self, source: &str) -> Result<Scope, ErrorStack> {
     let scope = self.fresh_module_scope();
 
-    // Module sources do not include the prelude, so locations parsed here should not
-    // be offset by the root program's prelude line count.
-    let prev_offset = self.source_map.borrow().prelude_line_count;
-    self.source_map.borrow_mut().prelude_line_count = 0;
-    let parse_res = parse_program_src(self, source);
-    self.source_map.borrow_mut().prelude_line_count = prev_offset;
-
-    let mut ast = parse_res?;
+    let mut ast = self.parse_module_src(source, LocOwner::Ambient)?;
     optimizer::optimize_module_ast(self, &mut ast, None)?;
 
     eval_program_into_scope(self, &ast, &scope)?;
@@ -5917,11 +6014,7 @@ impl EvalCtx {
     let controls_before = self.rendered_controls.len();
     let async_deps_clock = async_dep_clock();
 
-    // Module sources do not include the prelude; suppress any inherited offset around the parse.
-    let prev_offset = self.source_map.borrow().prelude_line_count;
-    self.source_map.borrow_mut().prelude_line_count = 0;
-    let parse_res = parse_program_src(self, source);
-    self.source_map.borrow_mut().prelude_line_count = prev_offset;
+    let parse_res = self.parse_module_src(source, LocOwner::Module(module_name.into()));
 
     let mut ast =
       parse_res.map_err(|err| err.wrap(&format!("Error parsing module \"{as_written}\"")))?;
@@ -6119,7 +6212,10 @@ pub fn parse_program_src<'a>(ctx: &EvalCtx, src: &'a str) -> Result<Program, Err
   let preprocessed = preprocess::preprocess(src).map_err(|err| {
     ErrorStack::new(format!("Preprocessor error: {}", err.message)).with_loc(err.line, err.col)
   })?;
-  ctx.source_map.borrow_mut().edits = preprocessed.edits.clone();
+  let mut map = ctx.source_map.borrow_mut();
+  map.edits = preprocessed.edits.clone();
+  map.begin_parse();
+  drop(map);
 
   let pairs = GSParser::parse(Rule::program, &preprocessed.rewritten).map_err(|err| {
     let (line, col) = match err.line_col {
@@ -6710,6 +6806,7 @@ const PARSER_PARITY_CASES: &[(&str, ParseOutcome)] = &[
   // `from` is contextual: a valid identifier/kwarg name except inside an import.
   ("align(from=1, to=2)", ParseOutcome::Ok(1)),
   ("from = 5", ParseOutcome::Ok(1)),
+  ("voronoi(p, return=\"cell\")", ParseOutcome::Ok(1)),
   // `@` global-resolve sigil
   ("@sin(1.0)", ParseOutcome::Ok(1)),
   ("a = @pi", ParseOutcome::Ok(1)),

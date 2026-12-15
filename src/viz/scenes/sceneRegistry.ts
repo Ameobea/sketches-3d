@@ -402,6 +402,15 @@ export const SCENE_REGISTRY: Record<string, SceneRegistryEntry> = {
     useSceneDef: true,
     audio: false,
   },
+  glints: {
+    modulePath: 'src/viz/scenes/glints/glints',
+    sceneName: null,
+    gltfName: null,
+    metadata: { title: 'glints' },
+    legacyLights: false,
+    audio: false,
+    physics: false,
+  },
   csm_test: {
     modulePath: 'src/viz/scenes/csm_test',
     sceneName: null,

@@ -12,6 +12,7 @@
   import ColorPicker from './ColorPicker.svelte';
   import DerivedMapConfigurator from './DerivedMapConfigurator.svelte';
   import type { MaterialEditorHost, MaterialFormTab, PhysicalMaterialTextureField } from './host';
+  import { GLINT_DEFAULTS } from 'src/viz/shaders/glints';
 
   let {
     material = $bindable(),
@@ -61,10 +62,11 @@
     {
       id: 'layers',
       label: 'coat + sheen',
-      on: m => !!(m.props?.clearcoat || m.props?.sheen || m.props?.iridescence),
+      on: m => !!(m.props?.clearcoat || m.props?.sheen),
     },
     { id: 'pom', label: 'pom', on: m => !!m.options?.pom },
     { id: 'level', label: 'level' },
+    { id: 'effects', label: 'effects', on: m => !!(m.props?.iridescence || m.options?.glints) },
   ];
   const tabs = $derived(TABS.filter(t => t.id !== 'level' || host.showLevelProps));
   const activeTab = $derived(tabs.some(t => t.id === tab) ? tab : 'surface');
@@ -84,6 +86,8 @@
     host.rerun();
   };
 
+  const G = GLINT_DEFAULTS;
+
   type RampKey = 'roughnessReverseColorRamp' | 'metalnessReverseColorRamp';
   let configuringRamp = $state<RampKey | null>(null);
 </script>
@@ -92,9 +96,10 @@
   label: string,
   field: PhysicalMaterialTextureField,
   handle: string | undefined,
-  set: (h: string | undefined) => void
+  set: (h: string | undefined) => void,
+  help?: string
 )}
-  <FormField {label}>
+  <FormField {label} {help}>
     {@render textureSlot({ field, handle, set })}
   </FormField>
 {/snippet}
@@ -110,6 +115,22 @@
   <FormField {label} {help}>
     <input type="range" min="0" {max} {step} {value} oninput={e => set(e.currentTarget.valueAsNumber)} />
     <span class="value">{value.toFixed(step < 0.1 ? 2 : 1)}</span>
+  </FormField>
+{/snippet}
+
+{#snippet range(
+  label: string,
+  value: number,
+  set: (v: number) => void,
+  min: number,
+  max: number,
+  step: number,
+  digits: number,
+  help?: string
+)}
+  <FormField {label} {help}>
+    <input type="range" {min} {max} {step} {value} oninput={e => set(e.currentTarget.valueAsNumber)} />
+    <span class="value">{value.toFixed(digits)}</span>
   </FormField>
 {/snippet}
 
@@ -448,6 +469,13 @@
               cs.props.clearcoatRoughness ?? 0,
               v => (cs.props.clearcoatRoughness = v)
             )}
+            {@render texField('map', 'clearcoatMap', cs.props.clearcoatMap, h => (cs.props.clearcoatMap = h))}
+            {@render texField(
+              'roughness map',
+              'clearcoatRoughnessMap',
+              cs.props.clearcoatRoughnessMap,
+              h => (cs.props.clearcoatRoughnessMap = h)
+            )}
             {@render texField(
               'normal map',
               'clearcoatNormalMap',
@@ -472,12 +500,19 @@
                 onchange={n => (cs.props.sheenColor = n)}
               />
             </FormField>
+            {@render texField(
+              'color map',
+              'sheenColorMap',
+              cs.props.sheenColorMap,
+              h => (cs.props.sheenColorMap = h)
+            )}
             {@render slider('roughness', cs.props.sheenRoughness ?? 0, v => (cs.props.sheenRoughness = v))}
-          </section>
-
-          <section>
-            <h4>iridescence</h4>
-            {@render slider('iridescence', cs.props.iridescence ?? 0, v => (cs.props.iridescence = v))}
+            {@render texField(
+              'roughness map',
+              'sheenRoughnessMap',
+              cs.props.sheenRoughnessMap,
+              h => (cs.props.sheenRoughnessMap = h)
+            )}
           </section>
         </div>
       {:else if activeTab === 'pom'}
@@ -498,7 +533,8 @@
                 'height map',
                 'pomHeightMap',
                 cs.props.pomHeightMap,
-                h => (cs.props.pomHeightMap = h)
+                h => (cs.props.pomHeightMap = h),
+                'White = high. Sampled bilinear with mips at a screen-footprint LOD on every quality tier; a non-mipmapped min filter pins it to full resolution.'
               )}
               <FormField label="steps" help="Linear search step count. Default 24.">
                 <input type="number" step="1" min="1" placeholder="24" bind:value={cs.options.pom.steps} />
@@ -557,11 +593,14 @@
               </FormField>
               <FormField
                 label="LOD fade start"
-                help="World-units distance at which POM starts fading to the flat base surface. Derived from depth if unset."
+                help="World-units distance at which POM starts fading to the flat base surface. Default 50."
               >
                 <input type="number" step="1" bind:value={cs.options.pom.lodFadeStart} />
               </FormField>
-              <FormField label="LOD fade range" help="World-units range over which the LOD fade completes.">
+              <FormField
+                label="LOD fade range"
+                help="World-units range over which the LOD fade completes. Default 50."
+              >
                 <input type="number" step="1" bind:value={cs.options.pom.lodFadeRange} />
               </FormField>
               <FormField
@@ -583,6 +622,96 @@
             </section>
           </div>
         {/if}
+      {:else if activeTab === 'effects'}
+        <div class="col">
+          <section>
+            <h4>iridescence</h4>
+            {@render slider('iridescence', cs.props.iridescence ?? 0, v => (cs.props.iridescence = v))}
+          </section>
+        </div>
+        <div class="col">
+          <section>
+            <h4>glints</h4>
+            {@render check(
+              'enabled',
+              !!cs.options.glints,
+              v => (cs.options.glints = v || undefined),
+              'View- and light-dependent sparkle from tiny mirror flecks (mica, pyrite, gold). Follows the graphics quality: off at low, a cheaper shimmery variant at medium, the filtered stable variant at high. Analytic lights only (no sparkle from environment lighting alone).'
+            )}
+            {#if cs.options.glints}
+              <FormField
+                label="density"
+                help="Flecks per square world unit, on a log scale. Scaled per pixel by the glint map."
+              >
+                <input
+                  type="range"
+                  min="0"
+                  max="5"
+                  step="0.01"
+                  value={Math.log10(cs.props.glintDensity ?? G.glintDensity)}
+                  oninput={e => (cs.props.glintDensity = Math.round(10 ** e.currentTarget.valueAsNumber))}
+                />
+                <span class="value">{(cs.props.glintDensity ?? G.glintDensity).toFixed(0)}</span>
+              </FormField>
+              {@render range(
+                'fleck size',
+                cs.props.glintScale ?? G.glintScale,
+                v => (cs.props.glintScale = v),
+                0.0005,
+                0.05,
+                0.0005,
+                4,
+                'Fleck edge length in world units (object units under object-space triplanar).'
+              )}
+              {@render range(
+                'intensity',
+                cs.props.glintIntensity ?? G.glintIntensity,
+                v => (cs.props.glintIntensity = v),
+                0,
+                4,
+                0.01,
+                2
+              )}
+              {@render range(
+                'fleck roughness',
+                cs.props.glintRoughness ?? G.glintRoughness,
+                v => (cs.props.glintRoughness = v),
+                0.005,
+                0.3,
+                0.001,
+                3,
+                'How tight each sparkle is: lower = sharper, brighter, rarer.'
+              )}
+              {@render range(
+                'spread',
+                cs.props.glintSpread ?? G.glintSpread,
+                v => (cs.props.glintSpread = v),
+                0.02,
+                1,
+                0.01,
+                2,
+                'How far fleck orientations tilt from the surface. Low = sparkle only near the highlight; high = everywhere.'
+              )}
+              <FormField label="color">
+                <ColorPicker
+                  value={cs.props.glintColor ?? G.glintColor}
+                  onchange={n => (cs.props.glintColor = n)}
+                />
+              </FormField>
+              {@render range(
+                'bloom',
+                cs.props.glintBloom ?? G.glintBloom,
+                v => (cs.props.glintBloom = v),
+                0,
+                3,
+                0.01,
+                2,
+                'Glint light also sent to the bloom pass. Needs "bypass tone mapping" (emissive tab) and a pipeline with emissive bloom.'
+              )}
+              {@render texField('glint map', 'glintMap', cs.props.glintMap, h => (cs.props.glintMap = h))}
+            {/if}
+          </section>
+        </div>
       {:else if activeTab === 'level'}
         <div class="col">
           <section>

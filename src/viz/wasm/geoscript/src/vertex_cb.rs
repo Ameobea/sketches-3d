@@ -16,8 +16,10 @@ use nalgebra::{Vector2, Vector4};
 use smallvec::SmallVec;
 
 use crate::{
-  ast::DestructurePattern, mesh_ops::refine::Site, tex_vectorize::param_slot_referenced, Callable,
-  ErrorStack, EvalCtx, Plane, Value, EMPTY_KWARGS,
+  ast::DestructurePattern,
+  mesh_ops::refine::Site,
+  tex_vectorize::{param_slot_referenced, ScalarTally},
+  Callable, ErrorStack, EvalCtx, Plane, Value, EMPTY_KWARGS,
 };
 
 /// The value a vectorized result's lanes stand for, given its plane count and int-ness.
@@ -58,12 +60,13 @@ pub(crate) struct VertexCb<'a> {
   /// `None` for non-closure callables, which get the plain positional invoke and no bag.
   plan: Option<Plan>,
   n_fixed: usize,
+  scalar: ScalarTally<'a>,
 }
 
 impl<'a> VertexCb<'a> {
   /// `fixed` names the builtin's positional params in order; they double as bag keys.
   pub fn new(
-    ctx: &EvalCtx,
+    ctx: &'a EvalCtx,
     builtin: &str,
     callable: &'a Rc<Callable>,
     fixed: &[&str],
@@ -74,6 +77,7 @@ impl<'a> VertexCb<'a> {
         callable,
         plan: None,
         n_fixed: fixed.len(),
+        scalar: ScalarTally::new(ctx, None),
       });
     };
     let params = &closure.params;
@@ -140,6 +144,7 @@ impl<'a> VertexCb<'a> {
       callable,
       plan: Some(plan),
       n_fixed: fixed.len(),
+      scalar: ScalarTally::new(ctx, Some(callable)),
     })
   }
 
@@ -188,7 +193,9 @@ impl<'a> VertexCb<'a> {
         _ => unreachable!("bag reads vertex data"),
       })
       .collect();
-    ctx.invoke_closure_prefilled(self.callable, closure, &fixed[..plan.n_fixed], prefilled)
+    let res =
+      ctx.invoke_closure_prefilled(self.callable, closure, &fixed[..plan.n_fixed], prefilled);
+    self.scalar.tick(res)
   }
 
   /// The callback at `n` arbitrary surface points as one vectorized pass (a plane per output
@@ -290,7 +297,9 @@ impl<'a> VertexCb<'a> {
       };
       prefilled.push((*slot, v));
     }
-    ctx.invoke_closure_prefilled(self.callable, closure, &fixed[..plan.n_fixed], prefilled)
+    let res =
+      ctx.invoke_closure_prefilled(self.callable, closure, &fixed[..plan.n_fixed], prefilled);
+    self.scalar.tick(res)
   }
 
   /// The callback's value at every vertex in `keys`, in order, each passed through `lanes`;

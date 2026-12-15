@@ -54,10 +54,12 @@ const FILTERS: Record<string, THREE.TextureFilter> = {
   linear_mipmap_linear: THREE.LinearMipmapLinearFilter,
 };
 
-/** Unset filters fall back to the app-wide `loadTexture` defaults. */
-export const defaultMinFilter = (): string =>
-  getDefaultMagFilter() === 'linear' ? 'linear_mipmap_linear' : 'nearest_mipmap_linear';
-export const defaultMagFilter = (): string => getDefaultMagFilter();
+/** Unset filters fall back to the app-wide `loadTexture` defaults, except `height` outputs, which
+ *  are bilinear + trilinear at every tier: POM reads them at fractional LODs. */
+export const defaultMagFilter = (usage?: string | null): string =>
+  usage === 'height' ? 'linear' : getDefaultMagFilter();
+export const defaultMinFilter = (usage?: string | null): string =>
+  defaultMagFilter(usage) === 'linear' ? 'linear_mipmap_linear' : 'nearest_mipmap_linear';
 export const DEFAULT_FORMAT = 'rgba8';
 
 /** Format options valid for a given synthesis channel count, default first. `rgba8`
@@ -192,7 +194,7 @@ const applyGeneratedTexture = (tex: THREE.DataTexture | THREE.DataArrayTexture, 
   const isStack = t.layers > 1;
   const format = t.format ?? DEFAULT_FORMAT;
   const isFloat = format.endsWith('32f');
-  let minName = t.minFilter ?? defaultMinFilter();
+  let minName = t.minFilter ?? defaultMinFilter(t.usage);
   if (isFloat) minName = clampMinFilterForFloat(minName);
   const genMips = !isFloat && minName.includes('mipmap');
   const { data, glFormat, type } = encodePixels(t, format);
@@ -220,9 +222,9 @@ const applyGeneratedTexture = (tex: THREE.DataTexture | THREE.DataArrayTexture, 
   tex.generateMipmaps = genMips;
   // Tightly-packed u8 rows aren't 4-byte multiples in general.
   tex.unpackAlignment = format === 'r8' || format === 'rg8' ? 1 : 4;
-  tex.minFilter = FILTERS[minName] ?? FILTERS[defaultMinFilter()];
-  tex.magFilter = (FILTERS[t.magFilter ?? defaultMagFilter()] ??
-    FILTERS[defaultMagFilter()]) as THREE.MagnificationTextureFilter;
+  tex.minFilter = FILTERS[minName] ?? FILTERS[defaultMinFilter(t.usage)];
+  tex.magFilter = (FILTERS[t.magFilter ?? defaultMagFilter(t.usage)] ??
+    FILTERS[defaultMagFilter(t.usage)]) as THREE.MagnificationTextureFilter;
   tex.wrapS = tex.wrapT = WRAP[t.wrap];
   tex.anisotropy = getDefaultAnisotropy();
   tex.needsUpdate = true;

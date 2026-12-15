@@ -1,5 +1,6 @@
 build-all:
   #!/bin/bash
+  set -e
 
   mkdir -p build
   cd build
@@ -12,6 +13,7 @@ build-all:
 
 build:
   #!/bin/bash
+  set -e
 
   mkdir -p build
   cd build

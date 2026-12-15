@@ -560,19 +560,15 @@ struct WarningJson {
 #[wasm_bindgen]
 pub fn geoscript_repl_get_warnings(ctx: *const GeoscriptReplCtx) -> String {
   let ctx = unsafe { &*ctx };
-  let prints = ctx.geo_ctx.prints.borrow();
-  let mut entries: Vec<WarningJson> = (prints.iter())
-    .filter_map(|p| geoscript::parse_warning(p))
+  let entries: Vec<WarningJson> = geoscript::run_warnings(&ctx.geo_ctx.prints.borrow())
+    .into_iter()
     .map(|(module, line, col, message)| WarningJson {
-      module: module.to_owned(),
+      module,
       line,
       col,
-      message: message.to_owned(),
+      message,
     })
     .collect();
-  entries.dedup_by(|a, b| {
-    (&a.module, a.line, a.col, &a.message) == (&b.module, b.line, b.col, &b.message)
-  });
   SerJson::serialize_json(&entries)
 }
 

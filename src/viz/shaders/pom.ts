@@ -28,8 +28,8 @@ export type PomTexturing = 'triplanar' | 'generated' | 'baseline' | 'tangent';
 // Emits `getPomHeight()` + `samplePomHeightMap()`. The marcher sums both, so a
 // no-op (returning 0) is emitted for whichever source the material omits.
 //
-// `textureLod(.,0)` rather than `texture2D`: the marcher calls this in
-// non-uniform control flow (loop + conditional return) where implicit
+// `textureLod` with a per-fragment LOD (`buildPomHeightLod`) rather than `texture2D`: the
+// marcher calls this in non-uniform control flow (loop + conditional return) where implicit
 // derivatives are undefined and the GPU picks a runaway mip. Triplanar is
 // inlined for the same reason — the shared `triplanarTexture()` uses
 // `texture2D`. `1. - x` matches white-is-high heightmap convention.
@@ -44,10 +44,10 @@ export const buildPomHeightSources = (opts: {
     ? ''
     : 'float getPomHeight(vec3 _p, vec3 _N, float _t) { return 0.; }';
   // `_stackT` is fixed per fragment, so a stack tap reads the same slice pair for the whole march.
-  const tap = (uv: string) =>
+  const tap = (uv: string, lod = '_pomHLod') =>
     stackHeightMap
       ? `sampleStackLod0(pomHeightMap, ${uv}, _stackT).r`
-      : `textureLod(pomHeightMap, ${uv}, 0.0).r`;
+      : `textureLod(pomHeightMap, ${uv}, ${lod}).r`;
   const sampleFn = (() => {
     if (!hasHeightMap) {
       return 'float samplePomHeightMap(vec3 _p, vec3 _N) { return 0.; }';
@@ -61,9 +61,9 @@ float samplePomHeightMap(vec3 p, vec3 _N) {
   vec3 sp = vTriplanarPos + (p - vWorldPos);
   vec2 _phUvScale = vec2(uvTransform[0][0], uvTransform[1][1]);
   float h = 0.;
-  if (_pomTriW.x > 0.01) h += ${tap('sp.yz * _phUvScale')} * _pomTriW.x;
-  if (_pomTriW.y > 0.01) h += ${tap('sp.zx * _phUvScale')} * _pomTriW.y;
-  if (_pomTriW.z > 0.01) h += ${tap('sp.xy * _phUvScale')} * _pomTriW.z;
+  if (_pomTriW.x > 0.01) h += ${tap('sp.yz * _phUvScale', '_pomHLod.x')} * _pomTriW.x;
+  if (_pomTriW.y > 0.01) h += ${tap('sp.zx * _phUvScale', '_pomHLod.y')} * _pomTriW.y;
+  if (_pomTriW.z > 0.01) h += ${tap('sp.xy * _phUvScale', '_pomHLod.z')} * _pomTriW.z;
   return 1. - h;
 }`;
     }
@@ -79,7 +79,43 @@ float samplePomHeightMap(vec3 p, vec3 N) {
   return 1. - ${tap('uv')};
 }`;
   })();
-  return `${proceduralDefault}\n${sampleFn}`;
+  if (!hasHeightMap || stackHeightMap) return `${proceduralDefault}\n${sampleFn}`;
+  return /* glsl */ `${proceduralDefault}
+${pomTexturing === 'triplanar' ? 'vec3' : 'float'} _pomHLod;
+float _pomLod(vec2 dx, vec2 dy, vec2 ts) {
+  dx *= ts; dy *= ts;
+  return max(0.5 * log2(max(dot(dx, dx), dot(dy, dy))) - 0.5, 0.);
+}
+${sampleFn}`;
+};
+
+// Screen-footprint mip for every heightmap tap, from the base surface's UV derivatives (taken here,
+// in uniform control flow). Isotropic (major axis), as one tap can't do AF: minor-axis LODs moiré on
+// stretched mesh UVs. -0.5 bias keeps ledges from softening early.
+const buildPomHeightLod = (pomTexturing: PomTexturing): string => {
+  switch (pomTexturing) {
+    case 'triplanar':
+      return /* glsl */ `{
+    vec3 _phDx = dFdx(vTriplanarPos), _phDy = dFdy(vTriplanarPos);
+    vec2 _phTs = vec2(uvTransform[0][0], uvTransform[1][1]) * vec2(textureSize(pomHeightMap, 0));
+    _pomHLod = vec3(_pomLod(_phDx.yz, _phDy.yz, _phTs), _pomLod(_phDx.zx, _phDy.zx, _phTs), _pomLod(_phDx.xy, _phDy.xy, _phTs));
+  }`;
+    case 'tangent':
+      return '_pomHLod = _pomLod(dFdx(vUv), dFdy(vUv), vec2(textureSize(pomHeightMap, 0)));';
+    default:
+      // Project the continuous world-space derivatives on this pixel's axis: differentiating
+      // \`generateUV\` itself would spike where neighbouring pixels pick different axes.
+      return /* glsl */ `{
+    vec3 _phDx = dFdx(vWorldPos), _phDy = dFdy(vWorldPos), _phW = generateTriplanarWeights(vWorldNormal);
+    bool _phX = _phW.x >= _phW.y && _phW.x >= _phW.z, _phY = !_phX && _phW.y >= _phW.z;
+    mat2 _phM = mat2(uvTransform);
+    _pomHLod = _pomLod(
+      _phM * (_phX ? _phDx.yz : _phY ? _phDx.xz : _phDx.xy),
+      _phM * (_phX ? _phDy.yz : _phY ? _phDy.xz : _phDy.xy),
+      vec2(textureSize(pomHeightMap, 0))
+    );
+  }`;
+  }
 };
 
 export type PomRefinement = 'secant' | 'binary';
@@ -967,6 +1003,7 @@ export const buildPomMainBlock = (
   normalEps: number | undefined,
   pomSelfShadow: { strength: number } | null,
   hasHeightMap: boolean,
+  mipHeightMap: boolean,
   // `hitType` tier: a statement evaluating the shared at-hit cell field into `_pomHitData`. Runs
   // once on the final `_pomHit` (the else covers the LOD-faded path where the march is skipped).
   hitFramePrep: string | null
@@ -994,7 +1031,7 @@ export const buildPomMainBlock = (
   // Raymarch the slab; expose displaced world hit + analytic floor normal.
   vec3 _pomHit = vWorldPos;
   vec3 _pomNormalW = normalize(vWorldNormal);
-  ${pomTexturing === 'triplanar' && hasHeightMap ? '_pomTriW = generateTriplanarWeights(_pomNormalW);' : ''}
+  ${pomTexturing === 'triplanar' && hasHeightMap ? '_pomTriW = generateTriplanarWeights(_pomNormalW);' : ''}${mipHeightMap ? `\n  ${buildPomHeightLod(pomTexturing)}` : ''}
   ${pomSelfShadow ? 'float _pomShadowVis = 1.0;' : ''}
   {
     vec3 _pomRd = normalize(vWorldPos - cameraPosition);

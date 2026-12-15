@@ -1,5 +1,6 @@
 import type * as THREE from 'three';
 
+import type { GlintProps, GlintVariant } from './glints';
 import type { ReverseColorRampParams } from './reverseColorRamp';
 import type { TriplanarMappingParams } from './triplanarMapping';
 
@@ -31,7 +32,7 @@ export const MATERIAL_CLASS_NAMES = {
 
 export type MaterialClassName = (typeof MATERIAL_CLASS_NAMES)[MaterialClass];
 
-export interface CustomShaderProps {
+export interface CustomShaderProps extends GlintProps {
   name?: string;
   side?: THREE.Side;
   roughness?: number;
@@ -40,10 +41,15 @@ export interface CustomShaderProps {
   clearcoatRoughness?: number;
   clearcoatNormalMap?: THREE.Texture;
   clearcoatNormalScale?: number;
+  clearcoatMap?: THREE.Texture;
+  clearcoatRoughnessMap?: THREE.Texture;
   iridescence?: number;
   sheen?: number;
   sheenColor?: THREE.Color | number;
   sheenRoughness?: number;
+  sheenColorMap?: THREE.Texture;
+  /** Multiplies `sheenRoughness` by G — not three's A, so 1-channel procedural textures work. */
+  sheenRoughnessMap?: THREE.Texture;
   color?: number | THREE.Color;
   normalScale?: number;
   /** `map`/`normalMap`/`roughnessMap`/`pomHeightMap` may be a `THREE.DataArrayTexture` (a
@@ -284,6 +290,9 @@ export interface CustomShaderOptions {
   /** Multi-tap anisotropic footprint oversampling for the color slot. */
   antialiasColorShader?: boolean;
   antialiasRoughnessShader?: boolean;
+  /** Stochastic glint lobe per analytic light (see `glints.ts`). `true` follows graphics quality (Low: compiled
+   *  out, Medium: cheap, High: filtered); a variant name forces it. Ignored under `vertexLighting`. */
+  glints?: boolean | GlintVariant;
   tileBreaking?: { type: 'neyret'; patchScale?: number };
   /**
    * If set, the alternative noise functions in `noise2.frag` will be included
@@ -441,8 +450,8 @@ export interface CustomShaderOptions {
     jitter?: boolean;
     /**
      * Distance (world units) at which POM begins fading to the flat base
-     * surface, over `lodFadeRange` units, to suppress sub-pixel aliasing.
-     * Defaults are derived from `depth` if omitted.
+     * surface, over `lodFadeRange` units. Default 50 / 50. Heightmap taps are
+     * mip-filtered, so this is a cost/detail knob rather than an aliasing fix.
      */
     lodFadeStart?: number;
     lodFadeRange?: number;

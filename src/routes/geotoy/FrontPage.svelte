@@ -3,6 +3,7 @@
   import { navigating } from '$app/state';
   import type { Composition, CompositionVersion, User } from 'src/geoscript/geotoyAPIClient';
   import { logGeotoyEvent } from 'src/analytics';
+  import FeatureControls from './FeatureControls.svelte';
   import GeotoyHeader from './GeotoyHeader.svelte';
   import Spinner from './Spinner.svelte';
 
@@ -97,6 +98,9 @@
             {composition.comp.author_username}
           </a>
         </div>
+        {#if me?.is_admin}
+          <FeatureControls comp={composition.comp} />
+        {/if}
       </div>
     {/each}
   </div>

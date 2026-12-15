@@ -384,6 +384,7 @@ const ShaderPropsJsonRawSchema = ShaderPropsJsonSchema.extend({
   color: ColorInputSchema.optional(),
   sheenColor: ColorInputSchema.optional(),
   emissive: ColorInputSchema.optional(),
+  glintColor: ColorInputSchema.optional(),
 });
 
 /** A GLSL shader snippet as an inline string or a file reference resolved server-side. */

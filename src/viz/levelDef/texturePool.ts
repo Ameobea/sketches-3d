@@ -33,30 +33,37 @@ const FORMAT_MAP = {
   red: THREE.RedFormat,
 } as const;
 
-const toTextureArgs = (def: TextureDef, name: string) => ({
-  wrapS: WRAPPING_MAP[def.wrapS ?? 'repeat'],
-  wrapT: WRAPPING_MAP[def.wrapT ?? 'repeat'],
-  magFilter: MAG_FILTER_MAP[def.magFilter ?? getDefaultMagFilter()],
-  minFilter:
-    MIN_FILTER_MAP[
-      def.minFilter ?? (getDefaultMagFilter() === 'linear' ? 'linearMipLinear' : 'nearestMipLinear')
-    ],
-  anisotropy: def.anisotropy ?? getDefaultAnisotropy(),
-  colorSpace: COLOR_SPACE_MAP[def.colorSpace ?? ''],
-  format: def.format ? FORMAT_MAP[def.format] : undefined,
-  name,
-});
+// Textures bound only as POM heightmaps sample bilinear + trilinear at every quality tier unless
+// pinned: the march reads them at fractional LODs, and a nearest height field is a staircase.
+const toTextureArgs = (def: TextureDef, name: string, height: boolean) => {
+  const mag = def.magFilter ?? (height ? 'linear' : getDefaultMagFilter());
+  return {
+    wrapS: WRAPPING_MAP[def.wrapS ?? 'repeat'],
+    wrapT: WRAPPING_MAP[def.wrapT ?? 'repeat'],
+    magFilter: MAG_FILTER_MAP[mag],
+    minFilter:
+      MIN_FILTER_MAP[
+        def.minFilter ??
+          ((height ? mag : getDefaultMagFilter()) === 'linear' ? 'linearMipLinear' : 'nearestMipLinear')
+      ],
+    anisotropy: def.anisotropy ?? getDefaultAnisotropy(),
+    colorSpace: COLOR_SPACE_MAP[def.colorSpace ?? ''],
+    format: def.format ? FORMAT_MAP[def.format] : undefined,
+    name,
+  };
+};
 
 const loadWithRetry = async (
   loader: THREE.ImageBitmapLoader,
   def: TextureDef,
   name: string,
+  height: boolean,
   maxRetries = 3
 ): Promise<THREE.Texture> => {
   let lastError: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
-      return await loadTexture(loader, def.url, toTextureArgs(def, name));
+      return await loadTexture(loader, def.url, toTextureArgs(def, name, height));
     } catch (err) {
       lastError = err;
       if (attempt < maxRetries) {
@@ -81,10 +88,10 @@ export class TextureFetchPool {
     private readonly maxRetries = 3
   ) {}
 
-  load(def: TextureDef, name: string): Promise<THREE.Texture> {
+  load(def: TextureDef, name: string, height = false): Promise<THREE.Texture> {
     return new Promise<THREE.Texture>((resolve, reject) => {
       const task = () => {
-        loadWithRetry(this.loader, def, name, this.maxRetries).then(
+        loadWithRetry(this.loader, def, name, height, this.maxRetries).then(
           tex => {
             this.active--;
             this.drain();

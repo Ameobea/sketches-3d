@@ -775,6 +775,58 @@ pub const DEFS: &[FnDef] = &[
         ]
       ),
     ]),
+  def("texture_gradient")
+    .imp(imp!(texture::texture_gradient_impl(arg_refs, args, kwargs)))
+    .sigs(sigs![sig(
+      "texture",
+      "2-channel gradient `(d/du, d/dv)` of one channel, in value units per UV unit: wrap-aware \
+       central differences (the same taps as `height_to_normal`) scaled by the resolution along \
+       each axis, so the result doesn't depend on resolution or aspect ratio.  At \
+       `clamp`/`mirror` edges the outside tap is the edge texel, which halves the slope \
+       there.\n\nDivide by the gradient length to turn value differences into distances: `abs(t - \
+       c) / len(texture_gradient(t))` is the first-order distance to the isoline `t = c` in UV \
+       units (exact for linear fields; inf where the gradient vanishes).  Multiply by the width \
+       for texels on a square texture, so iso-lines fading out 1.5 texels either side of `t = c` \
+       on a `w`-wide texture are `smoothstep(1.5, 0., abs(t - c) / len(texture_gradient(t)) * w)`.",
+      args![
+        arg("texture", "texture"),
+        arg("channel", "int")
+          .default(|| Value::Int(0))
+          .doc("Channel to differentiate"),
+      ]
+    ),]),
+  def("distance_field")
+    .imp(imp!(distance_field::distance_field_impl(
+      arg_refs, args, kwargs
+    )))
+    .sigs(sigs![sig(
+      "texture",
+      "1-channel distance from each texel center to the boundary of the mask `t > threshold`, in \
+       UV units (per axis, so a non-square texture stays euclidean in UV space).  With `signed` \
+       it is negative inside, like `path_sdf`.  The boundary is the mask's contour at sub-texel \
+       precision (crossings interpolated linearly between neighbouring texels), so a soft or \
+       anti-aliased mask gives a smooth field rather than a texel staircase; a hard 0/1 mask puts \
+       the boundary halfway between texels.  `repeat` textures measure across the edges, so the \
+       field tiles; other wrap modes treat the texture edge as open space.  A mask with no \
+       boundary at all gives sqrt(2) everywhere (negated inside when signed), farther than any \
+       real distance.  Pipes with kwargs: `mask | distance_field(threshold=0.3)`.\n\nEverything \
+       defined by \"how far from the edge\" falls out of it: `smoothstep(0., w, -d)` is a bevel \
+       of width `w` (feed it to `height_to_normal`), `abs(d) < w` an outline, `-d` in `(0, w)` a \
+       band just inside the edge, `d` in `(0, w)` a band just outside, and `d > w` everything at \
+       least `w` from the shapes.",
+      args![
+        arg("texture", "texture"),
+        arg("threshold", "num")
+          .default(|| Value::Float(0.5))
+          .doc("Texels above this are inside the mask"),
+        arg("signed", "bool")
+          .default(|| Value::Bool(true))
+          .doc("Negate the distance inside the mask"),
+        arg("channel", "int")
+          .default(|| Value::Int(0))
+          .doc("Channel holding the mask"),
+      ]
+    ),]),
   def("render_texture")
     .imp(imp!(texture::render_texture_impl(
       ctx, arg_refs, args, kwargs
