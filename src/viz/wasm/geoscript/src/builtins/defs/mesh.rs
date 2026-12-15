@@ -823,6 +823,25 @@ pub const DEFS: &[FnDef] = &[
             .doc("The path to operate on; pen ops take it last so they can be chained with `|`."),
         ]
       ),
+      sig(
+        "sdf2d",
+        "Reflects a field across the line through the origin running along `axis`.",
+        args![
+          arg("axis", "vec2").doc("Direction of the mirror line, which passes through the origin."),
+          arg("sdf", "sdf2d"),
+        ]
+      ),
+      sig(
+        "sdf2d",
+        "Reflects a field across the line running along `axis`, shifted by `offset` along the \
+         line's normal.",
+        args![
+          arg("axis", "vec2").doc("Direction of the mirror line."),
+          arg("offset", "num")
+            .doc("Distance of the mirror line from the origin along the line's normal."),
+          arg("sdf", "sdf2d"),
+        ]
+      ),
     ]),
   def("reflect_x")
     .imp(builtin_fn!(reflect_x, |c| {
@@ -1115,9 +1134,18 @@ pub const DEFS: &[FnDef] = &[
       ),
       sig(
         "sdf2d",
-        "Union of two fields: inside wherever either is. Same as `min(a, b)`. The result stays an \
-         exact `sdf2d`.",
-        args![arg("a", "sdf2d"), arg("b", "sdf2d"),]
+        "Union of two fields: inside wherever either is. Same as `min(a, b)`, or `smin(a, b, \
+         smooth, kind)` when `smooth > 0`. The result stays an `sdf2d`.",
+        args![
+          arg("a", "sdf2d"),
+          arg("b", "sdf2d"),
+          arg("smooth", "num")
+            .default(|| Value::Float(0.))
+            .doc("Fillet width where the outlines meet, as in `smin`; 0 keeps the corners sharp."),
+          arg("kind", "str")
+            .default(|| Value::String("quad".to_owned()))
+            .doc("Blend profile when `smooth > 0`; see `smin`."),
+        ]
       ),
       sig(
         "path",
@@ -1272,9 +1300,18 @@ pub const DEFS: &[FnDef] = &[
       ),
       sig(
         "sdf2d",
-        "Difference of two fields: `a` with `b` cut out of it. Same as `a - b`. The result stays \
-         an exact `sdf2d`.",
-        args![arg("a", "sdf2d"), arg("b", "sdf2d"),]
+        "Difference of two fields: `a` with `b` cut out of it. Same as `a - b`, or `smax(a, -b, \
+         smooth, kind)` when `smooth > 0`. The result stays an `sdf2d`.",
+        args![
+          arg("a", "sdf2d"),
+          arg("b", "sdf2d"),
+          arg("smooth", "num")
+            .default(|| Value::Float(0.))
+            .doc("Fillet width where the outlines meet, as in `smax`; 0 keeps the corners sharp."),
+          arg("kind", "str")
+            .default(|| Value::String("quad".to_owned()))
+            .doc("Blend profile when `smooth > 0`; see `smin`."),
+        ]
       ),
       sig(
         "path",
@@ -1429,9 +1466,18 @@ pub const DEFS: &[FnDef] = &[
       ),
       sig(
         "sdf2d",
-        "Intersection of two fields: inside only where both are. Same as `max(a, b)`. The result \
-         stays an exact `sdf2d`.",
-        args![arg("a", "sdf2d"), arg("b", "sdf2d"),]
+        "Intersection of two fields: inside only where both are. Same as `max(a, b)`, or `smax(a, \
+         b, smooth, kind)` when `smooth > 0`. The result stays an `sdf2d`.",
+        args![
+          arg("a", "sdf2d"),
+          arg("b", "sdf2d"),
+          arg("smooth", "num")
+            .default(|| Value::Float(0.))
+            .doc("Fillet width where the outlines meet, as in `smax`; 0 keeps the corners sharp."),
+          arg("kind", "str")
+            .default(|| Value::String("quad".to_owned()))
+            .doc("Blend profile when `smooth > 0`; see `smin`."),
+        ]
       ),
       sig(
         "path",
@@ -1928,7 +1974,8 @@ pub const DEFS: &[FnDef] = &[
              sharp cap edge). Because this duplicates coincident vertices, the result is NO \
              LONGER watertight 2-manifold; intended for final render meshes, not as input to \
              CSG/boolean ops. Default false: shared vertices and watertight topology, at the cost \
-             of one smeared seam column and caps that inherit the body's swept UV/tangent."
+             of one smeared seam column, caps that inherit the body's swept UV/tangent, and on a \
+             closed spine one smeared seam row where the last ring joins the first."
           ),
         arg("cap_uv_scale", "vec2")
           .default(|| Value::Vec2(Vec2::new(1., 1.)))
@@ -3532,13 +3579,16 @@ pub const DEFS: &[FnDef] = &[
          subpaths have no inside, so they contribute plain (unsigned) distance; subtract a radius \
          to give them a thickness (`sdf(p) - 0.1` is a round-capped stroke).\n\nAn `sdf2d` is \
          called like a function, `f(v2(x, y))`, and can be passed anywhere a `|p: vec2|: float` \
-         function is expected. Fields combine without losing exactness: `min(a, b)` / `union(a, \
-         b)`, `max(a, b)` / `intersect(a, b)`, `a - b` / `difference(a, b)`, `-f` (complement), \
-         `f - r` / `f + r` (grow / shrink by `r`), `lerp(t, a, b)` (blend one shape into \
-         another), and `translate` / `rot` / `scale`. `sdf_to_path` turns the result back into a \
-         path with sharp corners intact.\n\nWriting `|p| min(a(p), b(p))` instead gives an \
-         ordinary function: usable for textures or masks, but it can no longer be turned back \
-         into a path.",
+         function is expected. Fields combine into new fields: `min(a, b)` / `union(a, b)`, \
+         `max(a, b)` / `intersect(a, b)`, `a - b` / `difference(a, b)`, `xor(a, b)`, `-f` \
+         (complement), `f - r` / `f + r` (grow / shrink by `r`), `abs(f)` (unsigned; `abs(f) - t` \
+         is a shell), `smin` / `smax` and `smooth=` on the booleans (filleted joins), `lerp(t, a, \
+         b)` (blend one shape into another), `symmetrize`, `elongate`, and `translate` / `rot` / \
+         `scale` / `reflect`. A combined field is exact outside a union and inside an \
+         intersection, and elsewhere never overstates the distance to the outline. `sdf_to_path` \
+         turns the result back into a path with sharp corners intact.\n\nWriting `|p| min(a(p), \
+         b(p))` instead gives an ordinary function: usable for textures or masks, but it can no \
+         longer be turned back into a path.",
         args![
           arg("path", "path").doc(
             "Path to measure against. Curves are flattened first; lazy paths are discretized."

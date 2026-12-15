@@ -89,7 +89,9 @@ fn root(mut f: impl FnMut(f64) -> f64, mut a: f64, mut b: f64, mut fa: f64) -> f
   0.5 * (a + b)
 }
 
-const CIRCLE_SAMPLES: usize = 48;
+// Few suffice: an interval is skipped only when the Lipschitz bound excludes a root in it, and
+// subdivided otherwise.
+const CIRCLE_SAMPLES: usize = 16;
 
 /// Every sign change of the field on the circle `|x - p| = r` as `(angle, forward)`, where a
 /// forward crossing is the one a counter-clockwise outline leaves through. `None` when the
@@ -461,14 +463,14 @@ pub(crate) fn trace(
   let mut crossed: HashSet<(i64, i64)> = HashSet::new();
   let mut loops: Vec<Vec<Pt>> = Vec::new();
   for &cell in &cells {
+    if crossed.contains(&cell) {
+      continue;
+    }
     let fv: [f64; 4] = std::array::from_fn(|k| field.f(corner(cell, k)));
     let Some(k) = (0..4).find(|&k| (fv[k] > 0.) != (fv[(k + 1) % 4] > 0.)) else {
       continue;
     };
     let near = (-1..=1).any(|dx| (-1..=1).any(|dy| crossed.contains(&(cell.0 + dx, cell.1 + dy))));
-    if crossed.contains(&cell) {
-      continue;
-    }
     let (a, b) = (corner(cell, k), corner(cell, (k + 1) % 4));
     let seed = a + (b - a) * root(|t| field.f(a + (b - a) * t), 0., 1., fv[k]);
     // a cell beside a traced loop is usually that loop clipping its corner

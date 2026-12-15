@@ -15,9 +15,12 @@ use crate::{
 use fxhash::FxHashMap;
 use mesh::transfer::{Reader, Writer};
 
+pub(crate) mod smooth;
 #[cfg(test)]
 mod tests;
 mod trace;
+
+use smooth::{smin_f64, Blend};
 
 pub(crate) type V = Vector2<f64>;
 
@@ -43,6 +46,19 @@ pub(crate) enum Node {
   Min(Rc<Node>, Rc<Node>),
   Max(Rc<Node>, Rc<Node>),
   Lerp(Rc<Node>, Rc<Node>, f64),
+  /// Smooth min (or max: `-smin(-a, -b)`) of blend width `k >= 0`.
+  Smooth {
+    a: Rc<Node>,
+    b: Rc<Node>,
+    k: f64,
+    kind: Blend,
+    max: bool,
+  },
+  Abs(Rc<Node>),
+  /// `inner` at `p` reflected into the half-plane `dot(p, n) >= 0`; `n` is unit.
+  Fold(Rc<Node>, V),
+  /// `inner(p - clamp(p, -h, h))`, `h >= 0`.
+  Elongate(Rc<Node>, V),
   /// `scale * inner(inv * p)` for a similarity `fwd = inv⁻¹` with uniform factor `scale`.
   Xform {
     inner: Rc<Node>,
@@ -101,6 +117,26 @@ fn encode_node(node: &Rc<Node>, e: &mut Enc) -> Res {
         e.w.slice(fwd.as_slice());
         e.w.pod(*scale);
       }
+      Node::Smooth { a, b, k, kind, max } => {
+        e.w.pod(7u8);
+        encode_node(a, e)?;
+        encode_node(b, e)?;
+        e.w.pod(*k);
+        e.w.pod([*kind as u8, *max as u8]);
+      }
+      Node::Abs(n) => {
+        e.w.pod(8u8);
+        encode_node(n, e)?;
+      }
+      Node::Fold(n, v) | Node::Elongate(n, v) => {
+        e.w.pod(if matches!(node, Node::Fold(..)) {
+          9u8
+        } else {
+          10
+        });
+        encode_node(n, e)?;
+        e.w.pod(*v);
+      }
     }
     Ok(())
   })
@@ -121,6 +157,20 @@ fn decode_node(d: &mut Dec) -> Rc<Node> {
         fwd: Matrix3::from_column_slice(&d.r.vec::<f64>()),
         scale: d.r.pod(),
       },
+      7 => {
+        let (a, b, k) = (decode_node(d), decode_node(d), d.r.pod());
+        let [kind, max] = d.r.pod::<[u8; 2]>();
+        Node::Smooth {
+          a,
+          b,
+          k,
+          kind: Blend::from_u8(kind),
+          max: max != 0,
+        }
+      }
+      8 => Node::Abs(decode_node(d)),
+      9 => Node::Fold(decode_node(d), d.r.pod()),
+      10 => Node::Elongate(decode_node(d), d.r.pod()),
       tag => crate::transfer::bad(tag),
     })
   })
@@ -170,6 +220,55 @@ impl Node {
           feat: s.feat,
         }
       }
+      Node::Smooth { a, b, k, kind, max } => {
+        let (sa, sb) = (a.eval(p), b.eval(p));
+        let flip = if *max { -1. } else { 1. };
+        let (d, w) = smin_f64(*kind, sa.d * flip, sb.d * flip, *k);
+        let feat = if w == 1. {
+          mix(sa.feat, 1)
+        } else if w == 0. {
+          mix(sb.feat, 0)
+        } else {
+          mix(mix(sa.feat, 3), sb.feat)
+        };
+        Sample {
+          d: d * flip,
+          g: sa.g * w + sb.g * (1. - w),
+          feat,
+        }
+      }
+      Node::Abs(n) => {
+        let s = n.eval(p);
+        let sign = if s.d < 0. { -1. } else { 1. };
+        Sample {
+          d: s.d.abs(),
+          g: s.g * sign,
+          feat: s.feat,
+        }
+      }
+      Node::Fold(n, axis) => {
+        let side = p.dot(axis);
+        if side >= 0. {
+          return n.eval(p);
+        }
+        let reflect = |v: V| v - axis * (2. * v.dot(axis));
+        let s = n.eval(reflect(p));
+        Sample {
+          d: s.d,
+          g: reflect(s.g),
+          feat: mix(s.feat, 4),
+        }
+      }
+      Node::Elongate(n, h) => {
+        let q = p - V::new(p.x.clamp(-h.x, h.x), p.y.clamp(-h.y, h.y));
+        let s = n.eval(q);
+        let region = |c: f64, h: f64| (c > h) as u64 + 2 * (c < -h) as u64;
+        Sample {
+          d: s.d,
+          g: s.g.zip_map(&q, |g, q| if q == 0. { 0. } else { g }),
+          feat: mix(s.feat, 5 + region(p.x, h.x) + 3 * region(p.y, h.y)),
+        }
+      }
     }
   }
 
@@ -183,7 +282,10 @@ impl Node {
       Node::Offset(n, r) => n.sublevel(c + r),
       Node::Neg(_) => None,
       Node::Min(a, b) | Node::Lerp(a, b, _) => Some(union(a.sublevel(c)?, b.sublevel(c)?)),
-      Node::Max(a, b) => match (a.sublevel(c), b.sublevel(c)) {
+      Node::Max(a, b)
+      | Node::Smooth {
+        a, b, max: true, ..
+      } => match (a.sublevel(c), b.sublevel(c)) {
         (Some(a), Some(b)) => Some((a.0.sup(&b.0), a.1.inf(&b.1))),
         (a, b) => a.or(b),
       },
@@ -199,6 +301,22 @@ impl Node {
             .fold(a, |acc, (x, y)| union(acc, (corner(x, y), corner(x, y)))),
         )
       }
+      Node::Smooth { a, b, k, .. } => Some(union(a.sublevel(c + k)?, b.sublevel(c + k)?)),
+      Node::Abs(n) => n.sublevel(c),
+      Node::Fold(n, axis) => {
+        let (lo, hi) = n.sublevel(c)?;
+        let reflect = |x: f64, y: f64| {
+          let v = V::new(x, y);
+          let r = v - axis * (2. * v.dot(axis));
+          (r, r)
+        };
+        Some(
+          [(lo.x, lo.y), (hi.x, lo.y), (lo.x, hi.y), (hi.x, hi.y)]
+            .into_iter()
+            .fold((lo, hi), |acc, (x, y)| union(acc, reflect(x, y))),
+        )
+      }
+      Node::Elongate(n, h) => n.sublevel(c).map(|(lo, hi)| (lo - h, hi + h)),
     }
   }
 
@@ -230,22 +348,63 @@ impl Node {
         fwd.iter().for_each(|v| h.write_u64(v.to_bits()));
         inner.hash(h);
       }
+      Node::Smooth { a, b, k, kind, max } => {
+        h.write_u8(7);
+        h.write_u64(k.to_bits());
+        h.write_u8(*kind as u8 | (*max as u8) << 7);
+        a.hash(h);
+        b.hash(h);
+      }
+      Node::Abs(n) => {
+        h.write_u8(8);
+        n.hash(h);
+      }
+      Node::Fold(n, v) | Node::Elongate(n, v) => {
+        h.write_u8(if matches!(self, Node::Fold(..)) {
+          9
+        } else {
+          10
+        });
+        h.write_u64(v.x.to_bits());
+        h.write_u64(v.y.to_bits());
+        n.hash(h);
+      }
+    }
+  }
+
+  fn children(&self) -> [Option<&Rc<Node>>; 2] {
+    match self {
+      Node::Leaf(_) => [None, None],
+      Node::Offset(n, _)
+      | Node::Neg(n)
+      | Node::Abs(n)
+      | Node::Fold(n, _)
+      | Node::Elongate(n, _)
+      | Node::Xform { inner: n, .. } => [Some(n), None],
+      Node::Min(a, b) | Node::Max(a, b) | Node::Lerp(a, b, _) | Node::Smooth { a, b, .. } => {
+        [Some(a), Some(b)]
+      }
     }
   }
 
   fn node_count(&self) -> usize {
-    1 + match self {
-      Node::Leaf(_) => 0,
-      Node::Offset(n, _) | Node::Neg(n) | Node::Xform { inner: n, .. } => n.node_count(),
-      Node::Min(a, b) | Node::Max(a, b) | Node::Lerp(a, b, _) => a.node_count() + b.node_count(),
-    }
+    1 + self
+      .children()
+      .into_iter()
+      .flatten()
+      .map(|n| n.node_count())
+      .sum::<usize>()
   }
 
   fn leaf_bytes(&self) -> usize {
     match self {
       Node::Leaf(leaf) => leaf.bytes(),
-      Node::Offset(n, _) | Node::Neg(n) | Node::Xform { inner: n, .. } => n.leaf_bytes(),
-      Node::Min(a, b) | Node::Max(a, b) | Node::Lerp(a, b, _) => a.leaf_bytes() + b.leaf_bytes(),
+      _ => self
+        .children()
+        .into_iter()
+        .flatten()
+        .map(|n| n.leaf_bytes())
+        .sum(),
     }
   }
 }
@@ -296,13 +455,64 @@ pub(crate) struct Leaf {
   fill: FillRule,
   lo: V,
   hi: V,
-  origin: V,
-  cell: f64,
-  dims: (usize, usize),
-  cells: Buckets,
+  /// Over segment index ranges, which follow path order and so stay spatially tight.
+  bvh: Vec<BvhNode>,
+  /// Closed-subpath segments spanning each of `n_rows` horizontal bands of height `row_h`.
   rows: Buckets,
+  row_h: f64,
   id: u64,
   content: u64,
+}
+
+/// Children at `left` and `left + 1`; `left == 0` marks a leaf over segments `start..end`.
+#[derive(Clone, Copy)]
+struct BvhNode {
+  lo: V,
+  hi: V,
+  start: u32,
+  end: u32,
+  left: u32,
+}
+
+const BVH_LEAF: usize = 4;
+
+fn build_bvh(a: &[V], e: &[V]) -> Vec<BvhNode> {
+  fn go(a: &[V], e: &[V], start: usize, end: usize, ix: usize, out: &mut Vec<BvhNode>) {
+    let (lo, hi) = (start..end).fold((a[start], a[start]), |(lo, hi), i| {
+      (
+        lo.inf(&a[i]).inf(&(a[i] + e[i])),
+        hi.sup(&a[i]).sup(&(a[i] + e[i])),
+      )
+    });
+    let left = if end - start <= BVH_LEAF {
+      0
+    } else {
+      out.extend([out[ix]; 2]);
+      out.len() - 2
+    };
+    out[ix] = BvhNode {
+      lo,
+      hi,
+      start: start as u32,
+      end: end as u32,
+      left: left as u32,
+    };
+    if left != 0 {
+      let mid = (start + end) / 2;
+      go(a, e, start, mid, left, out);
+      go(a, e, mid, end, left + 1, out);
+    }
+  }
+  let zero = V::zeros();
+  let mut out = vec![BvhNode {
+    lo: zero,
+    hi: zero,
+    start: 0,
+    end: 0,
+    left: 0,
+  }];
+  go(a, e, 0, a.len(), 0, &mut out);
+  out
 }
 
 thread_local! {
@@ -330,10 +540,8 @@ impl Leaf {
     w.slice(&self.inv_len2);
     w.slice(&self.verts.iter().map(|&(a, b)| [a, b]).collect::<Vec<_>>());
     w.pod([self.n_closed as u32, self.fill.to_clipper2_u32()]);
-    w.pod([self.lo, self.hi, self.origin]);
-    w.pod(self.cell);
-    w.pod([self.dims.0 as u32, self.dims.1 as u32]);
-    self.cells.encode(w);
+    w.pod([self.lo, self.hi]);
+    w.pod(self.row_h);
     self.rows.encode(w);
     w.pod(self.content);
   }
@@ -346,10 +554,11 @@ impl Leaf {
       .map(|[a, b]| (a, b))
       .collect();
     let [n_closed, fill] = r.pod::<[u32; 2]>();
-    let [lo, hi, origin] = r.pod();
-    let cell = r.pod();
-    let [w, h] = r.pod::<[u32; 2]>();
+    let [lo, hi] = r.pod();
+    let row_h = r.pod();
+    let rows = Buckets::decode(r);
     Leaf {
+      bvh: build_bvh(&a, &e),
       a,
       e,
       inv_len2,
@@ -358,11 +567,8 @@ impl Leaf {
       fill: FillRule::from_clipper2_u32(fill).unwrap(),
       lo,
       hi,
-      origin,
-      cell,
-      dims: (w as usize, h as usize),
-      cells: Buckets::decode(r),
-      rows: Buckets::decode(r),
+      rows,
+      row_h,
       id: NEXT_LEAF_ID.with(|c| c.replace(c.get() + 1)),
       content: r.pod(),
     }
@@ -419,36 +625,20 @@ impl Leaf {
       lo = lo.inf(p).inf(&(p + d));
       hi = hi.sup(p).sup(&(p + d));
     }
-    let n = a.len();
-    let res = ((2 * n) as f64).sqrt().ceil().clamp(4., 128.);
-    let cell = ((hi - lo).max() / res).max(1e-12);
-    let dims = (
-      ((hi.x - lo.x) / cell).floor() as usize + 1,
-      ((hi.y - lo.y) / cell).floor() as usize + 1,
-    );
-    let span = |v0: f64, v1: f64, origin: f64, len: usize| {
-      let c = |v: f64| (((v - origin) / cell).floor().max(0.) as usize).min(len - 1);
-      c(v0.min(v1))..=c(v0.max(v1))
-    };
-    let cells = Buckets::build(dims.0 * dims.1, |put| {
-      for i in 0..n {
-        let b = a[i] + e[i];
-        for y in span(a[i].y, b.y, lo.y, dims.1) {
-          for x in span(a[i].x, b.x, lo.x, dims.0) {
-            put(y * dims.0 + x, i as u32);
-          }
-        }
-      }
-    });
-    let rows = Buckets::build(dims.1, |put| {
+    let n_rows = n_closed.clamp(1, 4096);
+    let row_h = ((hi.y - lo.y) / n_rows as f64).max(1e-12);
+    let row = |y: f64| (((y - lo.y) / row_h).floor().max(0.) as usize).min(n_rows - 1);
+    let rows = Buckets::build(n_rows, |put| {
       for i in 0..n_closed {
-        for y in span(a[i].y, a[i].y + e[i].y, lo.y, dims.1) {
-          put(y, i as u32);
+        let (y0, y1) = (a[i].y, a[i].y + e[i].y);
+        for r in row(y0.min(y1))..=row(y0.max(y1)) {
+          put(r, i as u32);
         }
       }
     });
     Some(Self {
       inv_len2: e.iter().map(|e| 1. / e.norm_squared()).collect(),
+      bvh: build_bvh(&a, &e),
       a,
       e,
       verts,
@@ -456,11 +646,8 @@ impl Leaf {
       fill,
       lo,
       hi,
-      origin: lo,
-      cell,
-      dims,
-      cells,
       rows,
+      row_h,
       id: NEXT_LEAF_ID.with(|c| c.replace(c.get() + 1)),
       content: hasher.finish(),
     })
@@ -468,14 +655,15 @@ impl Leaf {
 
   fn bytes(&self) -> usize {
     self.a.len() * 60
-      + (self.cells.items.len() + self.cells.starts.len() + self.rows.items.len()) * 4
+      + self.bvh.len() * std::mem::size_of::<BvhNode>()
+      + (self.rows.items.len() + self.rows.starts.len()) * 4
   }
 
   fn inside(&self, p: V) -> bool {
     if self.n_closed == 0 || p.y < self.lo.y || p.y > self.hi.y {
       return false;
     }
-    let row = (((p.y - self.origin.y) / self.cell) as usize).min(self.dims.1 - 1);
+    let row = (((p.y - self.lo.y) / self.row_h) as usize).min(self.rows.starts.len() - 2);
     let mut winding = 0;
     for &i in self.rows.get(row) {
       let (a, e) = (self.a[i as usize], self.e[i as usize]);
@@ -488,59 +676,34 @@ impl Leaf {
 
   /// Nearest segment as `(squared distance, segment, param in [0, 1])`.
   fn nearest(&self, p: V) -> (f64, usize, f64) {
-    let (nx, ny) = (self.dims.0 as i64, self.dims.1 as i64);
-    let rel = (p - self.origin) / self.cell;
-    let (cx, cy) = (
-      (rel.x.floor() as i64).clamp(0, nx - 1),
-      (rel.y.floor() as i64).clamp(0, ny - 1),
-    );
+    let box_d2 = |n: &BvhNode| (n.lo - p).sup(&(p - n.hi)).sup(&V::zeros()).norm_squared();
     let mut best = (f64::INFINITY, 0, 0.);
-    let visit = |x: i64, y: i64, best: &mut (f64, usize, f64)| {
-      for &i in self.cells.get((y * nx + x) as usize) {
-        let i = i as usize;
-        let w = p - self.a[i];
-        let h = (w.dot(&self.e[i]) * self.inv_len2[i]).clamp(0., 1.);
-        let d2 = (w - self.e[i] * h).norm_squared();
-        if d2 < best.0 {
-          *best = (d2, i, h);
+    let mut stack = [0u32; 96];
+    let mut sp = 1;
+    while sp > 0 {
+      sp -= 1;
+      let node = &self.bvh[stack[sp] as usize];
+      if box_d2(node) >= best.0 {
+        continue;
+      }
+      if node.left == 0 {
+        for i in node.start as usize..node.end as usize {
+          let w = p - self.a[i];
+          let h = (w.dot(&self.e[i]) * self.inv_len2[i]).clamp(0., 1.);
+          let d2 = (w - self.e[i] * h).norm_squared();
+          if d2 < best.0 {
+            best = (d2, i, h);
+          }
         }
+        continue;
       }
-    };
-    for r in 0.. {
-      let (x0, x1, y0, y1) = (cx - r, cx + r, cy - r, cy + r);
-      for x in x0.max(0)..=x1.min(nx - 1) {
-        if y0 >= 0 {
-          visit(x, y0, &mut best);
-        }
-        if y1 < ny && r > 0 {
-          visit(x, y1, &mut best);
-        }
-      }
-      for y in (y0 + 1).max(0)..=(y1 - 1).min(ny - 1) {
-        if x0 >= 0 {
-          visit(x0, y, &mut best);
-        }
-        if x1 < nx {
-          visit(x1, y, &mut best);
-        }
-      }
-      // distance from `p` to the nearest cell not visited yet, per side that can still grow
-      let mut reach = f64::INFINITY;
-      if x0 > 0 {
-        reach = reach.min(rel.x - x0 as f64);
-      }
-      if x1 < nx - 1 {
-        reach = reach.min((x1 + 1) as f64 - rel.x);
-      }
-      if y0 > 0 {
-        reach = reach.min(rel.y - y0 as f64);
-      }
-      if y1 < ny - 1 {
-        reach = reach.min((y1 + 1) as f64 - rel.y);
-      }
-      if reach == f64::INFINITY || best.0 <= (reach.max(0.) * self.cell).powi(2) {
-        break;
-      }
+      let (l, r) = (node.left, node.left + 1);
+      let (dl, dr) = (box_d2(&self.bvh[l as usize]), box_d2(&self.bvh[r as usize]));
+      // nearer child on top
+      let (near, far) = if dl <= dr { (l, r) } else { (r, l) };
+      stack[sp] = far;
+      stack[sp + 1] = near;
+      sp += 2;
     }
     best
   }
@@ -661,6 +824,40 @@ impl Sdf2d {
       Rc::clone(&self.root),
       Rc::clone(&o.root),
       t.clamp(0., 1.) as f64,
+    ))
+  }
+
+  pub(crate) fn smooth(&self, o: &Self, k: f32, kind: Blend, max: bool) -> Self {
+    Self::new(Node::Smooth {
+      a: Rc::clone(&self.root),
+      b: Rc::clone(&o.root),
+      k: k.max(0.) as f64,
+      kind,
+      max,
+    })
+  }
+
+  pub(crate) fn abs(&self) -> Self {
+    Self::new(Node::Abs(match &*self.root {
+      Node::Neg(n) => Rc::clone(n),
+      _ => Rc::clone(&self.root),
+    }))
+  }
+
+  pub(crate) fn xor(&self, o: &Self) -> Self {
+    self.min(o).max(&self.max(o).neg())
+  }
+
+  /// `None` for a zero `normal`.
+  pub(crate) fn fold(&self, normal: Vec2) -> Option<Self> {
+    let n = V::new(normal.x as f64, normal.y as f64).try_normalize(1e-12)?;
+    Some(Self::new(Node::Fold(Rc::clone(&self.root), n)))
+  }
+
+  pub(crate) fn elongate(&self, h: Vec2) -> Self {
+    Self::new(Node::Elongate(
+      Rc::clone(&self.root),
+      V::new(h.x.abs() as f64, h.y.abs() as f64),
     ))
   }
 

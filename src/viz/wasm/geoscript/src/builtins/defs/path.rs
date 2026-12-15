@@ -432,6 +432,31 @@ pub const DEFS: &[FnDef] = &[
           ),
       ]
     ),]),
+  def("symmetrize")
+    .imp(imp!(sdf2d::symmetrize_impl(arg_refs, args, kwargs)))
+    .sigs(sigs![sig(
+      "sdf2d",
+      "Makes a field mirror-symmetric: the half on the side `normal` points to is kept and \
+       reflected across the line through the origin perpendicular to `normal`, replacing the \
+       other half.  `symmetrize(v2(1, 0), f)` evaluates `f` at `v2(abs(p.x), p.y)`.  Compose with \
+       `translate` to move the mirror line.",
+      args![
+        arg("normal", "vec2").doc("Points into the half that is kept; need not be normalized."),
+        arg("sdf", "sdf2d"),
+      ]
+    ),]),
+  def("elongate")
+    .imp(imp!(sdf2d::elongate_impl(arg_refs, args, kwargs)))
+    .sigs(sigs![sig(
+      "sdf2d",
+      "Stretches a field about the origin: it is cut along the axes and the halves are pulled \
+       apart by `2 * h`, the gap bridged by straight runs (`f(p - clamp(p, -h, h))`).  A circle \
+       becomes a stadium or rounded rectangle.",
+      args![
+        arg("h", "num | vec2").doc("Half the added length along each axis; signs are ignored."),
+        arg("sdf", "sdf2d"),
+      ]
+    ),]),
   def("catmull_rom")
     .imp(imp!(catmull_rom::catmull_rom_impl(
       ctx, def_ix, arg_refs, args, kwargs

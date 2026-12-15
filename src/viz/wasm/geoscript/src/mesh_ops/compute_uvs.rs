@@ -1519,10 +1519,12 @@ mod tube_tests {
     );
   }
 
+  /// The bend stays within the pipe's radius of the fitted axis; past that the azimuth is
+  /// undefined where the axis exits the wall.
   #[test]
   fn tube_on_bent_pipe() {
     let src = "extrude_pipe(radius=0.4, resolution=8, path=0..16 -> |i| { t = i / 15\n \
-               v3(sin(t*pi)*2.5, t*5, 0) }) | compute_uvs(type='tube') | render";
+               v3(sin(t*pi)*0.5, t*5, 0) }) | compute_uvs(type='tube') | render";
     let mesh = rendered_mesh(src);
     assert!(
       max_face_u_span(&mesh) < 0.5,

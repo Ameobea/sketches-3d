@@ -584,23 +584,34 @@ impl<'a> Builder<'a> {
       match c.as_rule() {
         Rule::type_params => v.push(self.tok_at(start(&c), collapse_ws(self.text_of(&c)))),
         Rule::fn_def_arg_list => {
-          v.push(self.tok_at(start(&c), "|"));
+          let open = self.tok_at(start(&c), "|");
+          let mut params = Vec::new();
           for (i, arg) in c.clone().into_inner().enumerate() {
             if i > 0 {
-              v.push(text(", "));
+              params.extend([text(","), if inline { text(" ") } else { Line }]);
             }
             for part in arg.into_inner() {
               match part.as_rule() {
-                Rule::atom_type_hint => v.push(self.type_hint(&part)),
+                Rule::atom_type_hint => params.push(self.type_hint(&part)),
                 Rule::fn_arg_default_val => {
-                  v.push(text(" = "));
-                  v.push(self.atom(&part, false));
+                  params.push(text(" = "));
+                  params.push(self.atom(&part, false));
                 }
-                _ => v.push(self.pattern(&part)),
+                _ => params.push(self.pattern(&part)),
               }
             }
           }
-          v.push(text("|"));
+          v.push(if params.is_empty() || inline {
+            concat(vec![open, concat(params), text("|")])
+          } else {
+            // No trailing comma: the grammar doesn't allow one in a parameter list.
+            group(concat(vec![
+              open,
+              indent(concat(vec![SoftLine, concat(params)])),
+              SoftLine,
+              text("|"),
+            ]))
+          });
         }
         Rule::atom_type_hint => v.push(self.type_hint(&c)),
         _ if self.is_shorthand(p) => {

@@ -154,3 +154,26 @@ g = || {}
 v = -x * -(y + 1) - !z";
   assert_eq!(fmt(src), expected);
 }
+
+#[test]
+fn long_closure_params() {
+  let src = "build_curl = |start_len: int, width: num, thickness: num, curl_len: int, curl_depth: \
+             num, curl_end_radius: num| {
+  a = 1
+  a
+}
+xs -> |a, b| a + b";
+  let expected = "build_curl = |
+  start_len: int,
+  width: num,
+  thickness: num,
+  curl_len: int,
+  curl_depth: num,
+  curl_end_radius: num
+| {
+  a = 1
+  a
+}
+xs -> |a, b| a + b";
+  assert_eq!(fmt(src), expected);
+}

@@ -4,8 +4,13 @@ use fxhash::FxHashMap;
 use nalgebra::Matrix3;
 
 use crate::{
-  builtins::trace_path::expect_path, path::FillRule, sdf2d::Sdf2d, ArgRef, ErrorStack, EvalCtx,
-  Sym, Value,
+  builtins::trace_path::expect_path,
+  path::FillRule,
+  sdf2d::{
+    smooth::{smooth_f32, Blend},
+    Sdf2d,
+  },
+  ArgRef, ErrorStack, EvalCtx, Sym, Value, Vec2,
 };
 
 pub(crate) const SDF_PATH_DEF_IX: usize = 1;
@@ -156,4 +161,68 @@ pub(crate) fn sdf_to_path_impl(
     ));
   }
   Ok(Value::Path(Rc::new(f.to_path(angle.to_radians(), crease)?)))
+}
+
+pub(crate) fn smin_impl(
+  def_ix: usize,
+  arg_refs: &[ArgRef],
+  args: &[Value],
+  kwargs: &FxHashMap<Sym, Value>,
+) -> Result<Value, ErrorStack> {
+  smooth_impl::<false>(def_ix, arg_refs, args, kwargs)
+}
+
+pub(crate) fn smax_impl(
+  def_ix: usize,
+  arg_refs: &[ArgRef],
+  args: &[Value],
+  kwargs: &FxHashMap<Sym, Value>,
+) -> Result<Value, ErrorStack> {
+  smooth_impl::<true>(def_ix, arg_refs, args, kwargs)
+}
+
+fn smooth_impl<const MAX: bool>(
+  def_ix: usize,
+  arg_refs: &[ArgRef],
+  args: &[Value],
+  kwargs: &FxHashMap<Sym, Value>,
+) -> Result<Value, ErrorStack> {
+  let name = if MAX { "smax" } else { "smin" };
+  let arg = |ix: usize| arg_refs[ix].resolve(args, kwargs);
+  let k = arg(2).as_float().unwrap();
+  let kind = Blend::parse(arg(3).as_str().unwrap(), name)?;
+  if def_ix == 0 {
+    let (a, b) = (arg(0).as_float().unwrap(), arg(1).as_float().unwrap());
+    return Ok(Value::Float(smooth_f32(kind, MAX, a, b, k)));
+  }
+  wrap(sdf(arg(0)).smooth(sdf(arg(1)), k, kind, MAX))
+}
+
+pub(crate) fn xor(a: &Value, b: &Value) -> Result<Value, ErrorStack> {
+  wrap(sdf(a).xor(sdf(b)))
+}
+
+pub(crate) fn symmetrize_impl(
+  arg_refs: &[ArgRef],
+  args: &[Value],
+  kwargs: &FxHashMap<Sym, Value>,
+) -> Result<Value, ErrorStack> {
+  let n = arg_refs[0].resolve(args, kwargs).as_vec2().unwrap();
+  sdf(arg_refs[1].resolve(args, kwargs))
+    .fold(*n)
+    .ok_or_else(|| ErrorStack::new("symmetrize: `normal` must be non-zero"))
+    .and_then(wrap)
+}
+
+pub(crate) fn elongate_impl(
+  arg_refs: &[ArgRef],
+  args: &[Value],
+  kwargs: &FxHashMap<Sym, Value>,
+) -> Result<Value, ErrorStack> {
+  let h = arg_refs[0].resolve(args, kwargs);
+  let h = h
+    .as_vec2()
+    .copied()
+    .unwrap_or_else(|| Vec2::repeat(h.as_float().unwrap()));
+  wrap(sdf(arg_refs[1].resolve(args, kwargs)).elongate(h))
 }

@@ -985,9 +985,18 @@ fn boolean_builtin(
   match def_ix {
     0 => return mesh_boolean_builtin(def_ix, arg_refs, args, kwargs, ctx, op),
     BOOLEAN_SDF_DEF_IX => {
-      let a = arg_refs[0].resolve(args, kwargs).as_sdf2d().unwrap();
-      let b = arg_refs[1].resolve(args, kwargs).as_sdf2d().unwrap();
-      return Ok(Value::Sdf2d(Rc::new(sdf_op(a, b))));
+      let arg = |ix: usize| arg_refs[ix].resolve(args, kwargs);
+      let (a, b) = (arg(0).as_sdf2d().unwrap(), arg(1).as_sdf2d().unwrap());
+      let k = arg(2).as_float().unwrap();
+      if k <= 0. {
+        return Ok(Value::Sdf2d(Rc::new(sdf_op(a, b))));
+      }
+      let kind = crate::sdf2d::smooth::Blend::parse(arg(3).as_str().unwrap(), name)?;
+      return Ok(Value::Sdf2d(Rc::new(match op {
+        MeshBooleanOp::Union => a.smooth(b, k, kind, false),
+        MeshBooleanOp::Intersection => a.smooth(b, k, kind, true),
+        MeshBooleanOp::Difference => a.smooth(&b.neg(), k, kind, true),
+      })));
     }
     BOOLEAN_PATH_DEF_IX => return path_impl(ctx, 0, arg_refs, args, kwargs),
     _ => (),
@@ -7842,12 +7851,12 @@ fn path_reflect_impl(
   kwargs: &FxHashMap<Sym, Value>,
 ) -> Result<Value, ErrorStack> {
   let (axis, offset, path_arg) = match def_ix {
-    0 => (
+    0 | 2 => (
       *arg_refs[0].resolve(args, kwargs).as_vec2().unwrap(),
       0.0,
       &arg_refs[1],
     ),
-    1 => (
+    1 | 3 => (
       *arg_refs[0].resolve(args, kwargs).as_vec2().unwrap(),
       arg_refs[1].resolve(args, kwargs).as_float().unwrap(),
       &arg_refs[2],
@@ -7864,8 +7873,11 @@ fn path_reflect_impl(
   let d = axis / len;
   let n = Vec2::new(-d.y, d.x);
 
-  let path = path_arg.resolve(args, kwargs).as_path().unwrap();
-  Ok(apply_path_transform(path, reflect_matrix(n, offset)))
+  let m = reflect_matrix(n, offset);
+  match path_arg.resolve(args, kwargs) {
+    Value::Sdf2d(f) => Ok(Value::Sdf2d(Rc::new(f.transformed(&m, "reflect")?))),
+    v => Ok(apply_path_transform(v.as_path().unwrap(), m)),
+  }
 }
 
 fn path_reflect_axis_impl(
@@ -9219,6 +9231,7 @@ fn abs_impl(
     Value::Vec3(v) => Value::Vec3(v.abs()),
     Value::Vec4(v) => Value::Vec4(Rc::new(v.abs())),
     Value::Texture(t) => texture::texture_map_unary(t, |x| x.abs())?,
+    Value::Sdf2d(f) => Value::Sdf2d(Rc::new(f.abs())),
     other => {
       return Err(ErrorStack::new(format!(
         "`abs` expects a number, vector, or texture; found: {:?}",

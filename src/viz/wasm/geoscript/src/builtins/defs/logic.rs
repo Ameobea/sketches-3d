@@ -25,16 +25,24 @@ pub const DEFS: &[FnDef] = &[
       args![arg("a", "bool"), arg("b", "bool"),]
     ),]),
   def("xor")
-    .imp(builtin_fn!(xor, |c| {
-      let a = c.arg(0).as_bool().unwrap();
-      let b = c.arg(1).as_bool().unwrap();
-      Ok(Value::Bool(a != b))
+    .imp(builtin_fn!(xor, |c| match c.def_ix {
+      0 => Ok(Value::Bool(
+        c.arg(0).as_bool().unwrap() != c.arg(1).as_bool().unwrap()
+      )),
+      _ => sdf2d::xor(c.arg(0), c.arg(1)),
     }))
-    .sigs(sigs![sig(
-      "bool",
-      "Logical XOR operation of two booleans",
-      args![arg("a", "bool"), arg("b", "bool"),]
-    ),]),
+    .sigs(sigs![
+      sig(
+        "bool",
+        "Logical XOR operation of two booleans",
+        args![arg("a", "bool"), arg("b", "bool"),]
+      ),
+      sig(
+        "sdf2d",
+        "Symmetric difference of two fields: inside where exactly one of them is.",
+        args![arg("a", "sdf2d"), arg("b", "sdf2d"),]
+      ),
+    ]),
   def("not")
     .imp(builtin_fn!(not, |c| {
       let val = c.arg(0);

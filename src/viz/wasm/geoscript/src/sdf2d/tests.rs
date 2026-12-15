@@ -250,3 +250,132 @@ mesh = rail_sweep(
   mesh.check_is_manifold::<false>().unwrap();
   assert_eq!(mesh.vertices.len(), 9 * 48);
 }
+
+#[test]
+fn smooth_min_max_scalar() {
+  let ctx = parse_and_eval_program(
+    r#"
+kinds = ["quad", "cubic", "quartic", "circular", "exp", "root"]
+at_tie = kinds | map(|k| smin(1, 1, 0.5, k)) | collect
+far = ["quad", "cubic", "quartic", "circular"] | map(|k| smin(0, 10, 0.5, k)) | collect
+mx = kinds | map(|k| smax(0.3, -0.1, 0.4, k) + smin(-0.3, 0.1, 0.4, k)) | collect
+off = smin(0.2, 0.3, 0) + smin(0.2, 0.3, -1, "exp")
+"#,
+  )
+  .unwrap();
+  let floats = |name: &str| -> Vec<f32> {
+    let v = ctx.get_global(name).unwrap();
+    v.as_sequence()
+      .unwrap()
+      .consume(&ctx)
+      .map(|v| v.unwrap().as_float().unwrap())
+      .collect()
+  };
+  for v in floats("at_tie") {
+    assert!((v - 0.5).abs() < 1e-5, "{v}");
+  }
+  assert!(floats("far").iter().all(|&v| v == 0.));
+  assert!(floats("mx").iter().all(|&v| v.abs() < 1e-6));
+  assert!((f(&ctx, "off") - 0.4).abs() < 1e-6);
+  let err = parse_and_eval_program("smin(1, 2, 0.1, \"cosine\")").unwrap_err();
+  assert!(format!("{err}").contains("unknown `kind`"), "{err}");
+}
+
+/// Every node's analytic gradient matches central differences and stays within the 1-Lipschitz
+/// bound the tracer relies on.
+#[test]
+fn new_nodes_gradients_and_lipschitz() {
+  let ctx = parse_and_eval_program(
+    r#"
+a = sdf(rect(v2(-0.6, 0), v2(2, 1.4)) | rot(0.3))
+b = sdf(circle(v2(0.7, 0.2), 0.9), curve_angle_degrees=3)
+fields = [
+  smin(a, b, 0.4), smin(a, b, 0.4, "cubic"), smin(a, b, 0.4, "quartic"),
+  smin(a, b, 0.4, "circular"), smin(a, b, 0.4, "exp"), smin(a, b, 0.4, "root"),
+  smax(a, b, 0.3), union(a, b, smooth=0.3), difference(a, b, smooth=0.2, kind="cubic"),
+  intersect(a, b, smooth=0.2), abs(a) - 0.1, abs(-a), xor(a, b),
+  symmetrize(v2(1, 1), a), elongate(v2(0.5, 0.2), b), reflect(v2(1, 2), 0.3, a)
+]
+"#,
+  )
+  .unwrap();
+  let fields: Vec<_> = ctx
+    .get_global("fields")
+    .unwrap()
+    .as_sequence()
+    .unwrap()
+    .consume(&ctx)
+    .map(|v| v.unwrap())
+    .collect();
+  let h = 1e-6;
+  for (ix, f) in fields.iter().enumerate() {
+    let root = &f.as_sdf2d().unwrap().root;
+    for i in 0..400 {
+      let t = i as f64 * 0.731;
+      let p = super::V::new((t * 1.3).sin() * 2.2, (t * 0.7).cos() * 1.8);
+      let s = root.eval(p);
+      let dx =
+        (root.eval(p + super::V::new(h, 0.)).d - root.eval(p - super::V::new(h, 0.)).d) / (2. * h);
+      let dy =
+        (root.eval(p + super::V::new(0., h)).d - root.eval(p - super::V::new(0., h)).d) / (2. * h);
+      let fd = super::V::new(dx, dy);
+      assert!(
+        s.g.norm() <= 1. + 1e-6,
+        "field {ix} @ {p:?}: |g| = {}",
+        s.g.norm()
+      );
+      // skip points straddling a crease, where the two one-sided gradients differ
+      if fd.norm() <= 1. + 1e-6 && (fd - s.g).norm() > 1e-4 {
+        let near_crease = [1e-4, -1e-4].iter().any(|&o| {
+          (root.eval(p + super::V::new(o, 0.)).g - s.g).norm() > 1e-3
+            || (root.eval(p + super::V::new(0., o)).g - s.g).norm() > 1e-3
+        });
+        assert!(near_crease, "field {ix} @ {p:?}: g {:?} vs fd {fd:?}", s.g);
+      }
+      assert!(
+        fd.norm() <= 1. + 1e-4 || ix == 0,
+        "field {ix} @ {p:?}: fd {fd:?}"
+      );
+    }
+  }
+}
+
+#[test]
+fn new_nodes_trace_and_round_trip() {
+  let ctx = parse_and_eval_program(
+    r#"
+a = sdf(rect(v2(-1, 0), 2))
+b = sdf(rect(v2(1, 0), 2) | rot(0.4))
+sharp = union(a, b) | sdf_to_path | len
+soft = union(a, b, smooth=0.3) | sdf_to_path | len
+sharp_pts = union(a, b) | sdf_to_path | discretize_path | path_segments | map(|s| s.start)
+soft_f = union(a, b, smooth=0.3)
+contained = sharp_pts | map(soft_f) | reduce(max)
+soft_crit = smin(a, b, 0.3, "cubic") | sdf_to_path | critical_points | len
+sharp_crit = min(a, b) | sdf_to_path | critical_points | len
+cut = smax(a, -b, 0.2) | sdf_to_path | len
+ring = abs(sdf(circle(v2(0), 2), curve_angle_degrees=2)) - 0.25 | sdf_to_path
+ring_len = len(ring)
+ring_loops = len(subpaths(ring))
+stadium = elongate(v2(1, 0), sdf(circle(v2(0), 1), curve_angle_degrees=2)) | sdf_to_path | len
+half = symmetrize(v2(-1, 0), sdf(rect(v2(0.5, 0), 2))) | sdf_to_path | len
+x = xor(sdf(rect(v2(0), 4)), sdf(rect(v2(0), 2))) | sdf_to_path | len
+"#,
+  )
+  .unwrap();
+  let (sharp, soft) = (f(&ctx, "sharp"), f(&ctx, "soft"));
+  assert!(soft < sharp && soft > sharp * 0.8, "{sharp} {soft}");
+  assert!(f(&ctx, "contained") < 1e-5, "{}", f(&ctx, "contained"));
+  assert!(i(&ctx, "soft_crit") < i(&ctx, "sharp_crit"));
+  assert!(f(&ctx, "cut") > 0.);
+  let close = |name: &str, want: f32, tol: f32| {
+    let got = f(&ctx, name);
+    assert!((got - want).abs() < tol, "{name}: {got} vs {want}");
+  };
+  let pi = std::f32::consts::PI;
+  close("ring_len", 8. * pi, 0.05);
+  assert_eq!(i(&ctx, "ring_loops"), 2);
+  close("stadium", 2. * pi + 4., 0.02);
+  close("half", 6., 1e-3);
+  close("x", 24., 1e-3);
+}

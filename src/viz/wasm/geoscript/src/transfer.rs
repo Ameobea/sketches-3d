@@ -1237,7 +1237,7 @@ mod tests {
 k = 2
 m = box(1) | compute_uvs(type="planar") | extrude(v3(0, 0.5, 0))
 tex = texture(8, 4, |uv| v3(uv.x, uv.y, uv.x * uv.y))
-sd = sdf(circle(v2(0), 2))
+sd = smin(sdf(circle(v2(0), 2)), elongate(v2(1, 0), symmetrize(v2(1, 0), abs(sdf(rect(v2(1), 1))) - 0.1)), 0.3, "circular")
 probe = |f| [f(v2(0.5, 0.25)), f(v2(3, 1))]
 data = {
   n: nil, i: 3, f: 1.5, a: v2(1, 2), b: v3(1, 2, 3), s: "hi", t: true,

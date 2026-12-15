@@ -22,6 +22,7 @@ use crate::{
     FUNCTION_ALIASES,
   },
   optimizer::optimize_synthesized_closure_body,
+  sdf2d::smooth::Blend,
   ty::AbstractType,
   type_infer::{infer_expr, TypeEnv},
   ArgType, Callable, Closure, ErrorStack, EvalCtx, Scope, Sym, Value, Vec2,
@@ -1279,6 +1280,154 @@ fn d_max(
   branch_select(cond, d[0].clone(), d[1].clone(), loc)
 }
 
+fn d_smin(
+  dcx: &mut DerivCtx,
+  a: &[Expr],
+  _p: &Expr,
+  d: &[Tangent],
+  loc: SourceLoc,
+) -> Result<Tangent, ErrorStack> {
+  d_smooth(dcx, a, d, loc, false)
+}
+
+fn d_smax(
+  dcx: &mut DerivCtx,
+  a: &[Expr],
+  _p: &Expr,
+  d: &[Tangent],
+  loc: SourceLoc,
+) -> Result<Tangent, ErrorStack> {
+  d_smooth(dcx, a, d, loc, true)
+}
+
+/// `w_a·da + (1 − w_a)·db`, with the weights from `sdf2d::smooth`.
+fn d_smooth(
+  dcx: &mut DerivCtx,
+  a: &[Expr],
+  d: &[Tangent],
+  loc: SourceLoc,
+  max: bool,
+) -> Result<Tangent, ErrorStack> {
+  let name = if max { "smax" } else { "smin" };
+  require_scalar(dcx, &a[0], name, loc)?;
+  require_scalar(dcx, &a[1], name, loc)?;
+  if !matches!(d[2], Tangent::Zero) {
+    return Err(dcx.err(
+      format!("autodiff: `{name}` with a non-constant `k` is not supported"),
+      loc,
+    ));
+  }
+  let kind = match a.get(3) {
+    None => Blend::Quad,
+    Some(Expr::Literal {
+      value: Value::String(s),
+      ..
+    }) => Blend::parse(s, name)?,
+    Some(_) => {
+      return Err(dcx.err(
+        format!("autodiff: `{name}`'s `kind` must be a constant string"),
+        loc,
+      ))
+    }
+  };
+  if matches!((&d[0], &d[1]), (Tangent::Zero, Tangent::Zero)) {
+    return Ok(Tangent::Zero);
+  }
+  let ctx = dcx.ctx;
+  let call = |f: &str, args: Vec<Expr>| builtin_call(ctx, f, args, loc);
+  let op = |op: BinOp, l: Expr, r: Expr| binop(op, l, r, loc);
+  let (av, bv, k) = (a[0].clone(), a[1].clone(), a[2].clone());
+  let x = dcx.tape_primal(
+    call("abs", vec![op(BinOp::Sub, av.clone(), bv.clone())]),
+    loc,
+  );
+  // weight of the larger operand
+  let w = match kind {
+    Blend::Exp => {
+      let e = op(
+        BinOp::Mul,
+        x,
+        op(BinOp::Div, fl(-std::f32::consts::LN_2, loc), k.clone()),
+      );
+      let e = dcx.tape_primal(call("exp", vec![e]), loc);
+      op(BinOp::Div, e.clone(), op(BinOp::Add, fl(1., loc), e))
+    }
+    Blend::Root => {
+      let kk = op(BinOp::Mul, k.clone(), fl(2., loc));
+      let r = op(
+        BinOp::Add,
+        op(BinOp::Mul, x.clone(), x.clone()),
+        op(BinOp::Mul, kk.clone(), kk),
+      );
+      let q = op(BinOp::Div, x, call("sqrt", vec![r]));
+      op(BinOp::Mul, fl(0.5, loc), op(BinOp::Sub, fl(1., loc), q))
+    }
+    _ => {
+      let kk = dcx.tape_primal(op(BinOp::Mul, k.clone(), fl(kind.scale() as f32, loc)), loc);
+      let h = op(
+        BinOp::Div,
+        call("max", vec![op(BinOp::Sub, kk.clone(), x), fl(0., loc)]),
+        kk,
+      );
+      let h = dcx.tape_primal(h, loc);
+      let hh = op(BinOp::Mul, h.clone(), h.clone());
+      match kind {
+        Blend::Quad => op(BinOp::Mul, h, fl(0.5, loc)),
+        Blend::Cubic => op(BinOp::Mul, hh, fl(0.5, loc)),
+        Blend::Quartic => op(
+          BinOp::Mul,
+          op(BinOp::Mul, hh, op(BinOp::Sub, fl(3., loc), h)),
+          fl(0.25, loc),
+        ),
+        _ => {
+          let r = op(
+            BinOp::Sub,
+            fl(1., loc),
+            op(
+              BinOp::Mul,
+              h.clone(),
+              op(BinOp::Sub, h.clone(), fl(2., loc)),
+            ),
+          );
+          let q = op(
+            BinOp::Div,
+            op(BinOp::Sub, fl(1., loc), h),
+            call("sqrt", vec![r]),
+          );
+          op(BinOp::Mul, fl(0.5, loc), op(BinOp::Sub, fl(1., loc), q))
+        }
+      }
+    }
+  };
+  let w = dcx.tape_primal(
+    Expr::Conditional {
+      cond: Box::new(op(BinOp::Lte, k, fl(0., loc))),
+      then: Box::new(fl(0., loc)),
+      else_if_exprs: vec![],
+      else_expr: Some(Box::new(w)),
+      loc,
+    },
+    loc,
+  );
+  let a_wins = op(if max { BinOp::Gte } else { BinOp::Lte }, av, bv);
+  let wa = dcx.tape_primal(
+    Expr::Conditional {
+      cond: Box::new(a_wins),
+      then: Box::new(op(BinOp::Sub, fl(1., loc), w.clone())),
+      else_if_exprs: vec![],
+      else_expr: Some(Box::new(w)),
+      loc,
+    },
+    loc,
+  );
+  let wb = op(BinOp::Sub, fl(1., loc), wa.clone());
+  Ok(t_add(
+    t_scale(wa, d[0].clone(), loc),
+    t_scale(wb, d[1].clone(), loc),
+    loc,
+  ))
+}
+
 fn d_clamp(
   dcx: &mut DerivCtx,
   a: &[Expr],
@@ -1655,6 +1804,8 @@ static DERIV_RULES: phf::Map<&'static str, DerivRule> = phf::phf_map! {
   "min" => d_min,
   "max" => d_max,
   "clamp" => d_clamp,
+  "smin" => d_smin,
+  "smax" => d_smax,
   "smoothstep" => d_smoothstep,
   "linearstep" => d_linearstep,
   "atan2" => d_atan2,
@@ -2106,6 +2257,27 @@ cyl_dv = deriv(cyl, vec2(0, 1))
           (fd - an).abs() < 3e-2,
           "rule `{body}` @ {x}: analytic {an} vs finite-diff {fd}"
         );
+      }
+    }
+  }
+
+  #[test]
+  fn test_smooth_min_max_rules() {
+    let h = 1e-3f32;
+    for kind in ["quad", "cubic", "quartic", "circular", "exp", "root"] {
+      for f in ["smin", "smax"] {
+        let src =
+          format!("f = |x: float| {f}(x * x, 1 - x * 0.5, 0.3, \"{kind}\")\ndf = deriv(f, 1.0)");
+        let ctx = parse_and_eval_program(&src).unwrap();
+        let (fv, df) = (ctx.get_global("f").unwrap(), ctx.get_global("df").unwrap());
+        for x in [-2., -1.3, 0.2, 0.7, 0.85, 1.5] {
+          let fd = (call_scalar(&ctx, &fv, x + h) - call_scalar(&ctx, &fv, x - h)) / (2. * h);
+          let an = call_scalar(&ctx, &df, x);
+          assert!(
+            (fd - an).abs() < 2e-2,
+            "{src} @ {x}: analytic {an} vs finite-diff {fd}"
+          );
+        }
       }
     }
   }

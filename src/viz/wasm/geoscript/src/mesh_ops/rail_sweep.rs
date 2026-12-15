@@ -59,13 +59,25 @@ pub struct SpineFrame {
   pub binormal: Vec3,
 }
 
-/// Coincident consecutive points have no direction; they borrow the nearest valid tangent.
-fn calculate_tangents(points: &[Vec3]) -> Vec<Vec3> {
+/// Central differences, so each ring bisects the turn at its point; a closed spine wraps (past
+/// its duplicated endpoint, if any) and an open one is one-sided at its ends. Coincident
+/// neighbors have no direction; they borrow the nearest valid tangent.
+fn calculate_tangents(points: &[Vec3], closed: bool) -> Vec<Vec3> {
   let n = points.len();
+  let dup = duplicates_endpoint(points, closed) as usize;
   let raw: Vec<Option<Vec3>> = (0..n)
     .map(|i| {
-      let (a, b) = if i == n - 1 { (i - 1, i) } else { (i, i + 1) };
-      (points[b] - points[a]).try_normalize(1e-12)
+      let prev = match i {
+        0 if closed => n - 1 - dup,
+        0 => 0,
+        _ => i - 1,
+      };
+      let next = match i {
+        _ if i + 1 < n => i + 1,
+        _ if closed => dup,
+        _ => i,
+      };
+      (points[next] - points[prev]).try_normalize(1e-12)
     })
     .collect();
   let mut last = raw.iter().flatten().next().copied().unwrap_or(Vec3::y());
@@ -76,6 +88,22 @@ fn calculate_tangents(points: &[Vec3]) -> Vec<Vec3> {
       last
     })
     .collect()
+}
+
+/// An inclusively-sampled closed spine repeats its first point at the end.
+fn duplicates_endpoint(points: &[Vec3], closed: bool) -> bool {
+  let n = points.len();
+  closed
+    && n >= 3
+    && (points[0] - points[n - 1]).norm_squared()
+      < 1e-6 * (points[1] - points[0]).norm_squared().max(1e-12)
+}
+
+/// Without `split_seams` a duplicated end ring is dropped and the closing stitch joins the
+/// second-to-last ring to the first: a kept copy only differs in U, which stops the render weld,
+/// so the seam would shade from one side.
+fn drops_end_ring(points: &[Vec3], closed: bool, split_seams: bool) -> bool {
+  !split_seams && points.len() >= 4 && duplicates_endpoint(points, closed)
 }
 
 pub(crate) fn calculate_spine_frames(
@@ -90,23 +118,9 @@ pub(crate) fn calculate_spine_frames(
     )));
   }
 
-  let mut tangents = calculate_tangents(points);
+  let tangents = calculate_tangents(points, closed);
   let n = points.len();
-  // Inclusively-sampled closed spines duplicate the endpoint; both end rings must share a
-  // wrap-aware tangent so they live in the same plane and the holonomy correction below can
-  // close the frame exactly.
-  let dup_end = closed
-    && n >= 3
-    && (points[0] - points[n - 1]).norm_squared()
-      < 1e-6 * (points[1] - points[0]).norm_squared().max(1e-12);
-  if dup_end {
-    let wrap = points[1] - points[n - 2];
-    if wrap.norm_squared() > FRAME_EPSILON {
-      let t = wrap.normalize();
-      tangents[0] = t;
-      tangents[n - 1] = t;
-    }
-  }
+  let dup_end = duplicates_endpoint(points, closed);
   let mut frames = Vec::with_capacity(points.len());
 
   match frame_mode {
@@ -228,6 +242,7 @@ fn apply_twist(normal: Vec3, binormal: Vec3, twist: f32) -> (Vec3, Vec3) {
 
 /// One profile loop (subpath) within a ring's vertex run. Single-subpath profiles have exactly
 /// one; disjoint or nested (holed) profiles have several, stored in sampler subpath order.
+#[derive(Clone)]
 struct LoopInfo {
   start: usize,
   count: usize,
@@ -1257,7 +1272,8 @@ pub fn rail_sweep(
   let mut u_arclen = 0f32;
   let mut prev_center: Option<Vec3> = None;
 
-  for (u_ix, frame) in frames.iter().enumerate() {
+  let n_rings = frames.len() - drops_end_ring(spine_points, closed, split_seams) as usize;
+  for (u_ix, frame) in frames.iter().enumerate().take(n_rings) {
     if let Some(pc) = prev_center {
       u_arclen += (frame.center - pc).norm();
     }
@@ -1463,7 +1479,8 @@ fn rail_sweep_dynamic(
   let mut ring_contexts: Vec<RingContext> = Vec::with_capacity(frames.len());
   let mut u_arclen = 0f32;
   let mut prev_center: Option<Vec3> = None;
-  for (u_ix, frame) in frames.iter().enumerate() {
+  let n_rings = frames.len() - drops_end_ring(spine_points, closed, split_seams) as usize;
+  for (u_ix, frame) in frames.iter().enumerate().take(n_rings) {
     if let Some(pc) = prev_center {
       u_arclen += (frame.center - pc).norm();
     }
@@ -1545,8 +1562,35 @@ fn rail_sweep_dynamic(
   let mut tangents: Vec<Vec3> = Vec::new();
   let mut indices: Vec<u32> = Vec::new();
 
+  // A kept duplicated end ring copies the first exactly: re-sampling the profile there differs by
+  // float noise, leaving a seam that misses the normal averaging.
+  let dup_ix =
+    (split_seams && duplicates_endpoint(spine_points, closed)).then(|| ring_contexts.len() - 1);
   let mut sampled_rings: Vec<RingInfo> = Vec::with_capacity(ring_contexts.len());
   for (u_ix, ring) in ring_contexts.into_iter().enumerate() {
+    if Some(u_ix) == dup_ix {
+      let first = &sampled_rings[0];
+      let lo = first.loops.iter().map(|l| l.start).min().unwrap();
+      let hi = first.loops.iter().map(|l| l.start + l.count).max().unwrap();
+      let shift = verts.len() - lo;
+      verts.extend_from_within(lo..hi);
+      tangents.extend_from_within(lo..hi);
+      for i in lo..hi {
+        uvs.push([ring.u_arclen, uvs[i][1]]);
+      }
+      let loops = (first.loops.iter())
+        .map(|l| LoopInfo {
+          start: l.start + shift,
+          ..l.clone()
+        })
+        .collect();
+      sampled_rings.push(RingInfo {
+        loops,
+        cap_frame: ring.cap_frame.clone(),
+        sharp: ring.profile_data.sharp,
+      });
+      continue;
+    }
     // Single-loop collapse to a shared apex vertex (cones/tips).
     if ring.collapsed {
       let start = verts.len();
@@ -3000,6 +3044,67 @@ mod tests {
       worst < 1.,
       "smooth profile seam should stay smooth, worst angle {worst}°"
     );
+  }
+
+  /// Without `split_seams`, a closed spine's duplicated end ring is dropped so the sweep closes on
+  /// itself: watertight, every vertex shared.
+  #[test]
+  fn closed_sweep_without_split_seams_is_watertight() {
+    for profile in [
+      "profile=circle(v2(0), 1)",
+      "dynamic_profile=|u| circle(v2(0), 1 + sin(u * tau) * 0.5) | rot(u * tau)",
+    ] {
+      let src = format!(
+        "rail_sweep(spine_resolution=33, ring_resolution=12, spine=|u| {{ t = u * tau\n \
+         v3(cos(t), 0, sin(t)) * 4 }}, {profile}, closed=true) | render"
+      );
+      let ctx = crate::parse_and_eval_program(&src).unwrap();
+      let binding = ctx.rendered_meshes.into_inner();
+      let mesh = &binding[0].mesh.mesh;
+      assert_eq!(mesh.vertices.len(), 32 * 12, "{profile}");
+      mesh.check_is_manifold::<true>().unwrap();
+    }
+  }
+
+  /// A closed spine's duplicated end ring is a bit-exact copy of the first even when re-evaluating
+  /// the dynamic profile at `u = 1` would differ by float noise, so the seam's normals average.
+  #[test]
+  fn closed_dynamic_sweep_end_ring_matches_first() {
+    let src = r#"
+rail_sweep(
+  spine_resolution=9,
+  ring_resolution=12,
+  spine=|u| { t = u * tau
+    v3(cos(t), 0, sin(t)) * 4 },
+  dynamic_profile=|u| circle(v2(0), 1 + sin(u * tau) * 0.5) | rot(u * tau + 0.3),
+  closed=true,
+  split_seams=true,
+) | render
+"#;
+    let ctx = crate::parse_and_eval_program(src).unwrap();
+    let binding = ctx.rendered_meshes.into_inner();
+    let mesh = &binding[0].mesh.mesh;
+    let mut by_pos: FxHashMap<[u32; 3], usize> = FxHashMap::default();
+    for v in mesh.vertices.values() {
+      let p = v.position;
+      *by_pos
+        .entry([p.x.to_bits(), p.y.to_bits(), p.z.to_bits()])
+        .or_default() += 1;
+    }
+    let seam: Vec<_> = (mesh.vertices.values())
+      .filter(|v| v.position.z.abs() < 1e-3 && v.position.x > 0.)
+      .collect();
+    assert!(seam.len() >= 24, "{}", seam.len());
+    for v in seam {
+      let p = v.position;
+      assert!(
+        by_pos[&[p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]] >= 2,
+        "{p:?}"
+      );
+    }
+    for g in coincident_normal_groups(mesh) {
+      assert!(max_pairwise_angle_deg(&g) < 1., "{g:?}");
+    }
   }
 
   #[test]

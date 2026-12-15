@@ -30,7 +30,7 @@ use crate::{
   cell_noise::{self as cn, Vor, N_OUT},
   get_args, noise_batch,
   path::PathFn,
-  sdf2d::{SdfFn, SyncSdf},
+  sdf2d::{smooth::Blend, SdfFn, SyncSdf},
   seq::EagerSeq,
   seq_as_eager,
   ty::TypeHint,
@@ -2451,6 +2451,8 @@ impl<'a> Compiler<'a> {
       "max",
       "clamp",
       "smoothstep",
+      "smin",
+      "smax",
       "lerp",
       "len",
       "dot",
@@ -2657,6 +2659,17 @@ impl<'a> Compiler<'a> {
             .into_iter()
             .collect(),
         ))
+      }
+      ("smin" | "smax", 0) => {
+        let (a, b, k) = (arg(self, 0), arg(self, 1), arg(self, 2));
+        let kind = arg(self, 3);
+        let kind = self.plan_str(&kind, "kind", loc)?;
+        let Ok(kind) = Blend::parse(&kind, name) else {
+          return bail("unknown smooth-min `kind`", loc);
+        };
+        let (a, b, k) = (self.chan(&a, 0), self.chan(&b, 0), self.chan(&k, 0));
+        let s = self.lower_smooth(kind, *name == "smax", a, b, k);
+        Ok(VV::num([s].into_iter().collect()))
       }
       ("atan2", 1) => {
         let v = arg(self, 0);
@@ -3539,6 +3552,78 @@ impl<'a> Compiler<'a> {
       rix,
     }));
     Ok(dst.map(Src::Reg))
+  }
+
+  /// `sdf2d::smooth::smooth_f32`, op for op.
+  fn lower_smooth(&mut self, kind: Blend, max: bool, a: Src, b: Src, k: Src) -> Src {
+    let c = Src::Const;
+    let mut op = |kind, a, b| self.push_op(kind, a, b, c(0.));
+    let (a, b) = if max {
+      (op(OpKind::Neg, a, c(0.)), op(OpKind::Neg, b, c(0.)))
+    } else {
+      (a, b)
+    };
+    let m = op(OpKind::Min, a, b);
+    let x = op(OpKind::Sub, a, b);
+    let x = op(OpKind::Abs, x, c(0.));
+    let s = match kind {
+      Blend::Exp => {
+        let e = op(OpKind::Div, c(-(std::f64::consts::LN_2 as f32)), k);
+        let e = op(OpKind::Mul, x, e);
+        let e = op(OpKind::Exp, e, c(0.));
+        let e = op(OpKind::Add, c(1.), e);
+        let e = op(OpKind::Log2, e, c(0.));
+        let e = op(OpKind::Mul, k, e);
+        op(OpKind::Sub, m, e)
+      }
+      Blend::Root => {
+        let kk = op(OpKind::Mul, k, c(2.));
+        let (xx, kk) = (op(OpKind::Mul, x, x), op(OpKind::Mul, kk, kk));
+        let r = op(OpKind::Add, xx, kk);
+        let r = op(OpKind::Sqrt, r, c(0.));
+        let ab = op(OpKind::Add, a, b);
+        let s = op(OpKind::Sub, ab, r);
+        op(OpKind::Mul, c(0.5), s)
+      }
+      _ => {
+        let kk = op(OpKind::Mul, k, c(kind.scale() as f32));
+        let h = op(OpKind::Sub, kk, x);
+        let h = op(OpKind::Max, h, c(0.));
+        let h = op(OpKind::Div, h, kk);
+        let hh = op(OpKind::Mul, h, h);
+        let p = match kind {
+          Blend::Quad => op(OpKind::Mul, hh, c(0.25)),
+          Blend::Cubic => {
+            let p = op(OpKind::Mul, hh, h);
+            op(OpKind::Mul, p, c(1. / 6.))
+          }
+          Blend::Quartic => {
+            let p = op(OpKind::Mul, hh, h);
+            let q = op(OpKind::Sub, c(4.), h);
+            let p = op(OpKind::Mul, p, q);
+            op(OpKind::Mul, p, c(1. / 16.))
+          }
+          _ => {
+            let r = op(OpKind::Sub, h, c(2.));
+            let r = op(OpKind::Mul, h, r);
+            let r = op(OpKind::Sub, c(1.), r);
+            let r = op(OpKind::Sqrt, r, c(0.));
+            let p = op(OpKind::Add, c(1.), h);
+            let p = op(OpKind::Sub, p, r);
+            op(OpKind::Mul, c(0.5), p)
+          }
+        };
+        let p = op(OpKind::Mul, kk, p);
+        op(OpKind::Sub, m, p)
+      }
+    };
+    let off = op(OpKind::Lte, k, c(0.));
+    let s = self.push_op(OpKind::Select, off, m, s);
+    if max {
+      self.push_op(OpKind::Neg, s, c(0.), c(0.))
+    } else {
+      s
+    }
   }
 
   /// A string uniform the plan's structure depends on, pinned unless it's a literal.
@@ -8166,6 +8251,26 @@ mod tests {
     scalar_ctx.tex_vectorize.no_vectorize.set(true);
     crate::parse_and_eval_program_with_ctx(src.to_string(), &scalar_ctx, false).unwrap();
     (vec_ctx, scalar_ctx)
+  }
+
+  #[test]
+  fn smooth_min_max_bit_identical() {
+    let mut src = String::from("ks = [\"exp\", \"root\"]\n");
+    for (i, kind) in ["quad", "cubic", "quartic", "circular", "exp", "root"]
+      .iter()
+      .enumerate()
+    {
+      src += &format!(
+        "texture(24, 20, |uv| v3(smin(uv.x * 2. - 1., uv.y - 0.5, 0.3, \"{kind}\"), smax(uv.x, 1. \
+         - uv.y, uv.x * 0.4 - 0.1, \"{kind}\"), smin(uv.y, uv.y, 0.2, \"{kind}\"))) | \
+         render_texture(name=\"t{i}\")\n"
+      );
+    }
+    src += "texture(24, 20, |uv| smin(uv.x, uv.y, 0.25) + smax(uv.x, uv.y, 0.1, ks[1])) | \
+            render_texture(name=\"d\")\n";
+    let (vec_ctx, scalar_ctx) = eval_both(&src);
+    assert_identical_outputs(&vec_ctx, &scalar_ctx);
+    assert_vectorized(&vec_ctx);
   }
 
   /// A captured mesh's `sdf` runs as one batched BVH query, matching the scalar path bit-for-bit

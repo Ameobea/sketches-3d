@@ -243,6 +243,12 @@ pub const DEFS: &[FnDef] = &[
         "Component-wise absolute value of a Vec4",
         args![arg("value", "vec4"),]
       ),
+      sig(
+        "sdf2d",
+        "Unsigned field: zero on the outline and positive on both sides.  `abs(f) - t` is a shell \
+         of thickness `2 * t` around `f`'s outline.",
+        args![arg("value", "sdf2d"),]
+      ),
     ]),
   def("signum")
     .imp(imp!(signum_impl(def_ix, arg_refs, args, kwargs)))
@@ -1000,6 +1006,83 @@ pub const DEFS: &[FnDef] = &[
         "sdf2d",
         "Union: inside wherever either field is.",
         args![arg("a", "sdf2d"), arg("b", "sdf2d"),]
+      ),
+    ]),
+  def("smin")
+    .imp(imp!(sdf2d::smin_impl(def_ix, arg_refs, args, kwargs)))
+    .sigs(sigs![
+      sig(
+        "float",
+        "Smooth min: `min(a, b)` with the corner rounded off wherever `a` and `b` are within `k` \
+         of each other, lower by at most `k` (exactly `k` where `a == b`).  The polynomial kinds \
+         equal `min(a, b)` exactly once `abs(a - b) >= k * 4` (quad), `* 6` (cubic), `* 16/3` \
+         (quartic) or `* 3.41` (circular); `exp` and `root` blend everywhere.  Smooth in `a` and \
+         `b`: it adds no crease where `a == b`, unlike the same formula written out with `min` \
+         and `abs`.",
+        args![
+          arg("a", "num"),
+          arg("b", "num"),
+          arg("k", "num").doc("Blend width, in the units of `a` and `b`; `<= 0` is a plain `min`."),
+          arg("kind", "str")
+            .default(|| Value::String("quad".to_owned()))
+            .doc(
+              "Blend profile, after Quilez: `\"quad\"` (C1), `\"cubic\"` (C2), `\"quartic\"` (C2, \
+               flatter), `\"circular\"` (a circular fillet of radius `k` between perpendicular \
+               edges), `\"exp\"` and `\"root\"` (C-infinity, never exactly `min`)."
+            ),
+        ]
+      ),
+      sig(
+        "sdf2d",
+        "Smooth union of two fields: the corners where their outlines meet are filleted over a \
+         width of `k`.  The result stays an `sdf2d`.  ",
+        args![
+          arg("a", "sdf2d"),
+          arg("b", "sdf2d"),
+          arg("k", "num").doc("Blend width; `<= 0` is a plain `min`."),
+          arg("kind", "str")
+            .default(|| Value::String("quad".to_owned()))
+            .doc("Blend profile; see the numeric overload."),
+        ]
+      ),
+    ]),
+  def("smax")
+    .imp(imp!(sdf2d::smax_impl(def_ix, arg_refs, args, kwargs)))
+    .sigs(sigs![
+      sig(
+        "float",
+        "Smooth max: `max(a, b)` with the corner rounded off wherever `a` and `b` are within `k` \
+         of each other, higher by at most `k` (exactly `k` where `a == b`).  The polynomial kinds \
+         equal `max(a, b)` exactly once `abs(a - b) >= k * 4` (quad), `* 6` (cubic), `* 16/3` \
+         (quartic) or `* 3.41` (circular); `exp` and `root` blend everywhere.  Smooth in `a` and \
+         `b`: it adds no crease where `a == b`, unlike the same formula written out with `max` \
+         and `abs`.",
+        args![
+          arg("a", "num"),
+          arg("b", "num"),
+          arg("k", "num").doc("Blend width, in the units of `a` and `b`; `<= 0` is a plain `max`."),
+          arg("kind", "str")
+            .default(|| Value::String("quad".to_owned()))
+            .doc(
+              "Blend profile, after Quilez: `\"quad\"` (C1), `\"cubic\"` (C2), `\"quartic\"` (C2, \
+               flatter), `\"circular\"` (a circular fillet of radius `k` between perpendicular \
+               edges), `\"exp\"` and `\"root\"` (C-infinity, never exactly `max`)."
+            ),
+        ]
+      ),
+      sig(
+        "sdf2d",
+        "Smooth intersection of two fields: the corners where their outlines meet are filleted \
+         over a width of `k`.  The result stays an `sdf2d`.  `smax(a, -b, k)` is a smooth \
+         difference.",
+        args![
+          arg("a", "sdf2d"),
+          arg("b", "sdf2d"),
+          arg("k", "num").doc("Blend width; `<= 0` is a plain `max`."),
+          arg("kind", "str")
+            .default(|| Value::String("quad".to_owned()))
+            .doc("Blend profile; see the numeric overload."),
+        ]
       ),
     ]),
   def("clamp")
