@@ -242,25 +242,42 @@ impl Piece {
     // bounds on `|g'|` and `|g''|`
     let lip = al.abs() + be.abs() + 2. * (ga.abs() + de.abs());
     let lip2 = al.abs() + be.abs() + 4. * (ga.abs() + de.abs());
+    let mut consider = |t: f64| {
+      let u = (t - th.x) / (th.y - th.x);
+      let q = self.eval3(u).0;
+      let d2 = (x - q).norm_squared();
+      if d2 < best.0 {
+        *best = (d2, u, q);
+      }
+    };
     let (lo, hi) = (th.x.min(th.y), th.x.max(th.y));
-    let mut stack = vec![(lo, g(lo).0, hi, g(hi).0)];
-    while let Some((ta, ga_, tb, gb)) = stack.pop() {
+    let mut stack = [(0f64, 0f64, 0f64, 0f64); 64];
+    stack[0] = (lo, g(lo).0, hi, g(hi).0);
+    let mut sp = 1usize;
+    while sp > 0 {
+      sp -= 1;
+      let (ta, ga_, tb, gb) = stack[sp];
       let (tm, w) = (0.5 * (ta + tb), tb - ta);
       let (gm, dm) = g(tm);
       // `g` is monotone here, so it has at most the one zero its end signs show
-      if dm.abs() > lip2 * 0.5 * w || w < 1e-9 * (1. + hi.abs()) {
+      if dm.abs() > lip2 * 0.5 * w || w < 1e-9 * (1. + hi.abs()) || sp + 2 > stack.len() {
+        if ga_ == 0. {
+          consider(ta);
+        }
+        if gb == 0. {
+          consider(tb);
+        }
         if ga_ < 0. && gb > 0. {
-          let t = bracketed_root(g, ta, tb, ta + w * ga_ / (ga_ - gb));
-          let u = (t - th.x) / (th.y - th.x);
-          let q = self.eval3(u).0;
-          let d2 = (x - q).norm_squared();
-          if d2 < best.0 {
-            *best = (d2, u, q);
-          }
+          consider(bracketed_root(g, ta, tb, ta + w * ga_ / (ga_ - gb)));
         }
       } else if (ga_ > 0.) != (gb > 0.) || ga_.abs() + gb.abs() <= lip * w {
-        stack.push((ta, ga_, tm, gm));
-        stack.push((tm, gm, tb, gb));
+        // a zero exactly at the cut can sit on the shared endpoint of both halves
+        if gm == 0. {
+          consider(tm);
+        }
+        stack[sp] = (ta, ga_, tm, gm);
+        stack[sp + 1] = (tm, gm, tb, gb);
+        sp += 2;
       }
     }
   }
@@ -696,6 +713,9 @@ impl Leaf {
           if closed && pts.len() > 1 && (pts[0] - pts[pts.len() - 1]).norm() <= 1e-12 {
             pts.pop();
           }
+          if pts.len() < 2 {
+            return (Vec::new(), closed);
+          }
           let n = if closed { pts.len() } else { pts.len() - 1 };
           let pieces = (0..n).map(|i| Piece::line(pts[i], pts[(i + 1) % pts.len()]));
           (pieces.collect(), closed)
@@ -878,9 +898,22 @@ impl Leaf {
       (p - q) * (s / d)
     } else {
       let t = pc.tangent(u, q);
-      let n = V::new(t.y, -t.x).normalize();
-      let probe = n * (1e-7 * (self.hi - self.lo).max());
-      if self.inside(p + probe) && !self.inside(p - probe) {
+      let n = V::new(t.y, -t.x)
+        .try_normalize(1e-12)
+        .unwrap_or_else(V::zeros);
+      let mut step = 1e-7 * (self.hi - self.lo).max().max(1e-12);
+      let mut flipped = false;
+      for _ in 0..6 {
+        let probe = n * step;
+        let a = self.inside(p + probe);
+        let b = self.inside(p - probe);
+        if a != b {
+          flipped = a;
+          break;
+        }
+        step *= 0.1;
+      }
+      if flipped {
         -n
       } else {
         n

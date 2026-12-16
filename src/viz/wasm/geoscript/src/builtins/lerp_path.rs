@@ -71,7 +71,16 @@ pub(crate) fn align_one(p: &Rc<Path>, r: &Rc<Path>, ctx: &EvalCtx) -> Result<Rc<
     return Ok(Rc::clone(p));
   }
   let ts: Vec<f32> = (0..N).map(|i| i as f32 / N as f32).collect();
-  let (a, b) = (p.eval_many(&ts, ctx)?, r.eval_many(&ts, ctx)?);
+  let (mut a, mut b) = (p.eval_many(&ts, ctx)?, r.eval_many(&ts, ctx)?);
+  // Mean-center so alignment is translation-invariant and avoids f32 cancellation far from origin.
+  let mean_a = a.iter().copied().sum::<crate::Vec2>() / N as f32;
+  let mean_b = b.iter().copied().sum::<crate::Vec2>() / N as f32;
+  for v in &mut a {
+    *v -= mean_a;
+  }
+  for v in &mut b {
+    *v -= mean_b;
+  }
   let score: Vec<f32> = (0..N)
     .map(|j| (0..N).map(|i| a[(i + j) % N].dot(&b[i])).sum())
     .collect();

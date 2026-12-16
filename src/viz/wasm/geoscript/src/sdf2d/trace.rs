@@ -165,7 +165,12 @@ fn circle_crossings(field: &Field, p: V, r: f64) -> Option<Vec<(f64, bool)>> {
   // an unresolved sliver is harmless when it only abuts a crossing that was found
   pending
     .iter()
-    .all(|t| out.iter().any(|(c, _)| (t - c).abs() < 1e-3))
+    .all(|t| {
+      out.iter().any(|(c, _)| {
+        let d = (t - c).abs();
+        d.min(TAU - d) < 1e-3
+      })
+    })
     .then_some(out)
 }
 
@@ -293,6 +298,9 @@ impl Tracer<'_> {
       return Err(());
     };
     let sm = self.field.full(mid);
+    if sm.g.norm() < FLAT_GRAD {
+      return Err(());
+    }
     let e = (q - p) / len;
     let same = sp.feat == sm.feat && sm.feat == sq.feat;
     let along = [sp.g, sm.g, sq.g].map(|g| tangent(g).dot(&e));
@@ -333,13 +341,14 @@ impl Tracer<'_> {
     // it keeps missing, so the loop is whatever lies between the two visits
     let mut visited: FxHashMap<(u64, u64), usize> = FxHashMap::default();
     let (mut p, mut sp) = (seed, s0);
+    let mut prev_r = self.h;
     loop {
       if self.field.evals.get() > budget() {
         return Err(TraceError::Budget);
       }
       // largest step whose circle holds a single arc of the outline (one way in, one way out)
       // and whose chord refines cleanly
-      let mut r = if ends.len() == 1 {
+      let max_r = if ends.len() == 1 {
         first.min(self.h)
       } else {
         let mut far = 0f64;
@@ -351,6 +360,12 @@ impl Tracer<'_> {
         }
         self.h.min(0.999 * far)
       };
+      let mut r = if ends.len() == 1 {
+        max_r
+      } else {
+        max_r.min(2. * prev_r)
+      };
+      let mut retried_full = r >= max_r;
       let n0 = self.pts.len();
       let (q, sq) = loop {
         let theta = loop {
@@ -361,6 +376,11 @@ impl Tracer<'_> {
           }
           r *= 0.5;
           if r < 64. * self.eps_len {
+            if !retried_full {
+              retried_full = true;
+              r = max_r;
+              continue;
+            }
             return Err(if self.field.full(p).g.norm() < FLAT_GRAD {
               TraceError::Flat(p)
             } else {
@@ -381,6 +401,7 @@ impl Tracer<'_> {
         self.pts.truncate(n0);
         r *= 0.5;
       };
+      prev_r = r.max(1e-3 * self.h);
       self.emit(q, sq.g);
       ends.push(q);
       let from = n0.saturating_sub(1).max(1)..self.pts.len() - 1;
@@ -469,9 +490,10 @@ fn collapse(pts: &[Pt], tol: f64, crease: f64) -> Vec<Pt> {
       if gs.len() > 1 {
         let ((i0, ga), (i1, gb)) = (gs[0], gs[gs.len() - 1]);
         let (ta, tb) = (V::new(-ga.y, ga.x), V::new(-gb.y, gb.x));
-        let min_den = 1e-9 * ta.norm() * tb.norm();
+        let (na, nb) = (ta.norm(), tb.norm());
+        let min_den = 1e-9 * na * nb;
         if let Some((sa, sb)) = tangent_meet(pts[i0].x, ta, pts[i1].x, tb, min_den) {
-          if sa >= 0. && sb <= 0. {
+          if sa >= 0. && sb <= 0. && sa * na <= 4. * tol && -sb * nb <= 4. * tol {
             x = pts[i0].x + ta * sa;
           }
         }
@@ -625,6 +647,9 @@ pub(crate) fn trace(
   crease: f64,
   opts: &Opts,
 ) -> Result<Vec<Loop>, TraceError> {
+  if lo.x > hi.x || lo.y > hi.y {
+    return Err(TraceError::Empty);
+  }
   let scale = (hi - lo).max();
   if !(scale > 0.) {
     return Err(TraceError::Empty);
@@ -799,16 +824,19 @@ fn attempt(
   // loops traced twice, kept only so their cells count as covered
   let mut ghosts: Vec<bool> = Vec::new();
   let mut index = SegIndex::default();
-  // on a traced loop: near one of its segments, with the outline facing the same way there (the
-  // two sides of a thin wall or ring are near each other but face apart)
+  // on a traced loop: near one of its segments (within that segment's own sag bound), with the
+  // outline facing the same way there (the two sides of a thin wall or ring are near each other
+  // but face apart)
+  let seg_tol = |len: f64| (5e-4 * scale).max(2. * sag_ratio * len);
   let on_loop = |seed: V, g: V, loops: &[Vec<Pt>], index: &SegIndex| {
     index.near(grid.cell(seed), ring).any(|id| {
       let (a, b) = seg(loops, id);
       let e = b - a;
-      seg_dist(seed, a, b) < dup_tol && V::new(e.y, -e.x).dot(&g) > 0.
+      seg_dist(seed, a, b) < seg_tol(e.norm()) && V::new(e.y, -e.x).dot(&g) > 0.
     })
   };
   let trace_from = |seed: V,
+                    first: f64,
                     loops: &mut Vec<Vec<Pt>>,
                     ghosts: &mut Vec<bool>,
                     index: &mut SegIndex|
@@ -823,7 +851,7 @@ fn attempt(
       pts: Vec::new(),
       step_start: 0,
     };
-    tracer.run(seed, cs)?;
+    tracer.run(seed, first)?;
     let pts = snap_micro(
       &collapse(&tracer.pts, 1e-6 * scale, crease),
       1e-4 * scale,
@@ -832,7 +860,7 @@ fn attempt(
     if pts.len() < 3 {
       return Ok(false);
     }
-    let dup = duplicate_of(&pts, loops, ghosts, 2. * dup_tol);
+    let dup = duplicate_of(&pts, loops, ghosts, 5e-4 * scale, 2. * sag_ratio);
     // a simple loop turns once; more means the walk lapped it, cutting part of it short
     let lapped = turns(&pts).abs() != 1;
     index.add(grid, loops.len(), &pts);
@@ -844,7 +872,7 @@ fn attempt(
     if let Some(seed) = project(field, hint, 1e-12 * scale) {
       let g = field.full(seed).g;
       if !on_loop(seed, g, &loops, &index)
-        && trace_from(seed, &mut loops, &mut ghosts, &mut index)?
+        && trace_from(seed, cs, &mut loops, &mut ghosts, &mut index)?
         && !last
       {
         return Ok(None);
@@ -876,12 +904,14 @@ fn attempt(
         .entry(k)
         .or_insert_with(|| field.full(grid.corner(k)))
     });
+    let mut any_sign_change = false;
     for k in 0..4 {
       let (ka, kb) = (ks[k], ks[(k + 1) % 4]);
       // an edge shared with a cell already visited is checked again, but then found covered
       if (fv[k].d > 0.) == (fv[(k + 1) % 4].d > 0.) {
         continue;
       }
+      any_sign_change = true;
       let (a, b) = (grid.corner(ka), grid.corner(kb));
       // the cell on the edge's other side
       let other = [(0, -1), (1, 0), (0, 1), (-1, 0)][k];
@@ -898,8 +928,58 @@ fn attempt(
       if on_loop(seed, field.full(seed).g, &loops, &index) {
         continue;
       }
-      if trace_from(seed, &mut loops, &mut ghosts, &mut index)? && !last {
+      if trace_from(seed, cs, &mut loops, &mut ghosts, &mut index)? && !last {
         return Ok(None);
+      }
+    }
+    // A thin stroke or tiny hole narrower than `cs` can hide inside one cell with all four
+    // corners sharing a sign, but the field must have a local extremum inside it, so corner
+    // gradients oppose. Subdivide only those uncrossed cells down to `cs / 16`.
+    if !warm
+      && !any_sign_change
+      && !index.cells.contains_key(&cell)
+      && (fv[0].g.dot(&fv[2].g) < 0.
+        || fv[1].g.dot(&fv[3].g) < 0.
+        || fv[0].g.dot(&fv[1].g) < 0.
+        || fv[1].g.dot(&fv[2].g) < 0.
+        || fv[2].g.dot(&fv[3].g) < 0.
+        || fv[3].g.dot(&fv[0].g) < 0.)
+    {
+      let cell_lo = grid.corner(cell);
+      let mut sub = vec![(cell_lo, cs)];
+      let min_sub = cs / 16.;
+      let want_sign = fv[0].d > 0.;
+      while let Some((slo, scs)) = sub.pop() {
+        let mid = slo + V::repeat(0.5 * scs);
+        let sm = field.full(mid);
+        if (sm.d > 0.) != want_sign {
+          let edge = |t: f64| {
+            let s = field.full(cell_lo + (mid - cell_lo) * t);
+            (s.d, s.g.dot(&(mid - cell_lo)))
+          };
+          let t = root(
+            edge,
+            0.,
+            1.,
+            (fv[0].d, fv[0].g.dot(&(mid - cell_lo))),
+            1e-12 * scs,
+          );
+          let seed = cell_lo + (mid - cell_lo) * t;
+          if !on_loop(seed, field.full(seed).g, &loops, &index)
+            && trace_from(seed, scs, &mut loops, &mut ghosts, &mut index)?
+            && !last
+          {
+            return Ok(None);
+          }
+          break;
+        }
+        if sm.d.abs() <= scs * 0.7072 && scs > min_sub {
+          let h = 0.5 * scs;
+          sub.push((slo, h));
+          sub.push((slo + V::new(h, 0.), h));
+          sub.push((slo + V::new(0., h), h));
+          sub.push((slo + V::new(h, h), h));
+        }
       }
     }
   }
@@ -940,7 +1020,13 @@ fn segments_cross(a: V, b: V, p: V, q: V) -> bool {
 
 /// Whether `pts` retraces a loop already in `loops`: wound the same way, with most of its points
 /// on it.
-fn duplicate_of(pts: &[Pt], loops: &[Vec<Pt>], ghosts: &[bool], tol: f64) -> bool {
+fn duplicate_of(
+  pts: &[Pt],
+  loops: &[Vec<Pt>],
+  ghosts: &[bool],
+  base_tol: f64,
+  sag_mul: f64,
+) -> bool {
   let a = signed_area(pts);
   let probes: Vec<V> = (0..16).map(|k| pts[k * pts.len() / 16].x).collect();
   loops.iter().zip(ghosts).any(|(l, &ghost)| {
@@ -948,7 +1034,13 @@ fn duplicate_of(pts: &[Pt], loops: &[Vec<Pt>], ghosts: &[bool], tol: f64) -> boo
       && (signed_area(l) > 0.) == (a > 0.)
       && probes
         .iter()
-        .filter(|&&x| (0..l.len()).any(|i| seg_dist(x, l[i].x, l[(i + 1) % l.len()].x) < tol))
+        .filter(|&&x| {
+          (0..l.len()).any(|i| {
+            let (p, q) = (l[i].x, l[(i + 1) % l.len()].x);
+            let tol = 2. * base_tol.max(sag_mul * (q - p).norm());
+            seg_dist(x, p, q) < tol
+          })
+        })
         .count()
         >= 12
   })

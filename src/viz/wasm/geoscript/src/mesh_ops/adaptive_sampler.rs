@@ -114,6 +114,9 @@ pub trait AdaptiveSamplePoint: Copy + Sub<Output = Self> {
   ///
   /// The line segment is defined by `seg_start` and `seg_end`.
   fn distance_to_line(&self, seg_start: Self, seg_end: Self) -> f32;
+  /// Computes `sin(turning_angle / 2)` at `self` between incoming `prev -> self` and outgoing
+  /// `self -> next`, in `[0, 1]`. Returns 0 for degenerate zero-length edges.
+  fn sin_half_turn(&self, prev: Self, next: Self) -> f32;
 }
 
 impl AdaptiveSamplePoint for Vec2 {
@@ -137,6 +140,17 @@ impl AdaptiveSamplePoint for Vec2 {
 
     cross.abs() / line_len_sq.sqrt()
   }
+
+  fn sin_half_turn(&self, prev: Vec2, next: Vec2) -> f32 {
+    let a = *self - prev;
+    let b = next - *self;
+    let (la, lb) = (a.norm(), b.norm());
+    if la < 1e-12 || lb < 1e-12 {
+      return 0.0;
+    }
+    let cos_t = (a.dot(&b) / (la * lb)).clamp(-1.0, 1.0);
+    ((1.0 - cos_t) * 0.5).max(0.0).sqrt()
+  }
 }
 
 impl AdaptiveSamplePoint for Vec3 {
@@ -159,6 +173,17 @@ impl AdaptiveSamplePoint for Vec3 {
     let cross = line_vec.cross(&point_vec);
 
     cross.norm() / line_len_sq.sqrt()
+  }
+
+  fn sin_half_turn(&self, prev: Vec3, next: Vec3) -> f32 {
+    let a = *self - prev;
+    let b = next - *self;
+    let (la, lb) = (a.norm(), b.norm());
+    if la < 1e-12 || lb < 1e-12 {
+      return 0.0;
+    }
+    let cos_t = (a.dot(&b) / (la * lb)).clamp(-1.0, 1.0);
+    ((1.0 - cos_t) * 0.5).max(0.0).sqrt()
   }
 }
 
@@ -266,28 +291,164 @@ fn uniform_dense_ts(t_start: f32, t_end: f32, n_dense: usize) -> Vec<f32> {
     .collect()
 }
 
-/// Grid for a span of a piecewise-linear curve: its interior joints, each flanked by a probe one
-/// uniform-grid step away (clamped to the half-gap to the neighboring joint). The chord deviation
-/// at a joint then measures its corner exactly, at the same scale the uniform grid would have
-/// resolved it, and straight runs need no probes at all.
-fn polyline_dense_ts(t_start: f32, t_end: f32, n_dense: usize, joints: &[f32]) -> Vec<f32> {
+/// Analyzes a span of a piecewise-linear curve directly from its interior joints.
+///
+/// Each interior joint `k` carries turning curvature mass `CURVATURE_WEIGHT * ds * sin(θ_k / 2)`
+/// (where `ds = total_arc_len / n_dense`), matching the exact curvature integral of a smooth curve
+/// regardless of polyline discretization density (preventing finely-discretized corners from being
+/// suppressed). For smooth curve turns (≤ ~45°), the mass is distributed over the adjacent
+/// half-segments (capped by the shorter neighbor so corners don't bleed into straight walls),
+/// avoiding staircase spikes and ring-to-ring phase jitter; isolated sharp bends keep their mass
+/// localized within `step_t`.
+fn analyze_polyline_span<P, E>(
+  t_start: f32,
+  t_end: f32,
+  n_dense: usize,
+  joints: &[f32],
+  sample_many: &impl Fn(&[f32]) -> Result<Vec<P>, E>,
+) -> Result<SpanData, E>
+where
+  P: AdaptiveSamplePoint,
+{
   const EPS: f32 = 1e-6;
-  let step = (t_end - t_start) / n_dense as f32;
+  let step_t = (t_end - t_start) / n_dense as f32;
+  let min_gap = step_t.max(EPS);
   let lo = joints.partition_point(|&j| j <= t_start + EPS);
   let hi = joints.partition_point(|&j| j < t_end - EPS).max(lo);
   let inner = &joints[lo..hi];
-  let mut out = Vec::with_capacity(inner.len() * 3 + 2);
-  out.push(t_start);
-  for (k, &j) in inner.iter().enumerate() {
-    let prev = if k == 0 { t_start } else { inner[k - 1] };
-    let next = inner.get(k + 1).copied().unwrap_or(t_end);
-    out.push(j - step.min((j - prev) * 0.5));
-    out.push(j);
-    out.push(j + step.min((next - j) * 0.5));
+  let mut jts = Vec::with_capacity(inner.len().min(n_dense) + 2);
+  jts.push(t_start);
+  for &j in inner {
+    if j - *jts.last().unwrap() >= min_gap && t_end - j >= min_gap {
+      jts.push(j);
+    }
   }
-  out.push(t_end);
-  out.dedup_by(|a, b| (*a - *b).abs() < EPS);
-  out
+  jts.push(t_end);
+
+  let pts = sample_many(&jts)?;
+  let n_segs = jts.len() - 1;
+  let mut seg_lens = Vec::with_capacity(n_segs);
+  let mut total_arc_len = 0.0f32;
+  for i in 0..n_segs {
+    let l = (pts[i + 1] - pts[i]).norm();
+    seg_lens.push(l);
+    total_arc_len += l;
+  }
+
+  if n_segs <= 1 {
+    let mass = total_arc_len;
+    return Ok(SpanData {
+      t_start,
+      t_end,
+      mass,
+      arc_length_mass: total_arc_len,
+      curvature_mass: 0.0,
+      dense_ts: jts,
+      densities: vec![mass],
+      cumulative: vec![0.0, mass],
+    });
+  }
+
+  let ds = total_arc_len / n_dense as f32;
+
+  // Curvature mass at each vertex (0 at span endpoints to preserve hard corner isolation).
+  let n_pts = jts.len();
+  let mut sin_half = vec![0.0f32; n_pts];
+  let mut joint_curv = vec![0.0f32; n_pts];
+  for k in 1..n_pts - 1 {
+    let sh = pts[k].sin_half_turn(pts[k - 1], pts[k + 1]);
+    sin_half[k] = sh;
+    joint_curv[k] = CURVATURE_WEIGHT * ds * sh;
+  }
+
+  // Spread width on the left and right of each interior joint k.
+  let mut spread_l = vec![0.0f32; n_pts];
+  let mut spread_r = vec![0.0f32; n_pts];
+  for k in 1..n_pts - 1 {
+    let dt_l = jts[k] - jts[k - 1];
+    let dt_r = jts[k + 1] - jts[k];
+    // Smooth curves (turn <= ~41°) spread across half-segments; isolated sharp corners (>= ~67°)
+    // stay tight at `step_t`.
+    let smooth = 1.0 - smoothstep(0.35, 0.55, sin_half[k]);
+    let cap_l = (0.5 * dt_l).min(dt_r);
+    let cap_r = (0.5 * dt_r).min(dt_l);
+    spread_l[k] = (step_t + smooth * (cap_l - step_t).max(0.0)).min(0.5 * dt_l);
+    spread_r[k] = (step_t + smooth * (cap_r - step_t).max(0.0)).min(0.5 * dt_r);
+  }
+
+  // Build piecewise-constant density sub-intervals on each segment [jts[i], jts[i+1]].
+  let mut dense_ts = Vec::with_capacity(n_segs * 3 + 1);
+  let mut densities = Vec::with_capacity(n_segs * 3);
+  let mut total_curv = 0.0f32;
+  dense_ts.push(jts[0]);
+
+  for i in 0..n_segs {
+    let (a, b) = (jts[i], jts[i + 1]);
+    let dt = (b - a).max(1e-12);
+    let seg_len = seg_lens[i];
+    let left_c = 0.5 * joint_curv[i];
+    let right_c = 0.5 * joint_curv[i + 1];
+    let wl = spread_r[i];
+    let wr = spread_l[i + 1];
+
+    let mut cur_t = a;
+    let mut push_sub = |t1: f32, curv: f32| {
+      let sub_dt = t1 - cur_t;
+      if sub_dt <= 1e-12 && curv <= 0.0 {
+        return;
+      }
+      let arc = seg_len * (sub_dt / dt);
+      total_curv += curv;
+      dense_ts.push(t1);
+      densities.push(arc + curv);
+      cur_t = t1;
+    };
+
+    if left_c <= 0.0 && right_c <= 0.0 {
+      push_sub(b, 0.0);
+    } else if wl + wr >= dt - 1e-9 {
+      // Spreads meet at the midpoint (normal smooth curve case).
+      let mid = a + wl.min(0.5 * dt);
+      if left_c > 0.0 && right_c > 0.0 {
+        push_sub(mid, left_c);
+        push_sub(b, right_c);
+      } else if left_c > 0.0 {
+        push_sub(b, left_c);
+      } else {
+        push_sub(b, right_c);
+      }
+    } else {
+      let l_end = if left_c > 0.0 && wl > 1e-12 {
+        push_sub(a + wl, left_c);
+        a + wl
+      } else {
+        a
+      };
+      let r_start = b - wr;
+      if r_start > l_end + 1e-12 {
+        push_sub(r_start, 0.0);
+      }
+      push_sub(b, right_c);
+    }
+  }
+
+  let mut cumulative = Vec::with_capacity(dense_ts.len());
+  cumulative.push(0.0);
+  for &d in &densities {
+    cumulative.push(*cumulative.last().unwrap() + d);
+  }
+  let mass = *cumulative.last().unwrap();
+
+  Ok(SpanData {
+    t_start,
+    t_end,
+    mass,
+    arc_length_mass: total_arc_len,
+    curvature_mass: total_curv,
+    dense_ts,
+    densities,
+    cumulative,
+  })
 }
 
 pub(crate) fn analyze_span<P, E>(
@@ -558,11 +719,12 @@ where
   let mut spans: Vec<SpanData> = Vec::with_capacity(n_spans);
   for i in 0..n_spans {
     let (t0, t1) = (boundaries[i], boundaries[i + 1]);
-    let grid = match linear_joints {
-      Some(joints) => polyline_dense_ts(t0, t1, n_dense_per_span, joints),
-      None => uniform_dense_ts(t0, t1, n_dense_per_span),
+    let span = match linear_joints {
+      Some(joints) => {
+        analyze_polyline_span::<P, E>(t0, t1, n_dense_per_span, joints, &sample_many)?
+      }
+      None => analyze_span::<P, E>(uniform_dense_ts(t0, t1, n_dense_per_span), &sample_many)?,
     };
-    let span = analyze_span::<P, E>(grid, &sample_many)?;
     spans.push(span);
   }
 
@@ -1079,16 +1241,23 @@ mod tests {
   }
 
   #[test]
-  fn polyline_grid_shape() {
-    let g = polyline_dense_ts(0., 1., 100, &[0., 0.3, 0.3000001, 0.5, 0.9999999, 1.]);
-    assert_eq!((g[0], *g.last().unwrap()), (0., 1.));
-    assert!(g.windows(2).all(|w| w[1] > w[0]), "{g:?}");
-    assert!(g.contains(&0.3) && g.contains(&0.5), "{g:?}");
-    let at = g.iter().position(|&t| t == 0.5).unwrap();
+  fn polyline_span_preserves_fine_corner_curvature() {
+    // A finely-discretized 90° rounded corner on a large rectangle must keep the same curvature
+    // mass as a coarse one (no suppression when joint spacing < 2 * uniform step).
+    let mut fine = vec![Vec2::new(0., 0.), Vec2::new(10., 0.)];
+    for i in 1..90 {
+      let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::FRAC_PI_2 / 90.;
+      fine.push(Vec2::new(10. + 0.2 * a.cos(), 0.2 + 0.2 * a.sin()));
+    }
+    fine.push(Vec2::new(10.2, 0.2));
+    fine.push(Vec2::new(10.2, 4.2));
+    let (joints, sample) = polyline(&fine);
+    let ts = adaptive_sample_batched(16, &[0., 1.], &sample, 1e-5, Some(&joints)).unwrap();
+    // Corner sits near t ≈ 10 / 14.3 ≈ 0.70..0.72; several samples must land in the bend.
+    let in_corner = ts.iter().filter(|&&t| (0.68..=0.74).contains(&t)).count();
     assert!(
-      (g[at - 1] - 0.49).abs() < 1e-6 && (g[at + 1] - 0.51).abs() < 1e-6,
-      "{g:?}"
+      in_corner >= 3,
+      "expected samples in tight corner, got {ts:?}"
     );
-    assert_eq!(polyline_dense_ts(0., 1., 100, &[0., 1.]), vec![0., 1.]);
   }
 }

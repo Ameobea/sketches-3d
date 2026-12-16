@@ -22,8 +22,8 @@ const WARM_SEED_DIV: f64 = 32.;
 pub(crate) struct ProfileTracer {
   angle_tol: f32,
   prev_path: Option<Rc<Path>>,
-  /// Previous ring's loop boxes, and one point on each loop.
-  prev: Option<(Vec<[V; 2]>, Vec<V>)>,
+  /// Previous ring's loop boxes, winding signs (true = CCW/outer), and one point on each loop.
+  prev: Option<(Vec<[V; 2]>, Vec<bool>, Vec<V>)>,
 }
 
 /// A loop's box, the key it is matched to the previous ring's by: centroids alone cannot tell a
@@ -34,11 +34,38 @@ fn bounds(pts: &[V]) -> [V; 2] {
     .fold([pts[0], pts[0]], |[lo, hi], p| [lo.inf(p), hi.sup(p)])
 }
 
-/// Restarts a loop at its rightmost point, so a ring with nothing to align to starts where a
-/// `circle` does.
+fn signed_area(pts: &[V]) -> f64 {
+  let n = pts.len();
+  (0..n)
+    .map(|i| {
+      let (a, b) = (pts[i], pts[(i + 1) % n]);
+      a.x * b.y - a.y * b.x
+    })
+    .sum::<f64>()
+}
+
+/// Restarts a loop at its rightmost point (breaking near-ties on a vertical edge in favor of an
+/// anchor, then highest y), so a ring with nothing to align to starts cleanly without creating a
+/// sliver next to a corner.
 fn rightmost_first(mut l: Loop) -> Loop {
+  let [lo, hi] = bounds(&l.pts);
+  let tol = 1e-5 * (hi - lo).max().max(1e-12);
+  let max_x = l.pts.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
   let i = (0..l.pts.len())
-    .max_by(|&a, &b| l.pts[a].x.total_cmp(&l.pts[b].x))
+    .max_by(|&a, &b| {
+      let (pa, pb) = (l.pts[a], l.pts[b]);
+      let near_a = max_x - pa.x <= tol;
+      let near_b = max_x - pb.x <= tol;
+      near_a.cmp(&near_b).then_with(|| {
+        if near_a {
+          l.anchors[a]
+            .cmp(&l.anchors[b])
+            .then_with(|| pa.y.total_cmp(&pb.y))
+        } else {
+          pa.x.total_cmp(&pb.x)
+        }
+      })
+    })
     .unwrap();
   l.pts.rotate_left(i);
   l.anchors.rotate_left(i);
@@ -57,7 +84,17 @@ impl ProfileTracer {
   }
 
   pub(crate) fn next(&mut self, f: &Sdf2d, ctx: &EvalCtx) -> Result<Rc<Path>, ErrorStack> {
-    let loops = self.trace(f)?;
+    let mut loops = self.trace(f)?;
+    if self.prev_path.is_none() {
+      // On the first ring, if a loop has corners, start at one so t=0 does not waste a sample on
+      // an arbitrary seam while subsequent rings track continuously via `align_one`.
+      for l in &mut loops {
+        if let Some(i) = l.anchors.iter().position(|&a| a) {
+          l.pts.rotate_left(i);
+          l.anchors.rotate_left(i);
+        }
+      }
+    }
     let path = Rc::new(loops_to_path(loops.into_iter().map(|l| (l.pts, l.anchors))));
     let path = match self
       .prev_path
@@ -86,7 +123,7 @@ impl ProfileTracer {
   /// This ring's loops, matched in order to the previous ring's.
   pub(crate) fn trace(&mut self, f: &Sdf2d) -> Result<Vec<Loop>, ErrorStack> {
     let angle_tol = self.angle_tol as f64;
-    let hints = self.prev.as_ref().map_or(&[][..], |p| &p.1[..]);
+    let hints = self.prev.as_ref().map_or(&[][..], |p| &p.2[..]);
     let opts = Opts {
       step_div: (2. / angle_tol).min(60.),
       seed_div: if hints.is_empty() {
@@ -102,36 +139,83 @@ impl ProfileTracer {
       .map(rightmost_first)
       .collect();
     let mut boxes: Vec<[V; 2]> = loops.iter().map(|l| bounds(&l.pts)).collect();
-    if let Some((prev_boxes, _)) = self.prev.take().filter(|(b, _)| b.len() == loops.len()) {
-      // greedy nearest-box matching: tracing orders loops by area, which can swap
+    let mut windings: Vec<bool> = loops.iter().map(|l| signed_area(&l.pts) > 0.).collect();
+    let mut prev_hints: Option<Vec<V>> = None;
+    if let Some((prev_boxes, prev_windings, hints)) =
+      self.prev.take().filter(|(b, _, _)| b.len() == loops.len())
+    {
+      // Globally-sorted nearest-box matching restricted to matching winding signs (so an outer
+      // loop never gets paired with an expanding/shrinking thin hole).
       let gap = |a: &[V; 2], b: &[V; 2]| (a[0] - b[0]).norm() + (a[1] - b[1]).norm();
-      let mut order = Vec::with_capacity(loops.len());
-      for pb in &prev_boxes {
-        let j = (0..loops.len())
-          .filter(|j| !order.contains(j))
-          .min_by(|&a, &b| gap(&boxes[a], pb).total_cmp(&gap(&boxes[b], pb)))
-          .unwrap();
-        order.push(j);
+      let n = loops.len();
+      let mut pairs: Vec<(f64, usize, usize)> = Vec::with_capacity(n * n);
+      for i in 0..n {
+        for j in 0..n {
+          if windings[j] == prev_windings[i] {
+            pairs.push((gap(&boxes[j], &prev_boxes[i]), i, j));
+          }
+        }
+      }
+      pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+      let mut order = vec![usize::MAX; n];
+      let mut used = vec![false; n];
+      for (_, i, j) in pairs {
+        if order[i] == usize::MAX && !used[j] {
+          order[i] = j;
+          used[j] = true;
+        }
+      }
+      // Fallback for any unmatched index (only if winding counts changed, which rail_sweep rejects)
+      for slot in &mut order {
+        if *slot == usize::MAX {
+          let j = used.iter().position(|&u| !u).unwrap();
+          *slot = j;
+          used[j] = true;
+        }
       }
       let mut taken: Vec<Option<Loop>> = loops.into_iter().map(Some).collect();
       loops = order.iter().map(|&j| taken[j].take().unwrap()).collect();
       boxes = order.iter().map(|&j| boxes[j]).collect();
+      windings = order.iter().map(|&j| windings[j]).collect();
+      prev_hints = Some(hints);
     }
-    // a corner makes a poor seed (its normal is ambiguous), so take the longest chord's middle
+    // Keep each loop's previous seed projected onto the new outline so tracer phase evolves
+    // continuously across rings (re-picking longest-chord midpoint every ring shifts phase by
+    // half a step each ring, causing washboard ripples). Fall back to longest-chord midpoint
+    // on ring 0, topology changes, or if the projected hint drifts near a corner.
+    let longest_mid = |l: &Loop| {
+      let n = l.pts.len();
+      let i = (0..n)
+        .max_by(|&a, &b| {
+          let len = |i: usize| (l.pts[(i + 1) % n] - l.pts[i]).norm_squared();
+          len(a).total_cmp(&len(b))
+        })
+        .unwrap();
+      (l.pts[i] + l.pts[(i + 1) % n]) * 0.5
+    };
     let on_loops: Vec<V> = loops
       .iter()
-      .map(|l| {
-        let n = l.pts.len();
-        let i = (0..n)
-          .max_by(|&a, &b| {
-            let len = |i: usize| (l.pts[(i + 1) % n] - l.pts[i]).norm_squared();
-            len(a).total_cmp(&len(b))
-          })
-          .unwrap();
-        (l.pts[i] + l.pts[(i + 1) % n]) * 0.5
+      .enumerate()
+      .map(|(li, l)| {
+        if let Some(prev) = prev_hints.as_ref().and_then(|hs| hs.get(li)).copied() {
+          let proj = f.project(crate::Vec2::new(prev.x as f32, prev.y as f32));
+          let p = V::new(proj.x as f64, proj.y as f64);
+          let [lo, hi] = boxes[li];
+          let scale = (hi - lo).max().max(1e-12);
+          let near_anchor = l
+            .pts
+            .iter()
+            .zip(&l.anchors)
+            .any(|(&q, &a)| a && (q - p).norm() < 0.02 * scale);
+          let on_this_loop = l.pts.iter().any(|&q| (q - p).norm() < 0.25 * scale);
+          if !near_anchor && on_this_loop && f.root.eval(p).d.abs() < 1e-4 * scale {
+            return p;
+          }
+        }
+        longest_mid(l)
       })
       .collect();
-    self.prev = Some((boxes, on_loops));
+    self.prev = Some((boxes, windings, on_loops));
     Ok(loops)
   }
 }

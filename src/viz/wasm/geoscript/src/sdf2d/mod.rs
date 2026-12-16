@@ -43,7 +43,12 @@ pub(crate) enum Node {
   Leaf(Leaf),
   Offset(Rc<Node>, f64),
   Neg(Rc<Node>),
-  Min(Rc<Node>, Rc<Node>),
+  Min {
+    a: Rc<Node>,
+    b: Rc<Node>,
+    /// Cached `sublevel(0.)` box for O(1) `near_key` and subtree pruning.
+    aabb: Option<Aabb>,
+  },
   Max(Rc<Node>, Rc<Node>),
   Lerp(Rc<Node>, Rc<Node>, f64),
   /// Smooth min (or max: `-smin(-a, -b)`) of blend width `k >= 0`.
@@ -53,6 +58,7 @@ pub(crate) enum Node {
     k: f64,
     kind: Blend,
     max: bool,
+    aabb: Option<Aabb>,
   },
   Abs(Rc<Node>),
   /// `inner` at `p` reflected into the half-plane `dot(p, n) >= 0`; `n` is unit.
@@ -65,6 +71,7 @@ pub(crate) enum Node {
     inv: Matrix3<f64>,
     fwd: Matrix3<f64>,
     scale: f64,
+    aabb: Option<Aabb>,
   },
 }
 
@@ -80,6 +87,24 @@ fn xform_sample(s: Sample, inv: &Matrix3<f64>, scale: f64) -> Sample {
 
 fn union(a: Aabb, b: Aabb) -> Aabb {
   (a.0.inf(&b.0), a.1.sup(&b.1))
+}
+
+fn box_d2(lo: V, hi: V, p: V) -> f64 {
+  (lo - p).sup(&(p - hi)).sup(&V::zeros()).norm_squared()
+}
+
+fn xform_aabb(inner: Option<Aabb>, fwd: &Matrix3<f64>) -> Option<Aabb> {
+  let (lo, hi) = inner?;
+  if lo.x > hi.x || lo.y > hi.y {
+    return None;
+  }
+  let corner = |x: f64, y: f64| (fwd * V::new(x, y).push(1.)).xy();
+  let a = (corner(lo.x, lo.y), corner(lo.x, lo.y));
+  Some(
+    [(hi.x, lo.y), (lo.x, hi.y), (hi.x, hi.y)]
+      .into_iter()
+      .fold(a, |acc, (x, y)| union(acc, (corner(x, y), corner(x, y)))),
+  )
 }
 
 fn encode_node(node: &Rc<Node>, e: &mut Enc) -> Res {
@@ -98,12 +123,13 @@ fn encode_node(node: &Rc<Node>, e: &mut Enc) -> Res {
         e.w.pod(2u8);
         encode_node(n, e)?;
       }
-      Node::Min(a, b) | Node::Max(a, b) => {
-        e.w.pod(if matches!(node, Node::Min(..)) {
-          3u8
-        } else {
-          4
-        });
+      Node::Min { a, b, .. } => {
+        e.w.pod(3u8);
+        encode_node(a, e)?;
+        encode_node(b, e)?;
+      }
+      Node::Max(a, b) => {
+        e.w.pod(4u8);
         encode_node(a, e)?;
         encode_node(b, e)?;
       }
@@ -118,6 +144,7 @@ fn encode_node(node: &Rc<Node>, e: &mut Enc) -> Res {
         inv,
         fwd,
         scale,
+        ..
       } => {
         e.w.pod(6u8);
         encode_node(inner, e)?;
@@ -125,7 +152,9 @@ fn encode_node(node: &Rc<Node>, e: &mut Enc) -> Res {
         e.w.slice(fwd.as_slice());
         e.w.pod(*scale);
       }
-      Node::Smooth { a, b, k, kind, max } => {
+      Node::Smooth {
+        a, b, k, kind, max, ..
+      } => {
         e.w.pod(7u8);
         encode_node(a, e)?;
         encode_node(b, e)?;
@@ -156,24 +185,54 @@ fn decode_node(d: &mut Dec) -> Rc<Node> {
       0 => Node::Leaf(Leaf::decode(&mut d.r)),
       1 => Node::Offset(decode_node(d), d.r.pod()),
       2 => Node::Neg(decode_node(d)),
-      3 => Node::Min(decode_node(d), decode_node(d)),
+      3 => {
+        let (a, b) = (decode_node(d), decode_node(d));
+        let aabb = a
+          .sublevel(0.)
+          .zip(b.sublevel(0.))
+          .filter(|((la, ha), (lb, hb))| {
+            la.x <= ha.x && la.y <= ha.y && lb.x <= hb.x && lb.y <= hb.y
+          })
+          .map(|(x, y)| union(x, y));
+        Node::Min { a, b, aabb }
+      }
       4 => Node::Max(decode_node(d), decode_node(d)),
       5 => Node::Lerp(decode_node(d), decode_node(d), d.r.pod()),
-      6 => Node::Xform {
-        inner: decode_node(d),
-        inv: Matrix3::from_column_slice(&d.r.vec::<f64>()),
-        fwd: Matrix3::from_column_slice(&d.r.vec::<f64>()),
-        scale: d.r.pod(),
-      },
+      6 => {
+        let inner = decode_node(d);
+        let inv = Matrix3::from_column_slice(&d.r.vec::<f64>());
+        let fwd = Matrix3::from_column_slice(&d.r.vec::<f64>());
+        let scale = d.r.pod();
+        let aabb = xform_aabb(inner.sublevel(0.), &fwd);
+        Node::Xform {
+          inner,
+          inv,
+          fwd,
+          scale,
+          aabb,
+        }
+      }
       7 => {
         let (a, b, k) = (decode_node(d), decode_node(d), d.r.pod());
         let [kind, max] = d.r.pod::<[u8; 2]>();
+        let max = max != 0;
+        let aabb = if max {
+          None
+        } else {
+          a.sublevel(k)
+            .zip(b.sublevel(k))
+            .filter(|((la, ha), (lb, hb))| {
+              la.x <= ha.x && la.y <= ha.y && lb.x <= hb.x && lb.y <= hb.y
+            })
+            .map(|(x, y)| union(x, y))
+        };
         Node::Smooth {
           a,
           b,
           k,
           kind: Blend::from_u8(kind),
-          max: max != 0,
+          max,
+          aabb,
         }
       }
       8 => Node::Abs(decode_node(d)),
@@ -201,8 +260,8 @@ impl Node {
           feat: s.feat,
         }
       }
-      Node::Min(a, b) | Node::Max(a, b) => {
-        let min = matches!(self, Node::Min(..));
+      Node::Min { a, b, .. } | Node::Max(a, b) => {
+        let min = matches!(self, Node::Min { .. });
         let sign = if min { 1. } else { -1. };
         let swap = min && b.near_key(p) < a.near_key(p);
         let (x, y) = if swap { (b, a) } else { (a, b) };
@@ -232,7 +291,9 @@ impl Node {
       Node::Xform {
         inner, inv, scale, ..
       } => xform_sample(inner.eval((inv * p.push(1.)).xy()), inv, *scale),
-      Node::Smooth { a, b, k, kind, max } => {
+      Node::Smooth {
+        a, b, k, kind, max, ..
+      } => {
         let flip = if *max { -1. } else { 1. };
         let width = match kind {
           Blend::Exp | Blend::Root if *k > 0. => None,
@@ -268,11 +329,11 @@ impl Node {
       }
       Node::Abs(n) => {
         let s = n.eval(p);
-        let sign = if s.d < 0. { -1. } else { 1. };
+        let neg = s.d < 0.;
         Sample {
           d: s.d.abs(),
-          g: s.g * sign,
-          feat: s.feat,
+          g: s.g * if neg { -1. } else { 1. },
+          feat: mix(s.feat, 14 + neg as u64),
         }
       }
       Node::Fold(n, axis) => {
@@ -315,10 +376,144 @@ impl Node {
         feat: s.feat,
       }),
       Node::Xform {
-        inner, inv, scale, ..
-      } => inner
-        .eval_unless_above((inv * p.push(1.)).xy(), sign, c / scale)
-        .map(|s| xform_sample(s, inv, *scale)),
+        inner,
+        inv,
+        scale,
+        aabb,
+        ..
+      } => {
+        if sign > 0. && c >= 0. {
+          if let Some((lo, hi)) = aabb {
+            if box_d2(*lo, *hi, p) > c * c {
+              return None;
+            }
+          }
+        }
+        inner
+          .eval_unless_above((inv * p.push(1.)).xy(), sign, c / scale)
+          .map(|s| xform_sample(s, inv, *scale))
+      }
+      Node::Fold(n, axis) => {
+        let side = p.dot(axis);
+        if side >= 0. {
+          return n.eval_unless_above(p, sign, c);
+        }
+        let reflect = |v: V| v - axis * (2. * v.dot(axis));
+        n.eval_unless_above(reflect(p), sign, c).map(|s| Sample {
+          d: s.d,
+          g: reflect(s.g),
+          feat: mix(s.feat, 4),
+        })
+      }
+      Node::Elongate(n, h) => {
+        let q = p - V::new(p.x.clamp(-h.x, h.x), p.y.clamp(-h.y, h.y));
+        let region = |v: f64, h: f64| (v > h) as u64 + 2 * (v < -h) as u64;
+        n.eval_unless_above(q, sign, c).map(|s| Sample {
+          d: s.d,
+          g: s.g.zip_map(&q, |g, q| if q == 0. { 0. } else { g }),
+          feat: mix(s.feat, 5 + region(p.x, h.x) + 3 * region(p.y, h.y)),
+        })
+      }
+      Node::Min { a, b, aabb } if sign > 0. => {
+        if c >= 0. {
+          if let Some((lo, hi)) = aabb {
+            if box_d2(*lo, *hi, p) > c * c {
+              return None;
+            }
+          }
+        }
+        let swap = b.near_key(p) < a.near_key(p);
+        let (x, y) = if swap { (b, a) } else { (a, b) };
+        match x.eval_unless_above(p, 1., c) {
+          Some(sx) => match y.eval_unless_above(p, 1., sx.d) {
+            Some(sy) => {
+              let (sa, sb) = if swap { (sy, sx) } else { (sx, sy) };
+              let first = sa.d <= sb.d;
+              let s = if first { sa } else { sb };
+              Some(Sample {
+                feat: mix(s.feat, first as u64),
+                ..s
+              })
+            }
+            None => Some(Sample {
+              feat: mix(sx.feat, !swap as u64),
+              ..sx
+            }),
+          },
+          None => y.eval_unless_above(p, 1., c).map(|sy| Sample {
+            feat: mix(sy.feat, swap as u64),
+            ..sy
+          }),
+        }
+      }
+      Node::Smooth {
+        a,
+        b,
+        k,
+        kind,
+        max: false,
+        aabb,
+      } if sign > 0. => {
+        if c >= 0. {
+          if let Some((lo, hi)) = aabb {
+            if box_d2(*lo, *hi, p) > c * c {
+              return None;
+            }
+          }
+        }
+        // Every blend lies within `k` below `min(a, b)`, so if both operands exceed `c + k`
+        // the smooth min strictly exceeds `c`.
+        let ck = c + k;
+        let width = match kind {
+          Blend::Exp | Blend::Root if *k > 0. => None,
+          _ => Some(k.max(0.) * kind.scale()),
+        };
+        let swap = b.near_key(p) < a.near_key(p);
+        let (x, y) = if swap { (b, a) } else { (a, b) };
+        let (sx, sy) = match x.eval_unless_above(p, 1., ck) {
+          Some(sx) => {
+            let sy = match width {
+              Some(w) => y.eval_unless_above(p, 1., sx.d + w),
+              None => Some(y.eval(p)),
+            };
+            let Some(sy) = sy else {
+              return Some(Sample {
+                feat: mix(sx.feat, !swap as u64),
+                ..sx
+              });
+            };
+            (sx, sy)
+          }
+          None => {
+            let sy = y.eval_unless_above(p, 1., ck)?;
+            let sx = match width {
+              Some(w) => x.eval_unless_above(p, 1., sy.d + w),
+              None => Some(x.eval(p)),
+            };
+            let Some(sx) = sx else {
+              return Some(Sample {
+                feat: mix(sy.feat, swap as u64),
+                ..sy
+              });
+            };
+            (sx, sy)
+          }
+        };
+        let (sa, sb) = if swap { (sy, sx) } else { (sx, sy) };
+        let (d, w) = smin_f64(*kind, sa.d, sb.d, *k);
+        let feat = if w == 1. {
+          mix(sa.feat, 1)
+        } else if w == 0. {
+          mix(sb.feat, 0)
+        } else {
+          mix(mix(sa.feat, 3), sb.feat)
+        };
+        Some(Sample {
+          d,
+          g: sa.g * w + sb.g * (1. - w),
+          feat,
+        })
+      }
       _ => Some(self.eval(p)),
     }
   }
@@ -326,8 +521,23 @@ impl Node {
   /// Heuristic nearness used only to pick which `min` operand to evaluate first.
   fn near_key(&self, p: V) -> f64 {
     match self {
-      Node::Leaf(l) => (l.lo - p).sup(&(p - l.hi)).sup(&V::zeros()).norm_squared(),
-      Node::Offset(n, _) | Node::Xform { inner: n, .. } => n.near_key(p),
+      Node::Leaf(l) => box_d2(l.lo, l.hi, p),
+      Node::Xform {
+        aabb: Some((lo, hi)),
+        ..
+      }
+      | Node::Min {
+        aabb: Some((lo, hi)),
+        ..
+      }
+      | Node::Smooth {
+        aabb: Some((lo, hi)),
+        ..
+      } => box_d2(*lo, *hi, p),
+      Node::Offset(n, r) => {
+        let d = (n.near_key(p).sqrt() - r).max(0.);
+        d * d
+      }
       _ => 0.,
     }
   }
@@ -341,7 +551,7 @@ impl Node {
       }
       Node::Offset(n, r) => n.sublevel(c + r),
       Node::Neg(_) => None,
-      Node::Min(a, b) | Node::Lerp(a, b, _) => Some(union(a.sublevel(c)?, b.sublevel(c)?)),
+      Node::Min { a, b, .. } | Node::Lerp(a, b, _) => Some(union(a.sublevel(c)?, b.sublevel(c)?)),
       Node::Max(a, b)
       | Node::Smooth {
         a, b, max: true, ..
@@ -392,7 +602,7 @@ impl Node {
         h.write_u8(2);
         n.hash(h);
       }
-      Node::Min(a, b) | Node::Max(a, b) => {
+      Node::Min { a, b, .. } | Node::Max(a, b) => {
         h.write_u8(3 + matches!(self, Node::Max(..)) as u8);
         a.hash(h);
         b.hash(h);
@@ -408,7 +618,9 @@ impl Node {
         fwd.iter().for_each(|v| h.write_u64(v.to_bits()));
         inner.hash(h);
       }
-      Node::Smooth { a, b, k, kind, max } => {
+      Node::Smooth {
+        a, b, k, kind, max, ..
+      } => {
         h.write_u8(7);
         h.write_u64(k.to_bits());
         h.write_u8(*kind as u8 | (*max as u8) << 7);
@@ -441,9 +653,10 @@ impl Node {
       | Node::Fold(n, _)
       | Node::Elongate(n, _)
       | Node::Xform { inner: n, .. } => [Some(n), None],
-      Node::Min(a, b) | Node::Max(a, b) | Node::Lerp(a, b, _) | Node::Smooth { a, b, .. } => {
-        [Some(a), Some(b)]
-      }
+      Node::Min { a, b, .. }
+      | Node::Max(a, b)
+      | Node::Lerp(a, b, _)
+      | Node::Smooth { a, b, .. } => [Some(a), Some(b)],
     }
   }
 
@@ -555,7 +768,17 @@ impl Sdf2d {
   }
 
   pub(crate) fn min(&self, o: &Self) -> Self {
-    Self::new(Node::Min(Rc::clone(&self.root), Rc::clone(&o.root)))
+    let aabb = self
+      .root
+      .sublevel(0.)
+      .zip(o.root.sublevel(0.))
+      .filter(|((la, ha), (lb, hb))| la.x <= ha.x && la.y <= ha.y && lb.x <= hb.x && lb.y <= hb.y)
+      .map(|(a, b)| union(a, b));
+    Self::new(Node::Min {
+      a: Rc::clone(&self.root),
+      b: Rc::clone(&o.root),
+      aabb,
+    })
   }
 
   pub(crate) fn max(&self, o: &Self) -> Self {
@@ -572,12 +795,24 @@ impl Sdf2d {
   }
 
   pub(crate) fn smooth(&self, o: &Self, k: f32, kind: Blend, max: bool) -> Self {
+    let k = k.max(0.) as f64;
+    let aabb = if max {
+      None
+    } else {
+      self
+        .root
+        .sublevel(k)
+        .zip(o.root.sublevel(k))
+        .filter(|((la, ha), (lb, hb))| la.x <= ha.x && la.y <= ha.y && lb.x <= hb.x && lb.y <= hb.y)
+        .map(|(a, b)| union(a, b))
+    };
     Self::new(Node::Smooth {
       a: Rc::clone(&self.root),
       b: Rc::clone(&o.root),
-      k: k.max(0.) as f64,
+      k,
       kind,
       max,
+      aabb,
     })
   }
 
@@ -618,11 +853,13 @@ impl Sdf2d {
          non-uniform scale or shear would stop its values from being distances"
       )));
     };
+    let aabb = xform_aabb(self.root.sublevel(0.), &fwd);
     Ok(Self::new(Node::Xform {
       inner: Rc::clone(&self.root),
       inv,
       fwd,
       scale,
+      aabb,
     }))
   }
 

@@ -802,23 +802,28 @@ fn sample_one_loop(
   let sample_width = (width - lo_pad - hi_pad).max(1e-9);
   let to_global = |t_local: f32| sample_lo + t_local * sample_width;
 
-  // Filter/remap the global guides to this loop. In measured mode, invert the same padded
-  // span used for evaluation so probes actually land on corners. Preserve legacy placement
-  // when the option is unset.
-  let (guide_lo, guide_width) = if crease_angle_threshold.is_some() {
-    (sample_lo, sample_width)
-  } else {
-    (lo, width)
-  };
+  // Filter/remap the global guides to this loop, inverting the exact padded span used for
+  // evaluation so critical points land on the actual corners (for single-loop profiles
+  // `lo_pad == hi_pad == 0`, so this is identical to `(lo, width)`).
+  let (guide_lo, guide_width) = (sample_lo, sample_width);
   let mut local_crit: Vec<f32> = global_critical
     .iter()
     .copied()
     .filter(|&c| c >= lo - 1e-6 && c <= hi + 1e-6)
-    .map(|c| ((c - guide_lo) / guide_width).clamp(0., 1.))
+    .map(|c| {
+      let t = ((c - guide_lo) / guide_width).clamp(0., 1.);
+      if t < 1e-5 {
+        0.
+      } else if t > 1. - 1e-5 {
+        1.
+      } else {
+        t
+      }
+    })
     .chain([0., 1.])
     .collect();
   local_crit.sort_by(f32::total_cmp);
-  local_crit.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+  local_crit.dedup_by(|a, b| (*a - *b).abs() < 1e-5);
 
   let creases = if let Some(threshold) = crease_angle_threshold {
     let mut creases = measure_profile_creases(&local_crit, spec.closed, |t| {
@@ -1562,6 +1567,17 @@ fn rail_sweep_dynamic(
     )?;
     let (result, sdf) = sdf_profile_outline(ctx, result, &mut sdf_tracer, ring_resolution)?;
     let mut profile_data = extract_dynamic_profile_data(ctx, result)?;
+    if sdf.is_some() {
+      // `ProfileTracer` already started ring 0 at an anchor (if any) and aligned subsequent rings
+      // continuously via `align_one`; keep its start intact so disappearing/rotating corners do
+      // not jump the UV seam.
+      if profile_data.rotation_offset != 0.0 {
+        if let Some(path) = callable_path(&profile_data.sampler) {
+          profile_data.critical_points = normalize_guides(&path.critical_t_values());
+        }
+        profile_data.rotation_offset = 0.0;
+      }
+    }
     profile_data.sdf = sdf;
     if profile_data.critical_points.len() < 2 {
       profile_data.critical_points = vec![0.0, 1.0];

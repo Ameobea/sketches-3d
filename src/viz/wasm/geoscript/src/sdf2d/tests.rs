@@ -564,3 +564,82 @@ fn rail_sweep_sdf_profiles_with_narrow_features() {
     assert_eq!(mesh.connected_components().len(), components, "{profile}");
   }
 }
+
+#[test]
+fn sdf_edge_cases_and_sweep_continuity() {
+  // Exact ellipse foot point at a dyadic subdivision cut (θ = π/4 normal)
+  let ctx = parse_and_eval_program(
+    r#"
+e = sdf(path() | move(v2(2, 0)) | arc(2, 1, 0, false, true, v2(-2, 0)) | arc(2, 1, 0, false, true, v2(2, 0)) | close)
+d_mid = e(v2(sqrt(2), sqrt(2) * 0.5) + normalize(v2(1, 2)) * 0.5)
+
+// Sub-cell thin stroke and tiny hole narrower than scale / 256
+stroke_loops = len(subpaths(sdf(polyline([v2(-10, 0.007), v2(10, 0.007)])) - 0.01 | sdf_to_path))
+hole_loops = len(subpaths(difference(sdf(rect(v2(0), v2(20, 1))), sdf(circle(v2(0.03, 0.01), 0.03))) | sdf_to_path))
+"#,
+  )
+  .unwrap();
+  assert!(
+    (f(&ctx, "d_mid") - 0.5).abs() < 1e-5,
+    "{}",
+    f(&ctx, "d_mid")
+  );
+  assert_eq!(i(&ctx, "stroke_loops"), 1);
+  assert_eq!(i(&ctx, "hole_loops"), 2);
+
+  // `abs` sign change across a smooth blend reports the pinch instead of burning budget
+  let err = parse_and_eval_program(
+    "smin(abs(sdf(circle(v2(0), 2))), sdf(circle(v2(1.5, 0), 1)), 0.5) | sdf_to_path",
+  )
+  .unwrap_err();
+  assert!(format!("{err}").contains("touches itself"), "{err}");
+
+  // Expanding thin ring (outer/hole winding must not swap) and close concentric rings at coarse res
+  for (res, profile, components) in [
+    (
+      16,
+      "abs(sdf(circle(v2(0.2, 0), 3 + u))) - (0.02 + 0.05 * u)",
+      2,
+    ),
+    (
+      16,
+      "min(abs(sdf(circle(v2(0), 3))) - 0.015, abs(sdf(circle(v2(0), 2.94 + 0.01 * u))) - 0.015)",
+      4,
+    ),
+  ] {
+    let src = format!(
+      "rail_sweep(spine=|u| v3(0, u * 10, 0), spine_resolution=12, ring_resolution={res}, \
+       capped=false, dynamic_profile=|u| {profile}) | render"
+    );
+    let ctx = parse_and_eval_program(&src).unwrap_or_else(|e| panic!("{profile}: {e}"));
+    let rendered = ctx.rendered_meshes.into_inner();
+    let mesh = &rendered[0].mesh.mesh;
+    mesh.check_is_manifold::<false>().unwrap();
+    assert_eq!(mesh.connected_components().len(), components, "{profile}");
+  }
+
+  // Fading corner under `smin` keeps the ring start continuous instead of jumping to another corner
+  let rings = sweep_rings(
+    r#"
+rail_sweep(
+  spine=|u| v3(0, u * 6, 0),
+  spine_resolution=24,
+  ring_resolution=48,
+  capped=false,
+  dynamic_profile=|u| smin(sdf(rect(v2(0), 2)), sdf(circle(v2(1, 1), 0.8)), 0.01 + u * 0.5),
+) | render
+"#,
+  );
+  let starts: Vec<(f32, f32)> = rings
+    .iter()
+    .map(|r| {
+      let &(rad, ang, _) = r.iter().find(|&&(.., v)| v == 0.).unwrap();
+      (rad * ang.cos(), rad * ang.sin())
+    })
+    .collect();
+  let max_jump = starts
+    .windows(2)
+    .map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1))
+    .fold(0f32, f32::max);
+  assert!(max_jump < 0.1, "seam jumped by {max_jump}");
+}
