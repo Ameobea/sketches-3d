@@ -3596,7 +3596,8 @@ pub const DEFS: &[FnDef] = &[
          longer be turned back into a path.",
         args![
           arg("path", "path").doc(
-            "Path to measure against. Curves are flattened first; lazy paths are discretized."
+            "Path to measure against. Lines, arcs and Bézier curves are measured exactly; lazy \
+             paths (closures, `lerp_paths`, ...) are discretized first."
           ),
           arg("fill_rule", "str | num | nil")
             .default(|| Value::Nil)
@@ -3607,8 +3608,8 @@ pub const DEFS: &[FnDef] = &[
           arg("curve_angle_degrees", "num | nil")
             .default(|| Value::Nil)
             .doc(
-              "Max turning angle (degrees) per segment when flattening curves; defaults to the \
-               ambient curve angle."
+              "Max turning angle (degrees) per segment when discretizing a lazy path; defaults to \
+               the ambient curve angle. Unused for concrete paths."
             ),
         ]
       ),

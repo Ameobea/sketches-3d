@@ -1,13 +1,15 @@
 //! Grid-free extraction of a field's zero set. Stepping and projection isolate roots with the
 //! field's 1-Lipschitz bound, so a feature thinner than the step cannot be skipped; creases are
-//! bisected to where the nearest-feature id changes.
+//! bisected to where the nearest-feature id changes. A loop that comes out lapped or traced twice
+//! means a step skipped a narrow stretch of it, and the whole outline is retraced with half the
+//! step.
 
 use std::{
   cell::Cell,
   f64::consts::{PI, TAU},
 };
 
-use fxhash::FxHashSet;
+use fxhash::FxHashMap;
 
 use super::{Node, Sample, V};
 
@@ -24,6 +26,20 @@ pub(crate) struct Loop {
 }
 
 const MAX_EVALS: usize = 40_000_000;
+
+#[cfg(test)]
+thread_local! {
+  pub(crate) static EVALS: Cell<usize> = const { Cell::new(0) };
+  pub(crate) static BUDGET: Cell<usize> = const { Cell::new(MAX_EVALS) };
+}
+
+fn budget() -> usize {
+  #[cfg(test)]
+  return BUDGET.with(|b| b.get());
+  #[cfg(not(test))]
+  MAX_EVALS
+}
+
 const FLAT_GRAD: f64 = 1e-7;
 
 struct Field<'a> {
@@ -41,6 +57,8 @@ impl Field<'_> {
       }
     }
     self.evals.set(self.evals.get() + 1);
+    #[cfg(test)]
+    EVALS.with(|e| e.set(e.get() + 1));
     let s = self.node.eval(p);
     self.last.set(Some((p, s)));
     s
@@ -200,8 +218,34 @@ struct Tracer<'a> {
   h: f64,
   eps_len: f64,
   sag_ratio: f64,
+  /// Largest angle a flat chord may make with the outline's tangent at its ends and middle.
+  tangent_tol: f64,
   crease: f64,
   pts: Vec<Pt>,
+  step_start: usize,
+}
+
+/// More points than one step's arc can need: its bisection has wandered off it.
+const MAX_STEP_PTS: usize = 4096;
+
+/// Unit tangent of a counter-clockwise outline (inside on the left) where the gradient is `g`.
+fn tangent(g: V) -> V {
+  V::new(-g.y, g.x) / g.norm()
+}
+
+/// The first traced segment that crosses the outline's normal line through `x` (normal `n`) within
+/// `reach` of `x`, running the way the outline runs there.
+fn crosses(pts: &[Pt], range: std::ops::Range<usize>, x: V, n: V, reach: f64) -> Option<usize> {
+  let t = V::new(-n.y, n.x);
+  range.into_iter().find(|&j| {
+    let (x0, e) = (pts[j].x, pts[j + 1].x - pts[j].x);
+    let den = cross(e, n);
+    if den.abs() < 1e-300 || e.dot(&t) <= 0. {
+      return false;
+    }
+    let w = x - x0;
+    (0. ..=1.).contains(&(cross(w, n) / den)) && (cross(w, e) / den).abs() <= reach
+  })
 }
 
 impl Tracer<'_> {
@@ -215,7 +259,17 @@ impl Tracer<'_> {
   }
 
   /// Emits everything strictly between `p` and `q`, bisecting feature changes down to `eps_len`.
-  fn refine(&mut self, p: V, sp: &Sample, q: V, sq: &Sample, limit: f64, depth: usize) {
+  /// `Err` when the arc from `p` to `q` is too convoluted for its chord's bisectors to follow:
+  /// the step has to shrink.
+  fn refine(
+    &mut self,
+    p: V,
+    sp: &Sample,
+    q: V,
+    sq: &Sample,
+    limit: f64,
+    depth: usize,
+  ) -> Result<(), ()> {
     let len = (q - p).norm();
     if len < self.eps_len {
       if sp.feat != sq.feat {
@@ -227,78 +281,130 @@ impl Tracer<'_> {
           ang,
         });
       }
-      return;
+      return Ok(());
     }
-    let Some(mid) = project_mid(self.field, p, q, limit).filter(|_| depth <= 80) else {
-      return;
+    if depth > 80 {
+      return Ok(());
+    }
+    if self.pts.len() > self.step_start + MAX_STEP_PTS {
+      return Err(());
+    }
+    let Some(mid) = project_mid(self.field, p, q, limit) else {
+      return Err(());
     };
     let sm = self.field.full(mid);
-    let flat = (mid - (p + q) * 0.5).norm() <= self.sag_ratio * len;
+    let e = (q - p) / len;
     let same = sp.feat == sm.feat && sm.feat == sq.feat;
+    let along = [sp.g, sm.g, sq.g].map(|g| tangent(g).dot(&e));
+    // within one smooth piece the arc must advance along its chord, or the bisector projections
+    // that refine it can land on a different stretch of it
+    if same && along.iter().any(|&c| c <= 0.) {
+      return Err(());
+    }
+    let flat = (mid - (p + q) * 0.5).norm() <= self.sag_ratio * len
+      && along.iter().all(|&c| c >= self.tangent_tol.cos());
     let smooth = len < self.h && gang(sp.g, sm.g).max(gang(sm.g, sq.g)) < self.crease / 2.;
     if flat && (same || smooth) {
-      return;
+      return Ok(());
     }
-    self.refine(p, sp, mid, &sm, limit, depth + 1);
+    self.refine(p, sp, mid, &sm, limit, depth + 1)?;
     if !flat {
       self.emit(mid, sm.g);
     }
-    self.refine(mid, &sm, q, sq, limit, depth + 1);
+    self.refine(mid, &sm, q, sq, limit, depth + 1)
   }
 
-  fn run(&mut self, seed: V) -> Result<(), TraceError> {
+  /// `first` caps the first step, which cannot yet tell its own loop from one passing nearby.
+  fn run(&mut self, seed: V, first: f64) -> Result<(), TraceError> {
     let s0 = self.field.full(seed);
     if s0.g.norm() < FLAT_GRAD {
       return Err(TraceError::Flat(seed));
     }
-    let normal = s0.g.normalize();
-    let t0 = V::new(-normal.y, normal.x);
     let reach = 4. * self.sag_ratio * self.h;
     self.emit(seed, s0.g);
+    // The loop closes where it passes the seed again; the first step's end is a second chance for
+    // when the seed sits on a corner, whose one-sided normal the returning segments can miss.
+    let mut second: Option<(usize, V, V)> = None;
+    // step ends so far: a step circle is only trusted when one lies outside it, since a loop that
+    // reaches outside a circle about one of its points crosses it at least twice, so two crossings
+    // are then both its own
+    let mut ends = vec![seed];
+    // the walk is deterministic: an end reached twice means it is circling a loop whose closure
+    // it keeps missing, so the loop is whatever lies between the two visits
+    let mut visited: FxHashMap<(u64, u64), usize> = FxHashMap::default();
     let (mut p, mut sp) = (seed, s0);
     loop {
-      if self.field.evals.get() > MAX_EVALS {
+      if self.field.evals.get() > budget() {
         return Err(TraceError::Budget);
       }
-      // largest step whose circle holds a single arc of the outline: one way in, one way out
-      let mut r = self.h;
-      let theta = loop {
-        if let Some(cr) = circle_crossings(self.field, p, r) {
-          if cr.len() == 2 && cr[0].1 != cr[1].1 {
-            break if cr[0].1 { cr[0].0 } else { cr[1].0 };
+      // largest step whose circle holds a single arc of the outline (one way in, one way out)
+      // and whose chord refines cleanly
+      let mut r = if ends.len() == 1 {
+        first.min(self.h)
+      } else {
+        let mut far = 0f64;
+        for x in ends.iter().rev() {
+          far = far.max((x - p).norm());
+          if far > self.h {
+            break;
           }
         }
-        r *= 0.5;
-        if r < 64. * self.eps_len {
-          return Err(if self.field.full(p).g.norm() < FLAT_GRAD {
-            TraceError::Flat(p)
-          } else {
-            TraceError::Pinch(p)
-          });
-        }
+        self.h.min(0.999 * far)
       };
-      let q = p + V::new(theta.cos(), theta.sin()) * r;
-      let sq = self.field.full(q);
-      if sq.g.norm() < FLAT_GRAD {
-        return Err(TraceError::Flat(q));
-      }
       let n0 = self.pts.len();
-      self.refine(p, &sp, q, &sq, 2. * r, 0);
-      self.emit(q, sq.g);
-      // closed once a traced segment passes the seed's transversal in the starting direction
-      let hit = (n0.saturating_sub(1).max(1)..self.pts.len() - 1).find(|&j| {
-        let (x0, e) = (self.pts[j].x, self.pts[j + 1].x - self.pts[j].x);
-        let den = cross(e, normal);
-        if den.abs() < 1e-300 || e.dot(&t0) <= 0. {
-          return false;
+      let (q, sq) = loop {
+        let theta = loop {
+          if let Some(cr) = circle_crossings(self.field, p, r) {
+            if cr.len() == 2 && cr[0].1 != cr[1].1 {
+              break if cr[0].1 { cr[0].0 } else { cr[1].0 };
+            }
+          }
+          r *= 0.5;
+          if r < 64. * self.eps_len {
+            return Err(if self.field.full(p).g.norm() < FLAT_GRAD {
+              TraceError::Flat(p)
+            } else {
+              TraceError::Pinch(p)
+            });
+          }
+        };
+        let q = p + V::new(theta.cos(), theta.sin()) * r;
+        let sq = self.field.full(q);
+        if sq.g.norm() < FLAT_GRAD {
+          return Err(TraceError::Flat(q));
         }
-        let w = seed - x0;
-        (0. ..=1.).contains(&(cross(w, normal) / den)) && (cross(w, e) / den).abs() <= reach
-      });
-      if let Some(j) = hit {
+        self.step_start = n0;
+        // below a few thousandths of the step, a chord is as good as its arc
+        if self.refine(p, &sp, q, &sq, 2. * r, 0).is_ok() || r < self.h * 1e-3 {
+          break (q, sq);
+        }
+        self.pts.truncate(n0);
+        r *= 0.5;
+      };
+      self.emit(q, sq.g);
+      ends.push(q);
+      let from = n0.saturating_sub(1).max(1)..self.pts.len() - 1;
+      if let Some(j) = crosses(&self.pts, from.clone(), seed, s0.g.normalize(), reach) {
         self.pts.truncate(j + 1);
         return Ok(());
       }
+      match second {
+        Some((k, x, n)) => {
+          if let Some(j) = crosses(&self.pts, from.start.max(k + 1)..from.end, x, n, reach) {
+            self.pts.truncate(j + 1);
+            self.pts.drain(..k);
+            return Ok(());
+          }
+        }
+        None => second = Some((self.pts.len() - 1, q, sq.g.normalize())),
+      }
+      let at = self.pts.len() - 1;
+      if let Some(&j) = visited.get(&(q.x.to_bits(), q.y.to_bits())) {
+        self.pts.truncate(at);
+        self.pts.drain(..j);
+        return Ok(());
+      }
+      visited.insert((q.x.to_bits(), q.y.to_bits()), at);
       (p, sp) = (q, sq);
     }
   }
@@ -440,27 +546,31 @@ fn seg_dist(p: V, a: V, b: V) -> f64 {
   (p - a - e * h).norm()
 }
 
-fn near_outline(field: &Field, lo: V, cs: f64, (i, j): (i64, i64)) -> bool {
-  field
-    .f(lo + V::new(i as f64 + 0.5, j as f64 + 0.5) * cs)
-    .abs()
-    <= cs * 0.7072
-}
-
-/// Leaf cells of a quadtree over the bounds that the outline crosses. A cell is dropped only when
+/// Leaf cells of a quadtree over the bounds that the outline crosses, with samples at their
+/// corners that the quadtree already took (each parent's center). A cell is dropped only when
 /// `|f(center)|` exceeds its half-diagonal, so every loop wider than `min_cell` is found. The leaf
-/// level is returned unfiltered: the caller tests [`near_outline`] only on cells no traced loop
-/// already covers.
-fn seed_cells(field: &Field, lo: V, size: f64, min_cell: f64) -> (Vec<(i64, i64)>, f64) {
+/// level itself is returned unfiltered.
+fn seed_cells(
+  field: &Field,
+  lo: V,
+  size: f64,
+  min_cell: f64,
+) -> (Vec<(i64, i64)>, f64, FxHashMap<(i64, i64), Sample>) {
   let mut cs = size / 8.;
   let mut cells: Vec<(i64, i64)> = (0..8).flat_map(|i| (0..8).map(move |j| (i, j))).collect();
+  let mut corners = FxHashMap::default();
   loop {
     if cs <= min_cell {
-      return (cells, cs);
+      return (cells, cs, corners);
     }
-    cells.retain(|&c| near_outline(field, lo, cs, c));
+    corners.clear();
+    cells.retain(|&(i, j)| {
+      let s = field.full(lo + V::new(i as f64 + 0.5, j as f64 + 0.5) * cs);
+      corners.insert((2 * i + 1, 2 * j + 1), s);
+      s.d.abs() <= cs * 0.7072
+    });
     if cells.is_empty() {
-      return (cells, cs);
+      return (cells, cs, corners);
     }
     cs *= 0.5;
     cells = cells
@@ -525,103 +635,32 @@ pub(crate) fn trace(
     last: Cell::new(None),
   };
   let lo = lo - V::repeat(0.03 * scale);
-  let (cells, cs) = seed_cells(&field, lo, scale * 1.06, scale * 1.06 / opts.seed_div);
-  let corner = |(i, j): (i64, i64), k: usize| {
-    lo + V::new((i + [0, 1, 1, 0][k]) as f64, (j + [0, 0, 1, 1][k]) as f64) * cs
-  };
-  let cell_of = |p: V| {
-    (
-      ((p.x - lo.x) / cs).floor() as i64,
-      ((p.y - lo.y) / cs).floor() as i64,
-    )
-  };
-  let mut crossed: FxHashSet<(i64, i64)> = FxHashSet::default();
-  let mut loops: Vec<Vec<Pt>> = Vec::new();
-  let (h, sag_ratio) = (scale / opts.step_div, 0.5 * (angle_tol / 4.).tan());
-  // a traced loop's chords stray up to `sag_ratio * h` from the outline itself
-  let dup_tol = (5e-4 * scale).max(2. * sag_ratio * h);
-  let dilate = (dup_tol / cs).floor() as i64;
-  let on_loop = |seed: V, loops: &[Vec<Pt>]| {
-    loops
-      .iter()
-      .any(|l| (0..l.len()).any(|i| seg_dist(seed, l[i].x, l[(i + 1) % l.len()].x) < dup_tol))
-  };
-  let trace_from = |seed: V,
-                    cell: (i64, i64),
-                    loops: &mut Vec<Vec<Pt>>,
-                    crossed: &mut FxHashSet<(i64, i64)>|
-   -> Result<(), TraceError> {
-    let mut tracer = Tracer {
-      field: &field,
-      h,
-      eps_len: 1e-9 * scale,
-      sag_ratio,
+  let (cells, cs, corners) = seed_cells(&field, lo, scale * 1.06, scale * 1.06 / opts.seed_div);
+  let grid = Grid { lo, cs };
+  let mut step_div = opts.step_div;
+  let mut loops = loop {
+    let last = step_div >= 8. * opts.step_div;
+    let traced = attempt(
+      &field,
+      &grid,
+      &cells,
+      corners.clone(),
+      scale,
+      step_div,
+      angle_tol,
       crease,
-      pts: Vec::new(),
-    };
-    tracer.run(seed)?;
-    let pts = snap_micro(
-      &collapse(&tracer.pts, 1e-6 * scale, crease),
-      1e-4 * scale,
-      crease,
-    );
-    crossed.insert(cell);
-    for i in 0..pts.len() {
-      let (a, b) = (pts[i].x, pts[(i + 1) % pts.len()].x);
-      let steps = ((b - a).norm() / (0.5 * cs)).ceil().max(1.) as usize;
-      for s in 0..=steps {
-        let (i, j) = cell_of(a + (b - a) * (s as f64 / steps as f64));
-        let ring = -dilate..=dilate;
-        crossed.extend(
-          ring
-            .clone()
-            .flat_map(|di| ring.clone().map(move |dj| (i + di, j + dj))),
-        );
-      }
+      opts,
+      last,
+    )?;
+    match traced {
+      Some(loops) => break loops,
+      None => step_div *= 2.,
     }
-    if pts.len() >= 3 {
-      loops.push(pts);
-    }
-    Ok(())
   };
-  for &hint in opts.hints {
-    if let Some(seed) = project(&field, hint, 1e-12 * scale) {
-      if !on_loop(seed, &loops) {
-        trace_from(seed, cell_of(seed), &mut loops, &mut crossed)?;
-      }
-    }
-  }
-  for &cell in &cells {
-    if crossed.contains(&cell) || !near_outline(&field, lo, cs, cell) {
-      continue;
-    }
-    let fv: [Sample; 4] = std::array::from_fn(|k| field.full(corner(cell, k)));
-    let Some(k) = (0..4).find(|&k| (fv[k].d > 0.) != (fv[(k + 1) % 4].d > 0.)) else {
-      continue;
-    };
-    let near = (-1..=1).any(|dx| (-1..=1).any(|dy| crossed.contains(&(cell.0 + dx, cell.1 + dy))));
-    let (a, b) = (corner(cell, k), corner(cell, (k + 1) % 4));
-    let edge = |t: f64| {
-      let s = field.full(a + (b - a) * t);
-      (s.d, s.g.dot(&(b - a)))
-    };
-    let seed = a + (b - a) * root(edge, 0., 1., (fv[k].d, fv[k].g.dot(&(b - a))), 1e-12 * cs);
-    // a cell beside a traced loop is usually that loop clipping its corner
-    if near && on_loop(seed, &loops) {
-      continue;
-    }
-    trace_from(seed, cell, &mut loops, &mut crossed)?;
-  }
   if loops.is_empty() {
     return Err(TraceError::Empty);
   }
-  let area = |l: &Vec<Pt>| {
-    (0..l.len())
-      .map(|i| cross(l[i].x, l[(i + 1) % l.len()].x))
-      .sum::<f64>()
-      .abs()
-  };
-  loops.sort_by(|a, b| area(b).total_cmp(&area(a)));
+  loops.sort_by(|a, b| signed_area(b).abs().total_cmp(&signed_area(a).abs()));
   Ok(
     loops
       .into_iter()
@@ -631,4 +670,286 @@ pub(crate) fn trace(
       })
       .collect(),
   )
+}
+
+struct Grid {
+  lo: V,
+  cs: f64,
+}
+
+impl Grid {
+  fn cell(&self, p: V) -> (i64, i64) {
+    (
+      ((p.x - self.lo.x) / self.cs).floor() as i64,
+      ((p.y - self.lo.y) / self.cs).floor() as i64,
+    )
+  }
+
+  fn corner(&self, (i, j): (i64, i64)) -> V {
+    self.lo + V::new(i as f64, j as f64) * self.cs
+  }
+}
+
+/// Traced loops' segments by the cells they pass through.
+#[derive(Default)]
+struct SegIndex {
+  cells: FxHashMap<(i64, i64), Vec<(u32, u32)>>,
+}
+
+/// Whether segment `ab` meets the box `lo..hi` (slab clipping).
+fn seg_hits_box(a: V, b: V, lo: V, hi: V) -> bool {
+  let (mut t0, mut t1) = (0f64, 1f64);
+  for k in 0..2 {
+    let d = b[k] - a[k];
+    if d.abs() < 1e-300 {
+      if a[k] < lo[k] || a[k] > hi[k] {
+        return false;
+      }
+    } else {
+      let (u, v) = ((lo[k] - a[k]) / d, (hi[k] - a[k]) / d);
+      t0 = t0.max(u.min(v));
+      t1 = t1.min(u.max(v));
+    }
+  }
+  t0 <= t1
+}
+
+impl SegIndex {
+  fn add(&mut self, grid: &Grid, li: usize, l: &[Pt]) {
+    // cells grown by a hair so a segment along a cell edge is listed on both sides
+    let pad = V::repeat(1e-9 * grid.cs);
+    for si in 0..l.len() {
+      let (a, b) = (l[si].x, l[(si + 1) % l.len()].x);
+      let (c0, c1) = (grid.cell(a.inf(&b)), grid.cell(a.sup(&b)));
+      for i in c0.0..=c1.0 {
+        for j in c0.1..=c1.1 {
+          let lo = grid.corner((i, j));
+          if seg_hits_box(a, b, lo - pad, lo + V::repeat(grid.cs) + pad) {
+            self
+              .cells
+              .entry((i, j))
+              .or_default()
+              .push((li as u32, si as u32));
+          }
+        }
+      }
+    }
+  }
+
+  fn near(&self, c: (i64, i64), ring: i64) -> impl Iterator<Item = (u32, u32)> + '_ {
+    (-ring..=ring)
+      .flat_map(move |di| (-ring..=ring).map(move |dj| (c.0 + di, c.1 + dj)))
+      .filter_map(|c| self.cells.get(&c))
+      .flatten()
+      .copied()
+  }
+
+  /// How many traced segments cross the edge `ab` between cells `ca` and `cb`.
+  fn crossings(&self, loops: &[Vec<Pt>], a: V, b: V, ca: (i64, i64), cb: (i64, i64)) -> usize {
+    let none = Vec::new();
+    let (la, lb) = (
+      self.cells.get(&ca).unwrap_or(&none),
+      self.cells.get(&cb).unwrap_or(&none),
+    );
+    let crosses = |&id: &(u32, u32)| {
+      let (p, q) = seg(loops, id);
+      segments_cross(a, b, p, q)
+    };
+    la.iter().filter(|id| crosses(id)).count()
+      + lb
+        .iter()
+        .filter(|id| !la.contains(id) && crosses(id))
+        .count()
+  }
+}
+
+fn seg(loops: &[Vec<Pt>], (li, si): (u32, u32)) -> (V, V) {
+  let l = &loops[li as usize];
+  (l[si as usize].x, l[(si as usize + 1) % l.len()].x)
+}
+
+fn signed_area(l: &[Pt]) -> f64 {
+  (0..l.len())
+    .map(|i| cross(l[i].x, l[(i + 1) % l.len()].x))
+    .sum::<f64>()
+}
+
+/// One pass over the outline with steps of `scale / step_div`. `None` when a loop came out lapped
+/// or traced twice, which means a step skipped a narrow stretch of it; on the `last` pass such a
+/// loop is kept instead, minus any second copy.
+#[allow(clippy::too_many_arguments)]
+fn attempt(
+  field: &Field,
+  grid: &Grid,
+  cells: &[(i64, i64)],
+  mut corners: FxHashMap<(i64, i64), Sample>,
+  scale: f64,
+  step_div: f64,
+  angle_tol: f64,
+  crease: f64,
+  opts: &Opts,
+  last: bool,
+) -> Result<Option<Vec<Vec<Pt>>>, TraceError> {
+  let cs = grid.cs;
+  let (h, sag_ratio) = (scale / step_div, 0.5 * (angle_tol / 4.).tan());
+  // a traced loop's chords stray up to `sag_ratio * h` from the outline itself
+  let dup_tol = (5e-4 * scale).max(2. * sag_ratio * h);
+  let ring = (dup_tol / cs).ceil() as i64 + 1;
+  let mut loops: Vec<Vec<Pt>> = Vec::new();
+  // loops traced twice, kept only so their cells count as covered
+  let mut ghosts: Vec<bool> = Vec::new();
+  let mut index = SegIndex::default();
+  // on a traced loop: near one of its segments, with the outline facing the same way there (the
+  // two sides of a thin wall or ring are near each other but face apart)
+  let on_loop = |seed: V, g: V, loops: &[Vec<Pt>], index: &SegIndex| {
+    index.near(grid.cell(seed), ring).any(|id| {
+      let (a, b) = seg(loops, id);
+      let e = b - a;
+      seg_dist(seed, a, b) < dup_tol && V::new(e.y, -e.x).dot(&g) > 0.
+    })
+  };
+  let trace_from = |seed: V,
+                    loops: &mut Vec<Vec<Pt>>,
+                    ghosts: &mut Vec<bool>,
+                    index: &mut SegIndex|
+   -> Result<bool, TraceError> {
+    let mut tracer = Tracer {
+      field,
+      h,
+      eps_len: 1e-9 * scale,
+      sag_ratio,
+      tangent_tol: angle_tol.max(2f64.to_radians()),
+      crease,
+      pts: Vec::new(),
+      step_start: 0,
+    };
+    tracer.run(seed, cs)?;
+    let pts = snap_micro(
+      &collapse(&tracer.pts, 1e-6 * scale, crease),
+      1e-4 * scale,
+      crease,
+    );
+    if pts.len() < 3 {
+      return Ok(false);
+    }
+    let dup = duplicate_of(&pts, loops, ghosts, 2. * dup_tol);
+    // a simple loop turns once; more means the walk lapped it, cutting part of it short
+    let lapped = turns(&pts).abs() != 1;
+    index.add(grid, loops.len(), &pts);
+    loops.push(pts);
+    ghosts.push(dup);
+    Ok(dup || lapped)
+  };
+  for &hint in opts.hints {
+    if let Some(seed) = project(field, hint, 1e-12 * scale) {
+      let g = field.full(seed).g;
+      if !on_loop(seed, g, &loops, &index)
+        && trace_from(seed, &mut loops, &mut ghosts, &mut index)?
+        && !last
+      {
+        return Ok(None);
+      }
+    }
+  }
+  // Every cell edge the outline crosses an odd number of times needs a traced loop crossing it
+  // an odd number of times too; where none does, the edge's root starts a new loop.
+  corners.reserve(2 * cells.len());
+  // once the previous ring's loops have been followed, only loops that appeared since are left
+  // to find, and those away from the traced ones are enough to notice a change of topology
+  let warm = !opts.hints.is_empty();
+  for &cell in cells {
+    let crossed = index.cells.contains_key(&cell);
+    if warm && crossed {
+      continue;
+    }
+    // a cell no loop passes through is usually far from the outline, which its center shows
+    // more cheaply than its corners
+    if !crossed
+      && field.f(grid.corner(cell) + V::repeat(0.5 * cs)).abs()
+        > cs * std::f64::consts::FRAC_1_SQRT_2
+    {
+      continue;
+    }
+    let ks = [(0, 0), (1, 0), (1, 1), (0, 1)].map(|(di, dj)| (cell.0 + di, cell.1 + dj));
+    let fv = ks.map(|k| {
+      *corners
+        .entry(k)
+        .or_insert_with(|| field.full(grid.corner(k)))
+    });
+    for k in 0..4 {
+      let (ka, kb) = (ks[k], ks[(k + 1) % 4]);
+      // an edge shared with a cell already visited is checked again, but then found covered
+      if (fv[k].d > 0.) == (fv[(k + 1) % 4].d > 0.) {
+        continue;
+      }
+      let (a, b) = (grid.corner(ka), grid.corner(kb));
+      // the cell on the edge's other side
+      let other = [(0, -1), (1, 0), (0, 1), (-1, 0)][k];
+      let crossings = index.crossings(&loops, a, b, cell, (cell.0 + other.0, cell.1 + other.1));
+      if crossings % 2 == 1 {
+        continue;
+      }
+      let edge = |t: f64| {
+        let s = field.full(a + (b - a) * t);
+        (s.d, s.g.dot(&(b - a)))
+      };
+      let t = root(edge, 0., 1., (fv[k].d, fv[k].g.dot(&(b - a))), 1e-12 * cs);
+      let seed = a + (b - a) * t;
+      if on_loop(seed, field.full(seed).g, &loops, &index) {
+        continue;
+      }
+      if trace_from(seed, &mut loops, &mut ghosts, &mut index)? && !last {
+        return Ok(None);
+      }
+    }
+  }
+  Ok(Some(
+    loops
+      .into_iter()
+      .zip(ghosts)
+      .filter_map(|(l, ghost)| (!ghost).then_some(l))
+      .collect(),
+  ))
+}
+
+/// Turning number of a closed polyline.
+fn turns(l: &[Pt]) -> i64 {
+  let n = l.len();
+  let edge = |i: usize| l[(i + 1) % n].x - l[i].x;
+  let total: f64 = (0..n)
+    .map(|i| {
+      let (a, b) = (edge((i + n - 1) % n), edge(i));
+      cross(a, b).atan2(a.dot(&b))
+    })
+    .sum();
+  (total / TAU).round() as i64
+}
+
+/// Whether segment `ab` crosses `pq`, counting a touch at `ab`'s start but not its end so a
+/// crossing through a shared cell corner counts once.
+fn segments_cross(a: V, b: V, p: V, q: V) -> bool {
+  let (e, f) = (b - a, q - p);
+  let den = cross(e, f);
+  if den == 0. {
+    return false;
+  }
+  let w = p - a;
+  let (t, u) = (cross(w, f) / den, cross(w, e) / den);
+  (0. ..1.).contains(&t) && (0. ..1.).contains(&u)
+}
+
+/// Whether `pts` retraces a loop already in `loops`: wound the same way, with most of its points
+/// on it.
+fn duplicate_of(pts: &[Pt], loops: &[Vec<Pt>], ghosts: &[bool], tol: f64) -> bool {
+  let a = signed_area(pts);
+  let probes: Vec<V> = (0..16).map(|k| pts[k * pts.len() / 16].x).collect();
+  loops.iter().zip(ghosts).any(|(l, &ghost)| {
+    !ghost
+      && (signed_area(l) > 0.) == (a > 0.)
+      && probes
+        .iter()
+        .filter(|&&x| (0..l.len()).any(|i| seg_dist(x, l[i].x, l[(i + 1) % l.len()].x) < tol))
+        .count()
+        >= 12
+  })
 }

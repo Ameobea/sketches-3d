@@ -21,12 +21,17 @@ const WARM_SEED_DIV: f64 = 32.;
 
 pub(crate) struct ProfileTracer {
   angle_tol: f32,
-  /// Previous ring's outline, loop centroids, and one point on each loop.
-  prev: Option<(Rc<Path>, Vec<V>, Vec<V>)>,
+  prev_path: Option<Rc<Path>>,
+  /// Previous ring's loop boxes, and one point on each loop.
+  prev: Option<(Vec<[V; 2]>, Vec<V>)>,
 }
 
-fn centroid(pts: &[V]) -> V {
-  pts.iter().sum::<V>() / pts.len() as f64
+/// A loop's box, the key it is matched to the previous ring's by: centroids alone cannot tell a
+/// shape from a hole centered in it.
+fn bounds(pts: &[V]) -> [V; 2] {
+  pts
+    .iter()
+    .fold([pts[0], pts[0]], |[lo, hi], p| [lo.inf(p), hi.sup(p)])
 }
 
 /// Restarts a loop at its rightmost point, so a ring with nothing to align to starts where a
@@ -46,13 +51,42 @@ impl ProfileTracer {
     let ambient = ctx.resolve_curve_angle_degrees(&Value::Nil);
     Self {
       angle_tol: (360. / samples as f32).min(20.).max(ambient).to_radians(),
+      prev_path: None,
       prev: None,
     }
   }
 
   pub(crate) fn next(&mut self, f: &Sdf2d, ctx: &EvalCtx) -> Result<Rc<Path>, ErrorStack> {
+    let loops = self.trace(f)?;
+    let path = Rc::new(loops_to_path(loops.into_iter().map(|l| (l.pts, l.anchors))));
+    let path = match self
+      .prev_path
+      .take()
+      .filter(|p| p.subpaths().len() == path.subpaths().len())
+    {
+      Some(prev_path) => {
+        let mut aligned = path
+          .subpaths()
+          .iter()
+          .zip(&prev_path.subpaths())
+          .map(|(p, r)| align_one(p, r, ctx))
+          .collect::<Result<Vec<_>, _>>()?;
+        if aligned.len() == 1 {
+          aligned.pop().unwrap()
+        } else {
+          Rc::new(Path::group_items(aligned, path.fill_rule, ctx)?)
+        }
+      }
+      None => path,
+    };
+    self.prev_path = Some(Rc::clone(&path));
+    Ok(path)
+  }
+
+  /// This ring's loops, matched in order to the previous ring's.
+  pub(crate) fn trace(&mut self, f: &Sdf2d) -> Result<Vec<Loop>, ErrorStack> {
     let angle_tol = self.angle_tol as f64;
-    let hints = self.prev.as_ref().map_or(&[][..], |p| &p.2[..]);
+    let hints = self.prev.as_ref().map_or(&[][..], |p| &p.1[..]);
     let opts = Opts {
       step_div: (2. / angle_tol).min(60.),
       seed_div: if hints.is_empty() {
@@ -67,46 +101,37 @@ impl ProfileTracer {
       .into_iter()
       .map(rightmost_first)
       .collect();
-    let mut centroids: Vec<V> = loops.iter().map(|l| centroid(&l.pts)).collect();
-    let prev = self.prev.take().filter(|(_, c, _)| c.len() == loops.len());
-    if let Some((_, prev_centroids, _)) = &prev {
-      // greedy nearest-centroid matching: tracing orders loops by area, which can swap
+    let mut boxes: Vec<[V; 2]> = loops.iter().map(|l| bounds(&l.pts)).collect();
+    if let Some((prev_boxes, _)) = self.prev.take().filter(|(b, _)| b.len() == loops.len()) {
+      // greedy nearest-box matching: tracing orders loops by area, which can swap
+      let gap = |a: &[V; 2], b: &[V; 2]| (a[0] - b[0]).norm() + (a[1] - b[1]).norm();
       let mut order = Vec::with_capacity(loops.len());
-      for pc in prev_centroids {
+      for pb in &prev_boxes {
         let j = (0..loops.len())
           .filter(|j| !order.contains(j))
-          .min_by(|&a, &b| {
-            (centroids[a] - pc)
-              .norm()
-              .total_cmp(&(centroids[b] - pc).norm())
-          })
+          .min_by(|&a, &b| gap(&boxes[a], pb).total_cmp(&gap(&boxes[b], pb)))
           .unwrap();
         order.push(j);
       }
       let mut taken: Vec<Option<Loop>> = loops.into_iter().map(Some).collect();
       loops = order.iter().map(|&j| taken[j].take().unwrap()).collect();
-      centroids = order.iter().map(|&j| centroids[j]).collect();
+      boxes = order.iter().map(|&j| boxes[j]).collect();
     }
-    let on_loops: Vec<V> = loops.iter().map(|l| l.pts[0]).collect();
-    let path = Rc::new(loops_to_path(loops.into_iter().map(|l| (l.pts, l.anchors))));
-    let path = match &prev {
-      Some((prev_path, ..)) => {
-        let refs = prev_path.subpaths();
-        let mut aligned = path
-          .subpaths()
-          .iter()
-          .zip(&refs)
-          .map(|(p, r)| align_one(p, r, ctx))
-          .collect::<Result<Vec<_>, _>>()?;
-        if aligned.len() == 1 {
-          aligned.pop().unwrap()
-        } else {
-          Rc::new(Path::group_items(aligned, path.fill_rule, ctx)?)
-        }
-      }
-      None => path,
-    };
-    self.prev = Some((Rc::clone(&path), centroids, on_loops));
-    Ok(path)
+    // a corner makes a poor seed (its normal is ambiguous), so take the longest chord's middle
+    let on_loops: Vec<V> = loops
+      .iter()
+      .map(|l| {
+        let n = l.pts.len();
+        let i = (0..n)
+          .max_by(|&a, &b| {
+            let len = |i: usize| (l.pts[(i + 1) % n] - l.pts[i]).norm_squared();
+            len(a).total_cmp(&len(b))
+          })
+          .unwrap();
+        (l.pts[i] + l.pts[(i + 1) % n]) * 0.5
+      })
+      .collect();
+    self.prev = Some((boxes, on_loops));
+    Ok(loops)
   }
 }

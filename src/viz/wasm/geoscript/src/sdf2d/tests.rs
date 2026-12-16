@@ -84,14 +84,14 @@ grown_len = len(grown)
 grown_corners = len(critical_points(grown))
 
 a = sdf(rect(v2(0), v2(6, 2)))
-b = sdf(circle(v2(0), 2), curve_angle_degrees=6)
+b = sdf(circle(v2(0), 2))
 mid = lerp(0.5, a, b) | sdf_to_path
 mid_loops = len(subpaths(mid))
 mid_corners = len(critical_points(mid))
 mid_f = lerp(0.5, a, b)
 worst = path_segments(discretize_path(mid)) -> (|s| abs(mid_f(s.start))) | reduce(max)
 
-ring = sdf(circle(v2(0), 2), curve_angle_degrees=6) - sdf(circle(v2(0), 1), curve_angle_degrees=6) | sdf_to_path
+ring = sdf(circle(v2(0), 2)) - sdf(circle(v2(0), 1)) | sdf_to_path
 ring_loops = len(subpaths(ring))
 ring_outer = len(subpaths(ring)[0])
 ring_inner = len(subpaths(ring)[1])
@@ -288,7 +288,7 @@ fn new_nodes_gradients_and_lipschitz() {
   let ctx = parse_and_eval_program(
     r#"
 a = sdf(rect(v2(-0.6, 0), v2(2, 1.4)) | rot(0.3))
-b = sdf(circle(v2(0.7, 0.2), 0.9), curve_angle_degrees=3)
+b = sdf(circle(v2(0.7, 0.2), 0.9))
 fields = [
   smin(a, b, 0.4), smin(a, b, 0.4, "cubic"), smin(a, b, 0.4, "quartic"),
   smin(a, b, 0.4, "circular"), smin(a, b, 0.4, "exp"), smin(a, b, 0.4, "root"),
@@ -354,10 +354,10 @@ contained = sharp_pts | map(soft_f) | reduce(max)
 soft_crit = smin(a, b, 0.3, "cubic") | sdf_to_path | critical_points | len
 sharp_crit = min(a, b) | sdf_to_path | critical_points | len
 cut = smax(a, -b, 0.2) | sdf_to_path | len
-ring = abs(sdf(circle(v2(0), 2), curve_angle_degrees=2)) - 0.25 | sdf_to_path
+ring = abs(sdf(circle(v2(0), 2))) - 0.25 | sdf_to_path
 ring_len = len(ring)
 ring_loops = len(subpaths(ring))
-stadium = elongate(v2(1, 0), sdf(circle(v2(0), 1), curve_angle_degrees=2)) | sdf_to_path | len
+stadium = elongate(v2(1, 0), sdf(circle(v2(0), 1))) | sdf_to_path | len
 half = symmetrize(v2(-1, 0), sdf(rect(v2(0.5, 0), 2))) | sdf_to_path | len
 x = xor(sdf(rect(v2(0), 4)), sdf(rect(v2(0), 2))) | sdf_to_path | len
 "#,
@@ -412,16 +412,16 @@ rail_sweep(
   spine=|u| v3(0, u * 10, 0),
   spine_resolution=12,
   ring_resolution=40,
-  dynamic_profile=|u| sdf(circle(v2(0), 1), curve_angle_degrees=0.5) - (1 + u),
+  dynamic_profile=|u| sdf(circle(v2(0), 1)) - (1 + u),
 ) | render
 "#,
   );
   assert_eq!(rings.len(), 12);
-  // the leaf's 720-gon sits within 1e-5 of the circle; unprojected ones miss by ~2e-4
+  // unprojected samples, on the outline's chords, miss by ~2e-4
   for (ix, ring) in rings.iter().enumerate() {
     let want = 2. + ix as f32 / 11.;
     for &(r, ..) in ring {
-      assert!((r - want).abs() < 2e-5, "ring {ix}: radius {r} vs {want}");
+      assert!((r - want).abs() < 4e-6, "ring {ix}: radius {r} vs {want}");
     }
   }
 }
@@ -489,4 +489,78 @@ rail_sweep(
     .map(|e| e.length(&mesh.vertices))
     .fold(0f32, f32::max);
   assert!(longest < 1., "{longest}");
+}
+
+#[test]
+fn exact_leaves_match_finely_flattened_ones() {
+  let ctx = crate::parse_and_eval_program(
+    r#"
+shapes = [
+  circle(v2(0.3, -0.2), 2.5),
+  path() | move(v2(3, 0)) | arc(3, 1.5, 30, false, true, v2(-3, 0)) | arc(3, 1.5, 30, false, true, v2(3, 0)) | close,
+  path() | move(v2(-3, -2)) | quadratic_bezier(v2(0, 5), v2(3, -2)) | cubic_bezier(v2(2, -5), v2(-4, 3), v2(-3, -2)) | close,
+  fill_rule('evenodd', path() | move(v2(-4, 0)) | cubic_bezier(v2(-4, 5), v2(4, -5), v2(4, 0)) | cubic_bezier(v2(4, 5), v2(-4, -5), v2(-4, 0)) | close),
+  path() | move(v2(-3, -2)) | line(v2(2, -2)) | arc(1, 1, 0, false, true, v2(3, -1)) | line(v2(3, 2)) | arc(2, 2, 0, false, true, v2(-1, 2)) | close,
+  circle(v2(0), 2) | scale(v2(2, 1)) | rot(0.4),
+  path() | move(v2(-4, -1)) | cubic_bezier(v2(-2, 3), v2(2, -3), v2(4, 1)),
+  path() | move(v2(5, 0)) | arc(5, 0.4, 70, false, true, v2(-5, 0)) | arc(5, 0.4, 70, false, true, v2(5, 0)) | close,
+  // cusps, where the curve's speed vanishes
+  path() | move(v2(-4, -2)) | cubic_bezier(v2(4, 4), v2(-4, 4), v2(4, -2)) | close,
+  path() | move(v2(-3, 0)) | cubic_bezier(v2(-3, 0), v2(3, 0), v2(3, 0)) | quadratic_bezier(v2(0, 4), v2(-3, 0)) | close,
+]
+pts = 0..3000 -> |i| v2(fract(abs(sin(i * 12.9898) * 43758.55)), fract(abs(sin(i * 78.233) * 12345.67))) * 13 - 6.5
+worst = shapes -> |s| {
+  a = sdf(s)
+  b = sdf(discretize_path(s, curve_angle_degrees=0.1))
+  pts -> (|p| abs(a(p) - b(p))) | reduce(max)
+} | collect
+"#,
+  )
+  .unwrap();
+  let worst = ctx.get_global("worst").unwrap();
+  let worst: Vec<f32> = worst
+    .as_sequence()
+    .unwrap()
+    .consume(&ctx)
+    .map(|v| v.unwrap().as_float().unwrap())
+    .collect();
+  for (ix, w) in worst.iter().enumerate() {
+    assert!(*w < 1e-3, "shape {ix}: worst |exact - flat| {w}");
+  }
+}
+
+/// Outlines whose coarse steps used to skip a narrow stretch, never close, or swallow a nearby
+/// loop: the X traced twice (one copy read as a hole), a loop that lapped until the evaluation
+/// budget ran out, and a thin ring whose hole went unseen.
+#[test]
+fn rail_sweep_sdf_profiles_with_narrow_features() {
+  let x = "(path() | move(-1, -1) | line(1, 1) | scale(2) | sdf | sub(b=0.4)) | smin(b=path() | \
+           move(1, -1) | line(-1, 1) | scale(2) | sdf | sub(b=0.4), k=1, kind='exp')";
+  for (ring_resolution, profile, components) in [
+    (
+      16,
+      format!("mix(pow(cos(u * tau) * 0.5 + 0.5, 4), {x}, rect(v2(0), v2(20, 1)) | sdf)"),
+      1,
+    ),
+    (
+      48,
+      format!("mix(pow(cos(u * tau) * 0.5 + 0.5, 4), {x}, rect(v2(0), v2(4, 1)) | sdf)"),
+      1,
+    ),
+    (
+      8,
+      "abs(sdf(circle(v2(0.2, 0), 3 + u))) - 0.03".to_owned(),
+      2,
+    ),
+  ] {
+    let src = format!(
+      "rail_sweep(spine=|u| v3(0, u * 10, 0), spine_resolution=48, \
+       ring_resolution={ring_resolution}, capped=false, dynamic_profile=|u| {profile}) | render"
+    );
+    let ctx = crate::parse_and_eval_program(&src).unwrap_or_else(|e| panic!("{profile}: {e}"));
+    let rendered = ctx.rendered_meshes.into_inner();
+    let mesh = &rendered[0].mesh.mesh;
+    mesh.check_is_manifold::<false>().unwrap();
+    assert_eq!(mesh.connected_components().len(), components, "{profile}");
+  }
 }

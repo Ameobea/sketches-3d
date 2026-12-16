@@ -179,7 +179,8 @@ export class DualKawaseBlurPass {
     for (let i = 0; i < this.levels; i++) {
       const dst = this.downTargets[i];
       this.downMaterial.uniforms.tInput.value = src.texture;
-      this.downMaterial.uniforms.uHalfTexel.value.set(0.5 / src.width, 0.5 / src.height);
+      // half a *destination* texel: diagonal taps land on source texel corners (4×4 footprint, not a 2×2 box)
+      this.downMaterial.uniforms.uHalfTexel.value.set(0.5 / dst.width, 0.5 / dst.height);
       renderer.setRenderTarget(dst);
       renderer.render(this.fsScene, this.fsCamera);
       src = dst;

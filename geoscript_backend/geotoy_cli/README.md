@@ -71,6 +71,8 @@ Either pass `--token <value>` or set the env var:
 export GEOTOY_CLI_TOKEN='...'
 ```
 
+With `--dev` and neither set, it reads `cli_token` from `geoscript_backend/config.yml`.
+
 ## Directory layout
 
 Everything but `main.geo` is optional. Defaults are filled in by the
@@ -212,7 +214,8 @@ Options:
   -o, --out <file>     Output image path (default: <basename>.<ext>)
   --dev                Use localhost services instead of prod
   --backend <url>      Override the backend URL
-  --token <token>      CLI token; falls back to $GEOTOY_CLI_TOKEN
+  --token <token>      CLI token; falls back to $GEOTOY_CLI_TOKEN, then (with --dev)
+                       to cli_token in the local geoscript_backend/config.yml
   --width <n>          Render width in px (default 800)
   --height <n>         Render height in px (default 800)
   --format <fmt>       png (default) | avif | jpeg

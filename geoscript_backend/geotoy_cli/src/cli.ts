@@ -129,7 +129,8 @@ const usage = `Usage:
 Common options:
   --dev                Use localhost services instead of prod
   --backend <url>      Override the backend URL (advanced)
-  --token <token>      CLI token; falls back to $GEOTOY_CLI_TOKEN
+  --token <token>      CLI token; falls back to $GEOTOY_CLI_TOKEN, then (with --dev)
+                       to cli_token in the local geoscript_backend/config.yml
   --no-prelude         Skip the standard geoscript prelude (default: included)
   --timeout <seconds>  Timeout before failing with diagnostics (default 10, eval 30)
   -h, --help           Show this message
@@ -410,11 +411,20 @@ interface Common {
   dev: boolean;
 }
 
+/** `cli_token` from the local backend's config, so `--dev` runs need no token setup. */
+const localDevToken = (): string => {
+  const configPath = path.resolve(import.meta.dirname, '..', '..', 'config.yml');
+  if (!fs.existsSync(configPath)) return '';
+  const m = fs.readFileSync(configPath, 'utf8').match(/^cli_token:\s*['"]?([^'"\s]+)['"]?\s*$/m);
+  return m?.[1] ?? '';
+};
+
 const resolveCommon = (opts: Opts, defaultTimeoutSec: number, bench = false): Common => {
   const dev = !!opts.dev;
   const backend =
     (opts.backend as string | undefined) ?? (dev ? (bench ? DEV_BENCH_SERVICE : DEV_BACKEND) : PROD_BACKEND);
-  const token = (opts.token as string | undefined) ?? process.env.GEOTOY_CLI_TOKEN ?? '';
+  const token =
+    (opts.token as string | undefined) ?? process.env.GEOTOY_CLI_TOKEN ?? (dev ? localDevToken() : '');
   if (!token && !(bench && dev)) die('Missing CLI token. Pass --token or set GEOTOY_CLI_TOKEN.');
   const timeoutSec = opts.timeout ? parseFloat(opts.timeout as string) : defaultTimeoutSec;
   if (!Number.isFinite(timeoutSec) || timeoutSec <= 0) die(`Invalid --timeout ${opts.timeout}`);

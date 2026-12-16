@@ -1715,11 +1715,17 @@ fn rail_sweep_dynamic(
         if loops[k].winding_positive != want_positive {
           return Err(ErrorStack::new(format!(
             "dynamic_profile subpath {k} at u_ix={u_ix} has {} winding but nesting depth {depth}; \
-             outers (even depth) must be CCW and holes (odd depth) CW (see notes/paths.md)",
+             outers (even depth) must be CCW and holes (odd depth) CW (see notes/paths.md){}",
             if loops[k].winding_positive {
               "CCW"
             } else {
               "CW"
+            },
+            if ring.profile_data.sdf.is_some() {
+              ". This profile is an `sdf2d`'s traced outline, whose loops always wind this way, so \
+               two of its loops overlap there: a fault in the tracing, not in the field"
+            } else {
+              ""
             },
           )));
         }
