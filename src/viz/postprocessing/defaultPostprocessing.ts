@@ -11,6 +11,7 @@ import * as THREE from 'three';
 import type { Viz } from 'src/viz';
 import type { PostprocessingController } from 'src/viz';
 import { GraphicsQuality } from 'src/viz/conf';
+import { OcclusionCuller } from 'src/viz/occlusion/OcclusionCuller';
 import { DepthPass, MainRenderPass } from 'src/viz/passes/depthPrepass';
 import {
   buildOcclusionDepthMaterial,
@@ -51,6 +52,7 @@ export class PostprocessingPipelineController implements PostprocessingControlle
   public depthPrePassMaterial: THREE.Material | null;
   public renderer: THREE.WebGLRenderer;
   public csm: CascadedShadowMap | null = null;
+  public occlusionCuller: OcclusionCuller | null = null;
   public readonly emissiveBypassPass: EmissiveBypassPass | null;
   public readonly inlineEmissivePass: InlineEmissivePass | null;
   public readonly transparentPass: TransparentPass | null;
@@ -283,6 +285,12 @@ export interface ConfigureDefaultPostprocessingPipelineParams {
    * `setShadowCastSide` / `deriveDirectionalShadowNormalBias`.
    */
   shadowContactFix?: boolean;
+  /**
+   * Skip meshes hidden behind the previous frames' prepass depth (see `OcclusionCuller`). Requires
+   * `useDepthPrePass`. Overridable with `?occlusionCulling=0|1`. Opt a mesh out with
+   * `mesh.userData.noOcclusionCull`.
+   */
+  occlusionCulling?: boolean;
 }
 
 const enableCsmOnSceneMaterials = (scene: THREE.Scene) => {
@@ -317,6 +325,7 @@ export const configureDefaultPostprocessingPipeline = ({
   pomExitBuffers = false,
   shadowContactFix = true,
   csm: csmConfig,
+  occlusionCulling = false,
 }: ConfigureDefaultPostprocessingPipelineParams): PostprocessingPipelineController => {
   const applyShadowContactFix = shadowContactFix && viz.renderer.shadowMap.type !== THREE.VSMShadowMap;
   if (applyShadowContactFix) {
@@ -340,6 +349,7 @@ export const configureDefaultPostprocessingPipeline = ({
   let depthPass: DepthPass | null = null;
   let depthPrePassMaterial: THREE.Material | null = null;
   let transparentPass: TransparentPass | null = null;
+  let occlusionCuller: OcclusionCuller | null = null;
 
   if (useDepthPrePass) {
     viz.renderer.autoClear = false;
@@ -352,6 +362,13 @@ export const configureDefaultPostprocessingPipeline = ({
     depthPass = new DepthPass(viz.scene, viz.camera, depthPrePassMaterial, false, plainDepthMaterial);
     depthPass.skipShadowMapUpdate = true;
     effectComposer.addPass(depthPass);
+
+    const override = new URLSearchParams(window.location.search).get('occlusionCulling');
+    if (override ? override === '1' : occlusionCulling) {
+      occlusionCuller = new OcclusionCuller(viz.renderer);
+      depthPass.occlusionCuller = occlusionCuller;
+      viz.registerDestroyedCb(() => occlusionCuller!.dispose());
+    }
 
     const mainRenderPass = new MainRenderPass(viz.scene, viz.camera);
     mainRenderPass.skipShadowMapUpdate = !autoUpdateShadowMap;
@@ -609,7 +626,11 @@ export const configureDefaultPostprocessingPipeline = ({
   // `PomExitBufferManager.update` for why.
   const composerRender = (timeDiffSeconds: number) => {
     pomManager?.update();
-    effectComposer.render(timeDiffSeconds);
+    if (occlusionCuller) {
+      occlusionCuller.run(viz.scene, viz.camera, () => effectComposer.render(timeDiffSeconds));
+    } else {
+      effectComposer.render(timeDiffSeconds);
+    }
   };
   const renderFrame = (timeDiffSeconds: number) => {
     if (applyShadowContactFix && !didShadowContactSetup && sceneGeomReady) {
@@ -703,6 +724,7 @@ export const configureDefaultPostprocessingPipeline = ({
     particlePass
   );
   controller.csm = csm;
+  controller.occlusionCuller = occlusionCuller;
   controller.invalidateShadowMap = () => {
     shadowMapDirty = true;
     viz.invalidate();

@@ -2738,6 +2738,9 @@ export const buildCustomShader = (
   mat.needsUpdate = true;
   mat.uniformsNeedUpdate = true;
 
+  if (shaders?.displacementShader) {
+    mat.userData.displacesVertices = true;
+  }
   if (opts?.disableToneMapping) {
     mat.userData.emissiveBypass = true;
   }

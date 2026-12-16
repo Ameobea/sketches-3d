@@ -194,6 +194,14 @@ export const SCENE_REGISTRY: Record<string, SceneRegistryEntry> = {
     legacyLights: false,
     audio: false,
   },
+  occlusionBench: {
+    modulePath: 'src/viz/scenes/experiments/occlusionBench',
+    sceneName: null,
+    gltfName: null,
+    metadata: { title: 'occlusion culling benchmark' },
+    legacyLights: false,
+    audio: false,
+  },
   runeGenTest: {
     modulePath: 'src/viz/scenes/experiments/runeGen/runeGen',
     sceneName: 'Scene',

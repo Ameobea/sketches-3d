@@ -1,6 +1,8 @@
 import { Pass, RenderPass, type Resizable, Selection } from 'postprocessing';
 import * as THREE from 'three';
 
+import type { OcclusionCuller } from 'src/viz/occlusion/OcclusionCuller';
+
 export class ClearDepthPass extends Pass {
   constructor() {
     super();
@@ -14,6 +16,7 @@ export class ClearDepthPass extends Pass {
 
 export class DepthPass extends RenderPass implements Resizable {
   public renderTarget: THREE.WebGLRenderTarget | null = null;
+  public occlusionCuller: OcclusionCuller | null = null;
   /**
    * Optional non-dithering depth-only material used in a second prepass step for meshes flagged
    * `occlusionExclude` (the player, `nonPermeable` walls, etc). Without this second step those
@@ -148,6 +151,11 @@ export class DepthPass extends RenderPass implements Resizable {
     }
 
     renderer.shadowMap.enabled = shadowMapWasEnabled;
+
+    if (this.occlusionCuller && inputBuffer.depthTexture) {
+      const { width, height } = inputBuffer;
+      this.occlusionCuller.capture(inputBuffer.depthTexture, width, height, this.camera);
+    }
   }
 
   setSize(width: number, height: number): void {
